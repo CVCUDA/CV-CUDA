@@ -169,6 +169,8 @@ static void ParseCAIStreamField(const py::dict &iface, cudaStream_t &outHandle, 
 //   None / 0 / -1        : no synchronization requested; producer should
 //                          not insert a cross-stream wait
 //                          --> outConsumerStream = 0, outNeedSync = false
+//                          (on ROCm, 0 is the legacy default stream, as 1
+//                          is below)
 //   1                    : legacy default stream
 //                          --> outConsumerStream = cudaStreamLegacy,
 //                              outNeedSync = true
@@ -181,6 +183,7 @@ static void ParseCAIStreamField(const py::dict &iface, cudaStream_t &outHandle, 
 // See https://dmlc.github.io/dlpack/latest/python_spec.html.  Note that
 // None/0/-1 all map to "no sync" — the consumer is asserting they'll
 // handle synchronization themselves (or the data is already retired).
+// On ROCm only None/-1 do; 0 names the legacy default stream there.
 static void ParseDLPackStreamArg(py::handle streamArg, cudaStream_t &outConsumerStream, bool &outNeedSync)
 {
     outConsumerStream = nullptr;
@@ -204,6 +207,15 @@ static void ParseDLPackStreamArg(py::handle streamArg, cudaStream_t &outConsumer
         return;
     }
 
+#ifdef USE_HIP
+    // On ROCm 0 names the consumer's default stream (1 and 2 are not used).
+    if (value == 0)
+    {
+        outConsumerStream = reinterpret_cast<cudaStream_t>(1); // cudaStreamLegacy
+        outNeedSync       = true;
+        return;
+    }
+#endif
     if (value == 0 || value == -1)
     {
         return; // no sync
@@ -389,7 +401,7 @@ py::capsule CreateVersionedDLPackCapsule(const DLTensor &dlTensor, std::shared_p
 #ifdef NB_FREE_THREADED
     ctx->tensor.flags = extBuffer->readOnly() ? DLPACK_FLAG_BITMASK_READ_ONLY : 0;
 #else
-    ctx->tensor.flags = 0;
+    ctx->tensor.flags             = 0;
 #endif
     ctx->tensor.manager_ctx = ctx.get();
     ctx->tensor.deleter     = DeleteVersionedManager;
@@ -592,9 +604,16 @@ std::optional<CAIType> ParseCAITypestr(std::string_view typestr)
 
 py::capsule RequestDLPackCapsule(const py::object &object)
 {
+#ifdef USE_HIP
+    // ROCm's spelling of the default stream; the seed in loadDLPack is the same stream.
+    constexpr long kDefaultStream = 0;
+#else
+    constexpr long kDefaultStream = 1;
+#endif
     try
     {
-        return py::cast<py::capsule>(object.attr("__dlpack__")("stream"_a = 1, "max_version"_a = py::make_tuple(1, 0)));
+        return py::cast<py::capsule>(
+            object.attr("__dlpack__")("stream"_a = kDefaultStream, "max_version"_a = py::make_tuple(1, 0)));
     }
     catch (const py::error_already_set &error)
     {
@@ -611,7 +630,7 @@ py::capsule RequestDLPackCapsule(const py::object &object)
         {
             throw;
         }
-        return py::cast<py::capsule>(object.attr("__dlpack__")("stream"_a = 1));
+        return py::cast<py::capsule>(object.attr("__dlpack__")("stream"_a = kDefaultStream));
     }
 }
 
@@ -846,7 +865,7 @@ bool ExternalBuffer::loadCudaArrayInterface(const py::object &producer, const py
     dlTensor->byte_offset = 0;
 
     // REVISIT: infer the device type from the memory buffer
-    dlTensor->device.device_type = kDLCUDA;
+    dlTensor->device.device_type = kDLGpuDevice;
     // REVISIT: infer the device from the memory buffer
     dlTensor->device.device_id = 0;
 
@@ -911,8 +930,9 @@ bool ExternalBuffer::loadDLPack(const py::object &object)
     loadDLPackCapsule(cap);
 
     // DLPack does not thread a producer-stream field through the capsule the
-    // way CAI does. We asked for stream=1, so seed that as the producer stream
-    // for the first cvcuda op that consumes the buffer.
+    // way CAI does. We asked for the legacy default stream (stream=1 on CUDA,
+    // stream=0 on ROCm), so seed that as the producer stream for the first
+    // cvcuda op that consumes the buffer.
     if (m_dlTensor->data != nullptr)
     {
         m_producerStream   = reinterpret_cast<cudaStream_t>(1);

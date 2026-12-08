@@ -137,7 +137,7 @@ DLPackTensor::DLPackTensor(const nvcv::TensorDataStrided &tensorData)
         // Set up device
         if (tensorData.IsCompatible<nvcv::TensorDataStridedCuda>())
         {
-            tensor.device.device_type = kDLCUDA;
+            tensor.device.device_type = kDLGpuDevice;
             tensor.device.device_id   = GetOwningDevice(tensorData.basePtr());
         }
         else
@@ -193,7 +193,7 @@ DLPackTensor::DLPackTensor(const nvcv::ArrayData &arrayData)
         // Set up device
         if (arrayData.IsCompatible<nvcv::ArrayDataCuda>())
         {
-            tensor.device.device_type = kDLCUDA;
+            tensor.device.device_type = kDLGpuDevice;
             tensor.device.device_id   = GetOwningDevice(arrayData.basePtr());
         }
         else
@@ -284,6 +284,10 @@ bool IsCudaAccessible(DLDeviceType devType)
     case kDLCUDAHost:
     case kDLCUDA:
     case kDLCUDAManaged:
+#ifdef USE_HIP
+    case kDLROCM:
+    case kDLROCMHost:
+#endif
         return true;
     default:
         return false;

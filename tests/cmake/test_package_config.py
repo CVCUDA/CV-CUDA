@@ -23,6 +23,9 @@ CVCUDA_VERSION_API = "@CVCUDA_VERSION_API@"
 CVCUDA_VERSION_FULL = "@CVCUDA_VERSION_FULL@"
 NVCV_VERSION_FULL = "@NVCV_VERSION_FULL@"
 NVCV_VERSION_MAJOR = "@NVCV_VERSION_MAJOR@"
+USE_HIP = "@USE_HIP@".upper() in ("1", "ON", "TRUE", "YES", "Y")
+# hip-config.cmake looks up Threads, which needs C or C++ enabled.
+CONSUMER_LANGUAGES = "CXX" if USE_HIP else "NONE"
 
 
 class PackageConfigTests(unittest.TestCase):
@@ -108,7 +111,7 @@ class PackageConfigTests(unittest.TestCase):
                     f"dependencies-{layout}",
                     f"""\
             cmake_minimum_required(VERSION 3.20.1)
-            project(cvcuda_consumer NONE)
+            project(cvcuda_consumer {CONSUMER_LANGUAGES})
 
             find_package(cvcuda {CVCUDA_VERSION_API} CONFIG REQUIRED
                 PATHS "{package_dirs['cvcuda']}" NO_DEFAULT_PATH)
@@ -140,8 +143,15 @@ class PackageConfigTests(unittest.TestCase):
                 if package == "cvcuda":
                     # Preload the raw pre-fix export's referenced targets so a
                     # SameMajorVersion regression reaches the assertion below.
+                    gpu_preload = "find_package(CUDAToolkit REQUIRED)"
+                    if USE_HIP:
+                        gpu_preload = """
+                    find_package(hip REQUIRED)
+                    add_library(CUDA::cudart_static INTERFACE IMPORTED)
+                    target_link_libraries(CUDA::cudart_static INTERFACE hip::host)
+                    """
                     preload = f"""
-                    find_package(CUDAToolkit REQUIRED)
+                    {gpu_preload}
                     find_package(nvcv_types CONFIG REQUIRED
                         PATHS "{self.package_dirs['nvcv_types']}" NO_DEFAULT_PATH)
                     """
@@ -149,7 +159,7 @@ class PackageConfigTests(unittest.TestCase):
                     f"{package}-previous-minor",
                     f"""\
                     cmake_minimum_required(VERSION 3.20.1)
-                    project({package}_version_consumer NONE)
+                    project({package}_version_consumer {CONSUMER_LANGUAGES})
 
                     {preload}
                     find_package({package} {requested_version} CONFIG QUIET

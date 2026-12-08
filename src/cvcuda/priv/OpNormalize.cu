@@ -23,7 +23,9 @@
 
 #include "ElementStreamCommon.cuh"
 
-#include <cudaTypedefs.h>
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(USE_HIP)
+#    include <cudaTypedefs.h>
+#endif
 #include <cuda_runtime.h>
 #include <cvcuda/OpNormalize.h> // for CVCUDA_NORMALIZE_SCALE_IS_STDDEV
 #include <cvcuda/cuda_tools/DropCast.hpp>
@@ -179,7 +181,7 @@ __device__ __forceinline__ int4 PlanarBroadcastIndex(int4 param_size, int batch,
 template<typename S>
 __device__ __forceinline__ auto InvStdDevMul(S scale, float epsilon)
 {
-    return 1.0f / cuda::sqrt(scale * scale + epsilon);
+    return 1.0f / cuda::sqrt(NVCV_CUDA_MULADD(scale, scale, epsilon));
 }
 
 // The interleaved kernels promote F64 implicitly through their wrapped pixel types; the helpers
@@ -499,19 +501,23 @@ bool IsCurrentDeviceL4NameOnly(); // Avoid a missing-declarations warning in nvc
 // Query only the name: a per-submission bulk properties query is costly on the measured L4 host.
 bool IsCurrentDeviceL4NameOnly()
 {
+#if defined(__HIP_PLATFORM_AMD__) || defined(USE_HIP)
+    // The query asks the CUDA driver for an NVIDIA product name; no AMD GPU is an L4.
+    return false;
+#else
     int device;
     NVCV_CHECK_THROW(cudaGetDevice(&device));
     void                           *getDeviceEntry = nullptr, *getNameEntry = nullptr;
     cudaDriverEntryPointQueryResult deviceStatus, nameStatus;
-#if CUDART_VERSION >= 13000
+#    if CUDART_VERSION >= 13000
     NVCV_CHECK_THROW(
         cudaGetDriverEntryPointByVersion("cuDeviceGet", &getDeviceEntry, 2000, cudaEnableDefault, &deviceStatus));
     NVCV_CHECK_THROW(
         cudaGetDriverEntryPointByVersion("cuDeviceGetName", &getNameEntry, 2000, cudaEnableDefault, &nameStatus));
-#else
+#    else
     NVCV_CHECK_THROW(cudaGetDriverEntryPoint("cuDeviceGet", &getDeviceEntry, cudaEnableDefault, &deviceStatus));
     NVCV_CHECK_THROW(cudaGetDriverEntryPoint("cuDeviceGetName", &getNameEntry, cudaEnableDefault, &nameStatus));
-#endif
+#    endif
     if (deviceStatus != cudaDriverEntryPointSuccess || nameStatus != cudaDriverEntryPointSuccess
         || getDeviceEntry == nullptr || getNameEntry == nullptr)
     {
@@ -525,6 +531,7 @@ bool IsCurrentDeviceL4NameOnly()
         throw nvcv::Exception(nvcv::Status::ERROR_INTERNAL, "CUDA device identity query failed");
     }
     return std::strcmp(name, "NVIDIA L4") == 0;
+#endif
 }
 
 struct PlanarConstParamWrap;
@@ -625,9 +632,9 @@ __global__ void normalizeKernel(const input_type src, const base_type base, cons
     using input_value_type = typename input_type::ValueType;
 
     *dst.ptr(batch_idx, src_y, src_x) = cuda::SaturateCast<input_value_type>(
-        (*src.ptr(batch_idx, src_y, src_x) - *base.ptr(base_batch_idx, base_y, base_x))
-            * (*scale.ptr(scale_batch_idx, scale_y, scale_x)) * global_scale
-        + global_shift);
+        NVCV_CUDA_MULADD((*src.ptr(batch_idx, src_y, src_x) - *base.ptr(base_batch_idx, base_y, base_x))
+                             * (*scale.ptr(scale_batch_idx, scale_y, scale_x)),
+                         global_scale, global_shift));
 }
 
 template<typename input_type, typename base_type, typename scale_type>
@@ -656,8 +663,8 @@ __global__ void normalizeInvStdDevKernel(const input_type src, const base_type b
     scale_value_type mul = InvStdDevMul(*scale.ptr(scale_batch_idx, scale_y, scale_x), epsilon);
 
     *dst.ptr(batch_idx, src_y, src_x) = cuda::SaturateCast<input_value_type>(
-        (*src.ptr(batch_idx, src_y, src_x) - *base.ptr(base_batch_idx, base_y, base_x)) * mul * global_scale
-        + global_shift);
+        NVCV_CUDA_MULADD((*src.ptr(batch_idx, src_y, src_x) - *base.ptr(base_batch_idx, base_y, base_x)) * mul,
+                         global_scale, global_shift));
 }
 
 // The scalar kernel recomputes 1 / sqrt(scale^2 + eps) per pixel; for multi-channel interleaved input
@@ -692,7 +699,7 @@ __global__ void normalizeInvStdDevHoistKernel(const input_type src, const base_t
         if (src_x < inout_size.x)
         {
             *dst.ptr(batch_idx, src_y, src_x) = cuda::SaturateCast<input_value_type>(
-                (*src.ptr(batch_idx, src_y, src_x) - b) * mul * global_scale + global_shift);
+                NVCV_CUDA_MULADD((*src.ptr(batch_idx, src_y, src_x) - b) * mul, global_scale, global_shift));
         }
     }
 }
@@ -1234,7 +1241,8 @@ __global__ void normKernel(const cuda::ImageBatchVarShapeWrap<const T> src, cuda
         return;
 
     T out                             = *src.ptr(batch_idx, dst_y, dst_x);
-    *dst.ptr(batch_idx, dst_y, dst_x) = cuda::SaturateCast<out_T>((out - *base) * *scale * global_scale + global_shift);
+    *dst.ptr(batch_idx, dst_y, dst_x)
+        = cuda::SaturateCast<out_T>(NVCV_CUDA_MULADD((out - *base) * *scale, global_scale, global_shift));
 }
 
 template<typename T, typename out_T, typename base_type, typename scale_type>
@@ -1251,7 +1259,8 @@ __global__ void normInvStdDevKernel(const cuda::ImageBatchVarShapeWrap<const T> 
     scale_type mul = InvStdDevMul(*scale, epsilon);
 
     T out                             = *src.ptr(batch_idx, dst_y, dst_x);
-    *dst.ptr(batch_idx, dst_y, dst_x) = cuda::SaturateCast<out_T>((out - *base) * mul * global_scale + global_shift);
+    *dst.ptr(batch_idx, dst_y, dst_x)
+        = cuda::SaturateCast<out_T>(NVCV_CUDA_MULADD((out - *base) * mul, global_scale, global_shift));
 }
 
 // Relies on NVCV's image row-pitch alignment (>= sizeof(Vec4)).
@@ -1278,7 +1287,7 @@ __global__ void normInvStdDevVec4Kernel(const cuda::ImageBatchVarShapeWrap<const
 
     auto apply = [&](VecBase raw) -> out_T
     {
-        return cuda::SaturateCast<out_T>((raw - b) * mul * global_scale + global_shift);
+        return cuda::SaturateCast<out_T>(NVCV_CUDA_MULADD((raw - b) * mul, global_scale, global_shift));
     };
 
     int  cx[NGROUP];
@@ -1338,7 +1347,7 @@ __global__ void normInvStdDevHoistKernel(const cuda::ImageBatchVarShapeWrap<cons
         if (dst_x < width)
         {
             *dst.ptr(batch_idx, dst_y, dst_x) = cuda::SaturateCast<out_T>(
-                (*src.ptr(batch_idx, dst_y, dst_x) - b) * mul * global_scale + global_shift);
+                NVCV_CUDA_MULADD((*src.ptr(batch_idx, dst_y, dst_x) - b) * mul, global_scale, global_shift));
         }
     }
 }

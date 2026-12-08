@@ -346,6 +346,8 @@ The central ``build.sh`` script is used to build the project, Python bindings an
   kernels have native images without duplicating globally enabled real targets, and ``OFF``
   disables them (default: ``AUTO``).
 - ``-DCVCUDA_AARCH64_JETSON=ON|OFF``: aarch64 only -- build for Jetson Orin platforms only, targeting only Orin-relevant GPU architectures (sm_86, sm_87, sm_89) instead of the full SBSA set; package file names carry an ``aarch64-jetson-linux`` token instead of ``aarch64-linux`` so Jetson and SBSA artifacts stay distinguishable (default: OFF)
+- ``-DUSE_HIP=1|0``: Build the GPU code with HIP for AMD GPUs (ROCm) instead of CUDA (default: disabled). See :ref:`Building for AMD GPUs (ROCm) <build-rocm>` below.
+- ``-DCMAKE_HIP_ARCHITECTURES='gfx90a'``: AMD GPU architecture(s) to build for when ``USE_HIP=1``. When unset, the build detects the architecture of the GPU(s) in the build host. Set it explicitly to build for another target, e.g. ``gfx1100`` for RDNA3 desktop GPUs.
 
 All boolean options accept both numeric (``0``/``1``) and CMake boolean values (``ON``/``OFF``, ``YES``/``NO``, ``TRUE``/``FALSE``).
 
@@ -381,6 +383,34 @@ All boolean options accept both numeric (``0``/``1``) and CMake boolean values (
     # Build for Jetson Orin platforms (aarch64 only)
     build.sh release build-rel "-DCVCUDA_AARCH64_JETSON=ON"
 
+    # Build for AMD GPUs with HIP/ROCm
+    build.sh release build-rel -DUSE_HIP=1 -DCMAKE_HIP_ARCHITECTURES=gfx90a -DCMAKE_PREFIX_PATH=/opt/rocm -DBUILD_PYTHON_WHEEL=0
+
+.. _build-rocm:
+
+Building for AMD GPUs (ROCm)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+CV-CUDA can target AMD GPUs by building its GPU code with HIP instead of CUDA. The HIP path is additive: with ``USE_HIP=0`` (the default) the NVIDIA build is unchanged.
+
+Prerequisites:
+
+- A `ROCm <https://rocm.docs.amd.com/>`_ installation (7.x recommended), which provides ``hipcc`` and the HIP runtime along with the ROCm math libraries used by some operators (hipCUB, hipBLAS, hipSOLVER, rocRAND).
+- CMake and Ninja as for the CUDA build (the CUDA toolkit is not required).
+
+Build with HIP enabled, selecting the target AMD architecture:
+
+.. code-block:: shell
+
+    build.sh release build-rel -DUSE_HIP=1 -DCMAKE_HIP_ARCHITECTURES=gfx90a -DCMAKE_PREFIX_PATH=/opt/rocm -DBUILD_PYTHON_WHEEL=0
+
+If ROCm is not on your ``PATH``, pass ``-DCMAKE_PREFIX_PATH=/opt/rocm`` so CMake finds the hip* packages (``find_package(hip)`` and friends).
+
+The ROCm build covers the C++ libraries, the Python bindings, and their tests. Packaging the bindings into a wheel is not supported for ROCm yet, hence ``-DBUILD_PYTHON_WHEEL=0``; the importable package is staged in the build tree under ``python3/``. The Python tests use CuPy, which needs a CuPy build for ROCm.
+
+When ``CMAKE_HIP_ARCHITECTURES`` is left unset the build detects the architecture of the GPU(s) in the build host, and fails if it finds none; set it explicitly to build for another target (for example ``gfx1100`` for RDNA3 desktop cards). No source or CMake edits are needed to retarget. The build outputs the same library and test layout as the CUDA build, and the test suites run unchanged on the AMD GPU.
+
+This support has been validated on the CDNA2 ``gfx90a`` (MI200 series) and RDNA3 ``gfx1100`` architectures on Linux.
 
 1. Run Tests
 ~~~~~~~~~~~~

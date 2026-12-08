@@ -387,7 +387,11 @@ __device__ void reducef(float *data, cuda::math::Vector<float, 32> &warpSums, fl
     int      tid    = threadIdx.x;
     int      idx    = threadIdx.x + blockIdx.x * blockDim.x;
     float    val    = 0.0f;
+#if defined(__HIP_PLATFORM_AMD__) || defined(USE_HIP)
+    unsigned long long mask = NVCV_WARP_FULL_MASK;
+#else
     unsigned mask   = 0xFFFFFFFFU;
+#endif
     int      lane   = threadIdx.x % warpSize;
     int      warpID = threadIdx.x / warpSize;
     while (idx < numPoints)
@@ -420,7 +424,11 @@ __device__ void reducef2(float2 *data, cuda::math::Vector<float2, 32> &warpSums,
     int      tid    = threadIdx.x;
     int      idx    = threadIdx.x + blockIdx.x * blockDim.x;
     float2   val    = {0.0f, 0.0f};
+#if defined(__HIP_PLATFORM_AMD__) || defined(USE_HIP)
+    unsigned long long mask = NVCV_WARP_FULL_MASK;
+#else
     unsigned mask   = 0xFFFFFFFFU;
+#endif
     int      lane   = threadIdx.x % warpSize;
     int      warpID = threadIdx.x / warpSize;
     while (idx < numPoints)
@@ -465,7 +473,11 @@ __device__ void reduceLtL(float2 *src, float2 *dst, cuda::math::Vector<float, 32
     int   idx = threadIdx.x + blockIdx.x * blockDim.x;
     float val = 0.0f;
     ;
+#if defined(__HIP_PLATFORM_AMD__) || defined(USE_HIP)
+    unsigned long long mask = NVCV_WARP_FULL_MASK;
+#else
     unsigned mask   = 0xFFFFFFFFU;
+#endif
     int      lane   = threadIdx.x % warpSize;
     int      warpID = threadIdx.x / warpSize;
     while (idx < numPoints)
@@ -514,7 +526,11 @@ __device__ void calculate_Jtx_matvec(float *A, float *B, float *result, matrix8x
     __syncthreads();
 
     float    val[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+#if defined(__HIP_PLATFORM_AMD__) || defined(USE_HIP)
+    unsigned long long mask = NVCV_WARP_FULL_MASK;
+#else
     unsigned mask   = 0xFFFFFFFFU;
+#endif
     int      lane   = threadIdx.x % warpSize;
     int      warpID = threadIdx.x / warpSize;
     while (idx < numPoints)
@@ -765,7 +781,11 @@ __device__ void max(float *data, vector32 &warpSums, float *result, int numPoint
     int      tid    = threadIdx.x;
     int      idx    = threadIdx.x + blockIdx.x * blockDim.x;
     float    val    = 0.0f;
+#if defined(__HIP_PLATFORM_AMD__) || defined(USE_HIP)
+    unsigned long long mask = NVCV_WARP_FULL_MASK;
+#else
     unsigned mask   = 0xFFFFFFFFU;
+#endif
     int      lane   = threadIdx.x % warpSize;
     int      warpID = threadIdx.x / warpSize;
     while (idx < numPoints)
@@ -1428,9 +1448,24 @@ void FindHomographyWrapper(SrcDstWrapper srcWrap, SrcDstWrapper dstWrap, ModelTy
     // sets do not reserve idle warps that could otherwise keep more independent batches resident.
     const int refinementWork = 2 * numPoints;
     block.x = refinementWork <= 32 ? 32 : refinementWork <= 64 ? 64 : refinementWork <= 128 ? 128 : 256;
-    grid.x  = 1;
-    grid.y  = batchSize;
-    grid.z  = 1;
+#if defined(__HIP_PLATFORM_AMD__) || defined(USE_HIP)
+    // computeModel's block reductions count their subgroups as blockDim.x / warpSize and shuffle
+    // across a whole subgroup. A block narrower than one wavefront would make that count 0, so the
+    // reduction would return 0, and the first stage would shuffle lanes outside the block. AMD
+    // wavefronts are 32 or 64 lanes depending on the GPU, so raise the floor to the running
+    // device's width; a 64-lane device gets 64 threads where 32 were asked for, a 32-lane device
+    // is unaffected.
+    {
+        const unsigned int wavefront = static_cast<unsigned int>(cvcuda_hipWavefrontSize());
+        if (block.x < wavefront)
+        {
+            block.x = wavefront;
+        }
+    }
+#endif
+    grid.x = 1;
+    grid.y = batchSize;
+    grid.z = 1;
     computeModel<<<grid, block, 0, stream>>>(srcWrap, dstWrap, srcMean, dstMean, srcShiftSum, dstShiftSum, LtL, W, r, J,
                                              calc_buffer, modelWrap, numPoints, batchSize);
     NVCV_CHECK_THROW(cudaGetLastError());

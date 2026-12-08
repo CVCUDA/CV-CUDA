@@ -152,6 +152,18 @@ install(DIRECTORY include/cvcuda
         FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp")
 
 include(CMakePackageConfigHelpers)
+if(USE_HIP)
+    # The ROCm build links hip::host under the CUDA::cudart_static name, so
+    # consumers need the same mapping instead of the CUDA Toolkit.
+    set(CVCUDA_CONFIG_GPU_DEPENDENCY [[
+find_dependency(hip)
+if(NOT TARGET CUDA::cudart_static)
+    add_library(CUDA::cudart_static INTERFACE IMPORTED)
+    target_link_libraries(CUDA::cudart_static INTERFACE hip::host)
+endif()]])
+else()
+    set(CVCUDA_CONFIG_GPU_DEPENDENCY "find_dependency(CUDAToolkit)")
+endif()
 configure_package_config_file(
     cvcuda-config.cmake.in
     cvcuda-config.cmake

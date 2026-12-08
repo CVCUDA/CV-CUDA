@@ -42,7 +42,7 @@ import time
 import cupy
 import numpy as np
 
-from cvcuda_test_utils import as_cupy_stream
+from cvcuda_test_utils import as_cupy_stream, spin_kernel_source
 
 
 # ----------------------------------------------------------------------
@@ -54,12 +54,14 @@ from cvcuda_test_utils import as_cupy_stream
 # wait will stay comfortably above the 40 ms threshold the tests check.
 # ----------------------------------------------------------------------
 _DELAY_KERNEL = cupy.RawKernel(
-    r"""
+    spin_kernel_source(
+        r"""
 extern "C" __global__ void cvcuda_test_busy_wait(unsigned long long cycles) {
     unsigned long long start = clock64();
     while (clock64() - start < cycles) { /* spin */ }
 }
-""",
+"""
+    ),
     "cvcuda_test_busy_wait",
 )
 

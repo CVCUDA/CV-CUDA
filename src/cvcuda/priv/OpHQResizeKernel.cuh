@@ -355,6 +355,12 @@ std::enable_if_t<NumChannelsT::kHasStaticChannels, typename Wrap::ValueType> __f
 
     if constexpr (kSupportsLdg)
     {
+#if defined(__HIP_PLATFORM_AMD__) || defined(USE_HIP)
+        // HIP's __ldg has no overload for every vector element type (e.g.
+        // ushort4); a plain load is correct (the read-only cache hint is
+        // advisory and maps to a normal load on CDNA anyway).
+        return *GetWrapPtr(wrap, idxs...);
+#else
         if constexpr (std::is_same_v<T, half4>)
         {
             // cuda_fp16.h provides __ldg for __half/__half2 but not for the cuda_tools half4;
@@ -366,6 +372,7 @@ std::enable_if_t<NumChannelsT::kHasStaticChannels, typename Wrap::ValueType> __f
         {
             return __ldg(GetWrapPtr(wrap, idxs...));
         }
+#endif
     }
     else if constexpr (!kSupportsLdg)
     {
@@ -1110,7 +1117,7 @@ void __forceinline__ __device__ ResampleVert(const PassOutWrap outWrap, const Pa
                             }
                             else
                             {
-                                tmp = tmp + flt * cuda::StaticCast<float>(px);
+                                tmp = NVCV_CUDA_ADDMUL(tmp, flt, cuda::StaticCast<float>(px));
                             }
                         }
 

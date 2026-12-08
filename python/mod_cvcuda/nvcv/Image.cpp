@@ -1144,7 +1144,7 @@ std::vector<py::object> ToPython(const nvcv::ImageData &imgData, std::optional<n
             out.emplace_back(ExternalBuffer::Create(
                 DLPackTensor{
                     info,
-                    {kDLCUDA, device}
+                    {kDLGpuDevice, device}
             },
                 owner, exportStream.handle, exportStream.owner));
         }

@@ -32,17 +32,19 @@ import cupy
 import pytest
 
 import cvcuda
-from cvcuda_test_utils import as_cupy_stream
+from cvcuda_test_utils import as_cupy_stream, spin_kernel_source
 
 # GPU-side busy-wait: keeps a stream occupied for long enough that any missing
 # cross-stream barrier surfaces as wrong output.  ~500 ms at 1 GHz SM clock.
 _BUSY_WAIT = cupy.RawKernel(
-    r"""
+    spin_kernel_source(
+        r"""
 extern "C" __global__ void busy_wait(unsigned long long cycles) {
     unsigned long long t = clock64();
     while (clock64() - t < cycles) {}
 }
-""",
+"""
+    ),
     "busy_wait",
 )
 _WAIT_CYCLES = 500_000_000

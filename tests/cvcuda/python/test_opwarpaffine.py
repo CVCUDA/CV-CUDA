@@ -21,19 +21,21 @@ import numpy as np
 
 import cvcuda_util as util
 import cvcuda_tools as cv_tools
-from cvcuda_test_utils import as_cupy_stream
+from cvcuda_test_utils import as_cupy_stream, spin_kernel_source
 
 RNG = np.random.default_rng(0)
 
 _DELAY_KERNEL = cupy.RawKernel(
-    r"""
+    spin_kernel_source(
+        r"""
 extern "C" __global__ void cvcuda_warp_affine_delay(
     unsigned long long cycles)
 {
     unsigned long long start = clock64();
     while (clock64() - start < cycles) { }
 }
-""",
+"""
+    ),
     "cvcuda_warp_affine_delay",
 )
 

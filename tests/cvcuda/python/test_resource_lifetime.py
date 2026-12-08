@@ -52,14 +52,17 @@ import pytest
 
 import cvcuda
 from cvcuda_test_utils import as_cupy_stream as _external_stream
+from cvcuda_test_utils import spin_kernel_source
 
 
-_DELAY_KERNEL_SOURCE = r"""
+_DELAY_KERNEL_SOURCE = spin_kernel_source(
+    r"""
 extern "C" __global__ void cvcuda_test_busy_wait(unsigned long long cycles) {
     unsigned long long start = clock64();
     while (clock64() - start < cycles) {}
 }
 """
+)
 _DELAY_KERNEL_NAME = "cvcuda_test_busy_wait"
 _DELAY_KERNEL = cupy.RawKernel(
     _DELAY_KERNEL_SOURCE,
@@ -631,7 +634,7 @@ def test_rebound_image_layout_export_tracks_current_device():
             image = cvcuda.as_image(second)
             assert image.id == wrapper_id
             exported = image.cuda("HWC")
-            assert exported.__dlpack_device__() == (2, 1)
+            assert exported.__dlpack_device__() == (10 if cupy.cuda.runtime.is_hip else 2, 1)
         print("PASS", flush=True)
         """
     )

@@ -43,6 +43,16 @@ list(APPEND PYPROJ_COMMON_ARGS
     -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
 )
 
+# The sub-builds are separate CMake projects and inherit none of the top-level HIP setup.
+if(USE_HIP)
+    list(APPEND PYPROJ_COMMON_ARGS
+        -DUSE_HIP=ON
+        -DCVCUDA_HIP_COMPAT_DIR=${CVCUDA_HIP_COMPAT_DIR}
+        "-DCMAKE_PREFIX_PATH=${CMAKE_PREFIX_PATH}"
+        -DCVCUDA_ROCTX_LIBRARY=${CVCUDA_ROCTX_LIBRARY}
+    )
+endif()
+
 # The sub-builds are separate CMake projects, so they do not inherit the ccache launcher from
 # cmake/ConfigCCache.cmake; without it every Python extension source recompiled on every build.
 foreach(lang C CXX)

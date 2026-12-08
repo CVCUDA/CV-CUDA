@@ -117,5 +117,9 @@ TEST(CheckErrorTest, cudaErr_to_String)
     auto        res     = nvcv::util::ToString(cudaErrorInvalidValue, &errDesc);
 
     EXPECT_STREQ(errDesc, "invalid argument");
+#if defined(__HIP_PLATFORM_AMD__) || defined(USE_HIP)
+    EXPECT_STREQ(res, "hipErrorInvalidValue");
+#else
     EXPECT_STREQ(res, "cudaErrorInvalidValue");
+#endif
 }

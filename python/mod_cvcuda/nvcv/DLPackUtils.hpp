@@ -57,6 +57,13 @@ DLDataType     ToDLDataType(const nvcv::DataType &dataType);
 DLDataType     ToDLDataType(nvcv::DataKind kind, int bits, int lanes);
 bool           IsCudaAccessible(DLDeviceType devType);
 
+// PyTorch and CuPy built for ROCm tag their GPU tensors kDLROCM.
+#ifdef USE_HIP
+inline constexpr DLDeviceType kDLGpuDevice = kDLROCM;
+#else
+inline constexpr DLDeviceType kDLGpuDevice = kDLCUDA;
+#endif
+
 } // namespace nvcvpy::priv
 
 #endif // NVCV_PYTHON_PRIV_DLPACKUTILS_HPP

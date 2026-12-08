@@ -14,7 +14,9 @@
 # limitations under the License.
 
 find_package(cvcuda REQUIRED)
-find_package(CUDAToolkit REQUIRED)
+if(NOT USE_HIP)
+    find_package(CUDAToolkit REQUIRED)
+endif()
 
 include(${CMAKE_CURRENT_LIST_DIR}/../../cmake/ConfigDLPack.cmake)
 

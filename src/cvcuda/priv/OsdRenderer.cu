@@ -1153,7 +1153,7 @@ static __global__ void render_elements_kernel(int bx, int by, const TextLocation
         return;
 
     int    itext_line       = text_line_begin;
-    uchar4 context_color[4] = {0};
+    uchar4 context_color[4] = {};
 
     for (int i = command_begin; i < command_end; ++i)
     {

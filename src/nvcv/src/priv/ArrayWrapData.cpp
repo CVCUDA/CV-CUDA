@@ -42,7 +42,7 @@ static NVCVResourceType ValidateArrayBuffer(const NVCVArrayData &data)
     {
         cudaPointerAttributes attr;
         cudaError_t err = cudaPointerGetAttributes(&attr, reinterpret_cast<void *>(data.buffer.strided.basePtr));
-#if CUDART_VERSION >= 11000
+#if CUDART_VERSION >= 11000 || defined(__HIP_PLATFORM_AMD__) || defined(USE_HIP)
         if (err == cudaSuccess && attr.type == cudaMemoryTypeUnregistered)
 #else  // CUDART_VERSION < 11.0
         if (err == cudaErrorInvalidValue)

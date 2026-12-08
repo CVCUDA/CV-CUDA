@@ -54,9 +54,11 @@ def test_failed_image_rebind_preserves_stream_state():
 
     script = textwrap.dedent(
         """\
+        import ctypes
         import gc
 
         import cupy
+        import numpy as np
         import cvcuda
 
 
@@ -80,6 +82,55 @@ def test_failed_image_rebind_preserves_stream_state():
                 return self.array.__dlpack__(**kwargs)
 
 
+        class PinnedHostPlane:
+            # A DLPack producer for a pinned host buffer, tagged kDLROCMHost.
+            class Device(ctypes.Structure):
+                _fields_ = [("device_type", ctypes.c_int), ("device_id", ctypes.c_int)]
+
+            class DataType(ctypes.Structure):
+                _fields_ = [("code", ctypes.c_uint8), ("bits", ctypes.c_uint8), ("lanes", ctypes.c_uint16)]
+
+            class Tensor(ctypes.Structure):
+                pass
+
+            Deleter = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+
+            def __init__(self, shape):
+                self.memory = cupy.cuda.alloc_pinned_memory(int(np.prod(shape)))
+                self.shape = (ctypes.c_int64 * len(shape))(*shape)
+                self.strides = (ctypes.c_int64 * len(shape))(*np.empty(shape, np.uint8).strides)
+                self.tensor = self.Tensor()
+                self.tensor.data = self.memory.ptr
+                self.tensor.device = self.Device(11, 0)
+                self.tensor.ndim = len(shape)
+                self.tensor.dtype = self.DataType(1, 8, 1)
+                self.tensor.shape = self.shape
+                self.tensor.strides = self.strides
+                self.tensor.deleter = self.Deleter(0)
+
+            def __dlpack_device__(self):
+                return (11, 0)
+
+            def __dlpack__(self, stream=None, max_version=None, dl_device=None, copy=None):
+                new = ctypes.pythonapi.PyCapsule_New
+                new.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p]
+                new.restype = ctypes.py_object
+                return new(ctypes.addressof(self.tensor), b"dltensor", None)
+
+
+        PinnedHostPlane.Tensor._fields_ = [
+            ("data", ctypes.c_void_p),
+            ("device", PinnedHostPlane.Device),
+            ("ndim", ctypes.c_int),
+            ("dtype", PinnedHostPlane.DataType),
+            ("shape", ctypes.POINTER(ctypes.c_int64)),
+            ("strides", ctypes.POINTER(ctypes.c_int64)),
+            ("byte_offset", ctypes.c_uint64),
+            ("manager_ctx", ctypes.c_void_p),
+            ("deleter", PinnedHostPlane.Deleter),
+        ]
+
+
         cvcuda.clear_cache()
         source = cupy.zeros((6, 8), dtype=cupy.uint8)
         image = cvcuda.as_image(source)
@@ -95,12 +146,18 @@ def test_failed_image_rebind_preserves_stream_state():
         gc.collect()
         assert cupy.cuda.runtime.streamQuery(handle) == 0
 
-        managed_mem = cupy.cuda.malloc_managed(3 * 4 * 2)
-        managed_plane = cupy.ndarray((3, 4, 2), dtype=cupy.uint8, memptr=managed_mem)
+        if cupy.cuda.runtime.is_hip:
+            # DLPack has no ROCm managed device type: managed memory is kDLROCM,
+            # the same device as the first plane, so mix in a host plane instead.
+            other_plane = PinnedHostPlane((3, 4, 2))
+        else:
+            managed_mem = cupy.cuda.malloc_managed(3 * 4 * 2)
+            managed_plane = cupy.ndarray((3, 4, 2), dtype=cupy.uint8, memptr=managed_mem)
+            other_plane = DLPackOnly(managed_plane)
 
         try:
             try:
-                cvcuda.as_image([DLPackOnly(source), DLPackOnly(managed_plane)])
+                cvcuda.as_image([DLPackOnly(source), other_plane])
             except RuntimeError as exc:
                 assert "All buffers must belong to the same device" in str(exc)
             else:

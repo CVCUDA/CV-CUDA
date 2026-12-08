@@ -24,8 +24,11 @@ if(BUILD_TESTS_CPP)
 endif()
 
 if(BUILD_TESTS_PYTHON AND BUILD_PYTHON)
-    # NVTX injection probe used by the python NVTX marker test
-    add_subdirectory(nvtx_probe)
+    # NVTX injection probe used by the python NVTX marker test. roctx has no
+    # injection API, so on ROCm the probe is absent and the marker test is skipped.
+    if(NOT USE_HIP)
+        add_subdirectory(nvtx_probe)
+    endif()
     if("${PYTHON_VERSIONS}" MATCHES "(^|;)3\\.[0-9]+t(;|$)")
         add_subdirectory(free_threading_probe)
     endif()

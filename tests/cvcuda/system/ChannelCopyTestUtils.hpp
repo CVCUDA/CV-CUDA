@@ -394,6 +394,14 @@ inline std::vector<nvcv::ImageFormat> InvalidImageFormats()
 
 inline void CheckCudaArrayRejected()
 {
+#ifdef USE_HIP
+    // Arrays need image support, which not every AMD GPU has.
+    int device = 0, imageSupport = 0;
+    NVCV_CHECK_THROW(hipGetDevice(&device));
+    NVCV_CHECK_THROW(hipDeviceGetAttribute(&imageSupport, hipDeviceAttributeImageSupport, device));
+    if (!imageSupport)
+        GTEST_SKIP() << "The device has no image support, so it cannot allocate an array";
+#endif
     cudaArray_t allocation = nullptr;
     const auto  descriptor = cudaCreateChannelDesc<unsigned char>();
     NVCV_CHECK_THROW(cudaMallocArray(&allocation, &descriptor, 7, 3));

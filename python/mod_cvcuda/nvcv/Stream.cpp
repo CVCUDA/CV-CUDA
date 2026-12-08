@@ -1042,7 +1042,13 @@ Stream::Stream(IExternalStream &extStream)
     , m_handleOwner(std::make_shared<StreamHandleOwner>(m_handle, m_key.deviceId(), false, extStream.wrappedObject(),
                                                         extStream.retainsHandleLifetime()))
 {
-    if (unsigned int flags; cudaStreamGetFlags(m_handle, &flags) != cudaSuccess)
+#ifdef USE_HIP
+    // hipStreamGetFlags rejects the null stream and faults on hipStreamLegacy; both are always valid.
+    const bool isDefaultStream = m_handle == nullptr || m_handle == cudaStreamLegacy;
+#else
+    const bool isDefaultStream = false;
+#endif
+    if (unsigned int flags; !isDefaultStream && cudaStreamGetFlags(m_handle, &flags) != cudaSuccess)
     {
         throw StreamError("Invalid cuda stream");
     }

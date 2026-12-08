@@ -22,23 +22,26 @@ import numpy as np
 import pytest
 
 import cvcuda
-from cvcuda_test_utils import as_cupy_stream
+from cvcuda_test_utils import as_cupy_stream, spin_kernel_source
 
 
 _DELAY_KERNEL = cupy.RawKernel(
-    r"""
+    spin_kernel_source(
+        r"""
 extern "C" __global__ void cvcuda_native_binding_delay(
     unsigned long long cycles)
 {
     unsigned long long start = clock64();
     while (clock64() - start < cycles) { }
 }
-""",
+"""
+    ),
     "cvcuda_native_binding_delay",
 )
 
 _GATE_KERNEL = cupy.RawKernel(
-    r"""
+    spin_kernel_source(
+        r"""
 extern "C" __global__ void cvcuda_native_binding_gate(
     unsigned int *release, unsigned long long timeoutCycles)
 {
@@ -46,7 +49,8 @@ extern "C" __global__ void cvcuda_native_binding_gate(
     while (atomicAdd(release, 0U) == 0U
            && clock64() - start < timeoutCycles) { }
 }
-""",
+"""
+    ),
     "cvcuda_native_binding_gate",
 )
 

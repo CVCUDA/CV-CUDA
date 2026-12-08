@@ -25,6 +25,23 @@ set_directory_properties(PROPERTIES COMPILE_OPTIONS "${COMPILE_WARNINGS}")
 
 set(CMAKE_POSITION_INDEPENDENT_CODE true)
 
+if(USE_HIP)
+    # Same host-side setup as the top-level HIP build: the bindings are host code
+    # spelled with the CUDA runtime names, resolved by the force-included compat header.
+    add_compile_definitions(USE_HIP __HIP_PLATFORM_AMD__)
+    include_directories(BEFORE "${CVCUDA_HIP_COMPAT_DIR}")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -include ${CVCUDA_HIP_COMPAT_DIR}/CvCudaHipCompat.h")
+
+    find_package(hip REQUIRED)
+    include_directories(SYSTEM ${hip_INCLUDE_DIRS})
+
+    foreach(_cudalib cudart_static cuda_driver)
+        add_library(CUDA::${_cudalib} INTERFACE IMPORTED)
+        target_link_libraries(CUDA::${_cudalib} INTERFACE hip::host)
+    endforeach()
+    target_link_libraries(CUDA::cudart_static INTERFACE ${CVCUDA_ROCTX_LIBRARY})
+endif()
+
 string(REGEX MATCH "^[0-9]+\\.[0-9]+" CVCUDA_PYTHON_VERSION "${PYTHON_VERSION}")
 find_program(CVCUDA_PYTHON_EXECUTABLE NAMES python${PYTHON_VERSION} REQUIRED)
 set(Python_EXECUTABLE "${CVCUDA_PYTHON_EXECUTABLE}" CACHE FILEPATH

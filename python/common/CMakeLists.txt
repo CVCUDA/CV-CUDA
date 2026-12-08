@@ -14,7 +14,9 @@
 # limitations under the License.
 
 find_package(cvcuda REQUIRED)
-find_package(CUDAToolkit REQUIRED)
+if(NOT USE_HIP)
+    find_package(CUDAToolkit REQUIRED)
+endif()
 
 add_library(cvcuda_python_common STATIC
     Assert.cpp

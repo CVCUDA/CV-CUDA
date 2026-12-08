@@ -38,18 +38,21 @@ import cupy
 import pytest
 
 import cvcuda
+from cvcuda_test_utils import spin_kernel_source
 
 # GPU-side busy-wait kernel (idiom borrowed from test_interop_cai_stream.py).
 # Runs on an SM and does not require host callbacks, so pytest's GIL is not
 # involved.  ~500 ms on a 1 GHz SM clock — comfortably above any host-side
 # event-record/event-wait latency we might race against.
 _DELAY_KERNEL = cupy.RawKernel(
-    r"""
+    spin_kernel_source(
+        r"""
 extern "C" __global__ void cvcuda_test_busy_wait(unsigned long long cycles) {
     unsigned long long start = clock64();
     while (clock64() - start < cycles) { /* spin */ }
 }
-""",
+"""
+    ),
     "cvcuda_test_busy_wait",
 )
 

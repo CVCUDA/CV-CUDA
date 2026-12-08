@@ -4,7 +4,7 @@
 @PACKAGE_INIT@
 
 include(CMakeFindDependencyMacro)
-find_dependency(CUDAToolkit)
+@CVCUDA_CONFIG_GPU_DEPENDENCY@
 # Support direct installs and package-manager versioned config-directory symlinks.
 find_dependency(nvcv_types @NVCV_VERSION_API@ CONFIG
     HINTS

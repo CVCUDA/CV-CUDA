@@ -56,7 +56,7 @@ _POST_SUBMIT_HOLD_FAILURE_SCRIPT = textwrap.dedent(
     import cvcuda
 
     stream = cvcuda.Stream()
-    from cvcuda_test_utils import as_cupy_stream
+    from cvcuda_test_utils import as_cupy_stream, spin_kernel_source
 
     external_stream = as_cupy_stream(stream.handle)
     src = cvcuda.Tensor((1, 8, 8, 1), np.uint8, "NHWC")
@@ -69,7 +69,7 @@ _POST_SUBMIT_HOLD_FAILURE_SCRIPT = textwrap.dedent(
     cvcuda.internal.drain_pending_releases()
 
     delay = cp.RawKernel(
-        r'''\\
+        spin_kernel_source(r'''\\
         extern "C" __global__ void delay(unsigned long long cycles)
         {
             unsigned long long start = clock64();
@@ -77,7 +77,7 @@ _POST_SUBMIT_HOLD_FAILURE_SCRIPT = textwrap.dedent(
             {
             }
         }
-        ''',
+        '''),
         "delay",
     )
     delay((1,), (1,), (np.uint64(500_000_000),), stream=external_stream)
@@ -490,10 +490,11 @@ def test_external_stream_owner_is_not_displaced_off_gil():
             import cupy as cp
             import cvcuda
             import numpy as np
+            from cvcuda_test_utils import spin_kernel_source
 
             producer = cp.cuda.Stream(non_blocking=True)
             delay = cp.RawKernel(
-                r'''\
+                spin_kernel_source(r'''\
                 extern "C" __global__ void delay(unsigned long long cycles)
                 {
                     unsigned long long start = clock64();
@@ -501,7 +502,7 @@ def test_external_stream_owner_is_not_displaced_off_gil():
                     {
                     }
                 }
-                ''',
+                '''),
                 "delay",
             )
             delay((1,), (1,), (np.uint64(1),), stream=producer)
