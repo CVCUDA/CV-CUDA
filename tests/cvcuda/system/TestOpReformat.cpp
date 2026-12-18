@@ -27,8 +27,13 @@
 #include <nvcv/TensorDataAccess.hpp>
 
 #include <algorithm>
+#include <array>
 #include <iostream>
+#include <limits>
+#include <map>
+#include <memory>
 #include <random>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -37,6 +42,333 @@ namespace cuda  = nvcv::cuda;
 namespace ttype = nvcv::test::type;
 
 using uchar = unsigned char;
+
+struct SparseReformatSpec
+{
+    nvcv::TensorShape      shape;
+    std::array<int64_t, 4> strides{};
+    std::array<int64_t, 4> extents{};
+    std::array<int, 4>     axes{};
+    int                    rank;
+    int64_t                bytes;
+};
+
+static const char *InverseReformatLayout(const char *layout)
+{
+    const nvcv::TensorLayout tensorLayout{layout};
+    if (tensorLayout == nvcv::TENSOR_NHWC)
+    {
+        return "NCHW";
+    }
+    if (tensorLayout == nvcv::TENSOR_NCHW)
+    {
+        return "NHWC";
+    }
+    if (tensorLayout == nvcv::TENSOR_HWC)
+    {
+        return "CHW";
+    }
+    return "HWC";
+}
+
+static SparseReformatSpec MakeSparseReformatSpec(const char *layout, char wideAxis, bool wide, int scalarBytes)
+{
+    const nvcv::TensorLayout tensorLayout{layout};
+    const bool               batched    = tensorLayout == nvcv::TENSOR_NHWC || tensorLayout == nvcv::TENSOR_NCHW;
+    const bool               planar     = tensorLayout == nvcv::TENSOR_NCHW || tensorLayout == nvcv::TENSOR_CHW;
+    const int                samples    = wideAxis == 'N' ? 2 : 1;
+    const int                channels   = wideAxis == 'C' ? 2 : 1;
+    const int                rows       = wideAxis == 'H' ? 2 : 1;
+    constexpr int            cols       = 16;
+    constexpr int64_t        wideStride = static_cast<int64_t>(std::numeric_limits<int32_t>::max()) + 129;
+
+    SparseReformatSpec spec{};
+    spec.rank = batched ? 4 : 3;
+    spec.axes = planar ? std::array<int, 4>{0, 1, 2, 3} : std::array<int, 4>{0, 2, 3, 1};
+    if (!batched)
+    {
+        spec.axes = planar ? std::array<int, 4>{1, 2, 3, 0} : std::array<int, 4>{2, 3, 1, 0};
+    }
+    const std::array<int64_t, 4> logical{samples, channels, rows, cols};
+    const std::array<char, 4>    labels{'N', 'C', 'H', 'W'};
+    int64_t                      stride = scalarBytes;
+    spec.bytes                          = scalarBytes;
+    for (int axis = spec.rank - 1; axis >= 0; --axis)
+    {
+        const int logicalAxis = spec.axes[axis];
+        spec.extents[axis]    = logical[logicalAxis];
+        if (wide && labels[logicalAxis] == wideAxis)
+        {
+            stride = wideStride;
+        }
+        spec.strides[axis] = stride;
+        spec.bytes += (spec.extents[axis] - 1) * stride;
+        stride *= spec.extents[axis];
+    }
+    spec.shape = nvcv::TensorShape{spec.extents.data(), spec.rank, tensorLayout};
+    return spec;
+}
+
+static int64_t SparseReformatOffset(const SparseReformatSpec &spec, const std::array<int, 4> &coordinate)
+{
+    int64_t offset = 0;
+    for (int axis = 0; axis < spec.rank; ++axis)
+    {
+        offset += coordinate[spec.axes[axis]] * spec.strides[axis];
+    }
+    return offset;
+}
+
+static nvcv::Tensor WrapSparseReformatTensor(NVCVByte *base, const SparseReformatSpec &spec, nvcv::DataType dtype)
+{
+    nvcv::TensorDataStridedCuda::Buffer buffer{};
+    buffer.basePtr = base;
+    std::copy_n(spec.strides.data(), spec.rank, buffer.strides);
+    return nvcv::TensorWrapData(nvcv::TensorDataStridedCuda{spec.shape, dtype, buffer});
+}
+
+static void TransferSparseReformatBytes(NVCVByte *base, const std::map<int64_t, uint8_t> &bytes, bool verify,
+                                        bool initializeOutput = false)
+{
+    auto current = bytes.begin();
+    while (current != bytes.end())
+    {
+        const int64_t        first = current->first;
+        std::vector<uint8_t> expected;
+        do
+        {
+            expected.push_back(current->second);
+            ++current;
+        }
+        while (current != bytes.end() && current->first == first + static_cast<int64_t>(expected.size()));
+        std::vector<uint8_t> actual(expected.size(), 0xCD);
+        if (verify)
+        {
+            ASSERT_EQ(cudaSuccess, cudaMemcpy(actual.data(), base + first, actual.size(), cudaMemcpyDeviceToHost));
+            EXPECT_EQ(expected, actual) << "byte offset " << first;
+        }
+        else
+        {
+            ASSERT_EQ(cudaSuccess, cudaMemcpy(base + first, initializeOutput ? actual.data() : expected.data(),
+                                              expected.size(), cudaMemcpyHostToDevice));
+        }
+    }
+}
+
+static void RunSparseReformatCase(const char *wideLayout, char wideAxis, bool wideOutput,
+                                  nvcv::DataType dtype = nvcv::TYPE_U8, bool sameLayout = false)
+{
+    const char *otherLayout = sameLayout ? wideLayout : InverseReformatLayout(wideLayout);
+    const int   scalarBytes = dtype.strideBytes();
+    const auto  source
+        = MakeSparseReformatSpec(wideOutput ? otherLayout : wideLayout, wideAxis, !wideOutput, scalarBytes);
+    const auto destination
+        = MakeSparseReformatSpec(wideOutput ? wideLayout : otherLayout, wideAxis, wideOutput, scalarBytes);
+    SCOPED_TRACE(::testing::Message() << wideLayout << ':' << wideAxis << " output=" << wideOutput
+                                      << " dtype=" << dtype);
+    ASSERT_GT(std::max(source.bytes, destination.bytes), std::numeric_limits<int32_t>::max());
+
+    const size_t sourceAllocationBytes      = source.bytes + 32;
+    const size_t destinationAllocationBytes = destination.bytes + 32;
+    size_t       freeBytes                  = 0;
+    size_t       totalBytes                 = 0;
+    const auto   memoryStatus               = cudaMemGetInfo(&freeBytes, &totalBytes);
+    SCOPED_TRACE(::testing::Message() << "Required device allocations: one wide tensor and one compact tensor; source="
+                                      << sourceAllocationBytes << " destination=" << destinationAllocationBytes
+                                      << " combined=" << sourceAllocationBytes + destinationAllocationBytes
+                                      << " free=" << freeBytes << " total=" << totalBytes << " bytes");
+    ASSERT_EQ(cudaSuccess, memoryStatus) << "Cannot check GPU memory prerequisite: "
+                                         << cudaGetErrorString(memoryStatus);
+    ASSERT_GE(freeBytes, sourceAllocationBytes + destinationAllocationBytes)
+        << "Insufficient free GPU memory for required wide-stride qualification";
+
+    void                                      *sourceAllocation = nullptr;
+    const auto                                 sourceStatus     = cudaMalloc(&sourceAllocation, sourceAllocationBytes);
+    std::unique_ptr<void, decltype(&cudaFree)> sourceStorage(sourceAllocation, &cudaFree);
+    ASSERT_EQ(cudaSuccess, sourceStatus) << "Source allocation failed: " << cudaGetErrorString(sourceStatus);
+    void      *destinationAllocation = nullptr;
+    const auto destinationStatus     = cudaMalloc(&destinationAllocation, destinationAllocationBytes);
+    std::unique_ptr<void, decltype(&cudaFree)> destinationStorage(destinationAllocation, &cudaFree);
+    ASSERT_EQ(cudaSuccess, destinationStatus)
+        << "Destination allocation failed: " << cudaGetErrorString(destinationStatus);
+    auto *sourceBase      = static_cast<NVCVByte *>(sourceAllocation) + 16;
+    auto *destinationBase = static_cast<NVCVByte *>(destinationAllocation) + 16;
+
+    std::map<int64_t, uint8_t> sourceBytes;
+    std::map<int64_t, uint8_t> destinationBytes;
+    const int                  samples         = wideAxis == 'N' ? 2 : 1;
+    const int                  channels        = wideAxis == 'C' ? 2 : 1;
+    const int                  rows            = wideAxis == 'H' ? 2 : 1;
+    const int                  pixelsPerSample = channels * rows * 16;
+    for (int element = 0; element < samples * pixelsPerSample; ++element)
+    {
+        const std::array<int, 4> coordinate{element / pixelsPerSample, (element / (rows * 16)) % channels,
+                                            (element / 16) % rows, element % 16};
+        const int64_t            sourceOffset      = SparseReformatOffset(source, coordinate);
+        const int64_t            destinationOffset = SparseReformatOffset(destination, coordinate);
+        for (int byte = 0; byte < scalarBytes; ++byte)
+        {
+            const auto value                           = static_cast<uint8_t>(element * 29 + byte * 37 + 11);
+            sourceBytes[sourceOffset + byte]           = value;
+            destinationBytes[destinationOffset + byte] = value;
+        }
+    }
+    const auto addGuards = [](std::map<int64_t, uint8_t> &bytes, uint8_t value)
+    {
+        const auto elements = bytes;
+        for (const auto &[offset, unused] : elements)
+        {
+            bytes.try_emplace(offset - 1, value);
+            bytes.try_emplace(offset + 1, value);
+        }
+    };
+    addGuards(sourceBytes, 0xA5);
+    addGuards(destinationBytes, 0xCD);
+    ASSERT_NO_FATAL_FAILURE(TransferSparseReformatBytes(sourceBase, sourceBytes, false));
+    ASSERT_NO_FATAL_FAILURE(TransferSparseReformatBytes(destinationBase, destinationBytes, false, true));
+    auto sourceTensor      = WrapSparseReformatTensor(sourceBase, source, dtype);
+    auto destinationTensor = WrapSparseReformatTensor(destinationBase, destination, dtype);
+
+    cudaStream_t streamHandle = nullptr;
+    ASSERT_EQ(cudaSuccess, cudaStreamCreate(&streamHandle));
+    std::unique_ptr<std::remove_pointer_t<cudaStream_t>, decltype(&cudaStreamDestroy)> stream(streamHandle,
+                                                                                              &cudaStreamDestroy);
+    cvcuda::Reformat                                                                   reformat;
+    ASSERT_NO_THROW(reformat(stream.get(), sourceTensor, destinationTensor));
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream.get()));
+    ASSERT_NO_FATAL_FAILURE(TransferSparseReformatBytes(destinationBase, destinationBytes, true));
+    ASSERT_NO_FATAL_FAILURE(TransferSparseReformatBytes(sourceBase, sourceBytes, true));
+}
+
+class OpReformatWideAddressing : public ::testing::TestWithParam<std::tuple<const char *, char, bool>>
+{
+};
+
+TEST_P(OpReformatWideAddressing, sparse_offsets_above_2gib)
+{
+    const auto &[layout, axis, output] = GetParam();
+    RunSparseReformatCase(layout, axis, output);
+}
+
+INSTANTIATE_TEST_SUITE_P(SourceAndDestination, OpReformatWideAddressing,
+                         ::testing::Values(std::make_tuple("NHWC", 'N', false), std::make_tuple("NHWC", 'N', true),
+                                           std::make_tuple("NCHW", 'N', false), std::make_tuple("NCHW", 'N', true),
+                                           std::make_tuple("NHWC", 'H', false), std::make_tuple("NHWC", 'H', true),
+                                           std::make_tuple("NCHW", 'H', false), std::make_tuple("NCHW", 'H', true),
+                                           std::make_tuple("HWC", 'H', false), std::make_tuple("HWC", 'H', true),
+                                           std::make_tuple("CHW", 'H', false), std::make_tuple("CHW", 'H', true),
+                                           std::make_tuple("NCHW", 'C', false), std::make_tuple("NCHW", 'C', true),
+                                           std::make_tuple("CHW", 'C', false), std::make_tuple("CHW", 'C', true)));
+
+static void RunSparseReformatBothDirections(const char *layout, nvcv::DataType dtype, bool sameLayout)
+{
+    ASSERT_NO_FATAL_FAILURE(RunSparseReformatCase(layout, 'H', false, dtype, sameLayout));
+    ASSERT_NO_FATAL_FAILURE(RunSparseReformatCase(layout, 'H', true, dtype, sameLayout));
+}
+
+TEST(OpReformat, sparse_wide_scalar_types)
+{
+    for (const auto dtype : {nvcv::TYPE_S8, nvcv::TYPE_U16, nvcv::TYPE_S16, nvcv::TYPE_S32, nvcv::TYPE_F16,
+                             nvcv::TYPE_F32, nvcv::TYPE_F64})
+    {
+        ASSERT_NO_FATAL_FAILURE(RunSparseReformatBothDirections("NCHW", dtype, false));
+    }
+}
+
+TEST(OpReformat, sparse_wide_same_layout_copy)
+{
+    for (const char *layout : {"NHWC", "NCHW", "HWC", "CHW"})
+    {
+        ASSERT_NO_FATAL_FAILURE(RunSparseReformatBothDirections(layout, nvcv::TYPE_U8, true));
+    }
+}
+
+static void RunUnusedWideReformatStrides(cvcuda::Reformat &reformat, NVCVByte *sourceBase, NVCVByte *destinationBase,
+                                         const char *layout, bool output)
+{
+    const bool batched = nvcv::TensorLayout{layout}.rank() == 4;
+    SCOPED_TRACE(::testing::Message() << layout << " output=" << output);
+    auto  source      = MakeSparseReformatSpec(layout, batched ? 'H' : 'N', false, 1);
+    auto  destination = source;
+    auto &modified    = output ? destination : source;
+    ASSERT_EQ(modified.extents[0], 1);
+    modified.strides[0] = static_cast<int64_t>(std::numeric_limits<int32_t>::max()) + 129;
+    std::map<int64_t, uint8_t> expected;
+    for (int64_t offset = 0; offset < source.bytes; ++offset)
+    {
+        expected[offset] = static_cast<uint8_t>(offset * 29 + 11);
+    }
+    ASSERT_NO_FATAL_FAILURE(TransferSparseReformatBytes(sourceBase, expected, false));
+    ASSERT_NO_FATAL_FAILURE(TransferSparseReformatBytes(destinationBase, expected, false, true));
+    auto sourceTensor      = WrapSparseReformatTensor(sourceBase, source, nvcv::TYPE_U8);
+    auto destinationTensor = WrapSparseReformatTensor(destinationBase, destination, nvcv::TYPE_U8);
+    ASSERT_NO_THROW(reformat(nullptr, sourceTensor, destinationTensor));
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(nullptr));
+    ASSERT_NO_FATAL_FAILURE(TransferSparseReformatBytes(destinationBase, expected, true));
+    modified.strides[0] = -1;
+    sourceTensor        = WrapSparseReformatTensor(sourceBase, source, nvcv::TYPE_U8);
+    destinationTensor   = WrapSparseReformatTensor(destinationBase, destination, nvcv::TYPE_U8);
+    EXPECT_EQ(NVCV_ERROR_INVALID_ARGUMENT,
+              nvcv::ProtectCall([&] { reformat(nullptr, sourceTensor, destinationTensor); }));
+}
+
+TEST(OpReformat, unused_wide_strides_and_negative_storage)
+{
+    void *allocation = nullptr;
+    ASSERT_EQ(cudaSuccess, cudaMalloc(&allocation, 256));
+    std::unique_ptr<void, decltype(&cudaFree)> storage(allocation, &cudaFree);
+    auto                                      *sourceBase      = static_cast<NVCVByte *>(allocation) + 16;
+    auto                                      *destinationBase = static_cast<NVCVByte *>(allocation) + 128;
+    cvcuda::Reformat                           reformat;
+    for (const char *layout : {"NHWC", "NCHW", "HWC", "CHW"})
+    {
+        for (const bool output : {false, true})
+        {
+            ASSERT_NO_FATAL_FAILURE(
+                RunUnusedWideReformatStrides(reformat, sourceBase, destinationBase, layout, output));
+        }
+    }
+}
+
+static void SetOverflowingReformatStride(SparseReformatSpec &spec)
+{
+    for (int dimension = 0; dimension < spec.rank; ++dimension)
+    {
+        if (spec.extents[dimension] == 2)
+        {
+            spec.strides[dimension] = std::numeric_limits<int64_t>::max();
+            return;
+        }
+    }
+}
+
+TEST(OpReformat_Negative, int64_span_overflow_before_copy_or_kernel)
+{
+    void *allocation = nullptr;
+    ASSERT_EQ(cudaSuccess, cudaMalloc(&allocation, 256));
+    std::unique_ptr<void, decltype(&cudaFree)> storage(allocation, &cudaFree);
+    auto                                      *sourceBase      = static_cast<NVCVByte *>(allocation) + 16;
+    auto                                      *destinationBase = static_cast<NVCVByte *>(allocation) + 128;
+    cvcuda::Reformat                           reformat;
+    for (const char *layout : {"NHWC", "NCHW", "HWC", "CHW"})
+    {
+        const bool batched = nvcv::TensorLayout{layout}.rank() == 4;
+        for (int variant = 0; variant < 4; ++variant)
+        {
+            const bool output     = (variant & 1) != 0;
+            const bool sameLayout = (variant & 2) != 0;
+            SCOPED_TRACE(::testing::Message() << layout << " output=" << output << " identity=" << sameLayout);
+            const char *otherLayout = sameLayout ? layout : InverseReformatLayout(layout);
+            auto        source      = MakeSparseReformatSpec(layout, batched ? 'N' : 'H', false, 1);
+            auto        destination = MakeSparseReformatSpec(otherLayout, batched ? 'N' : 'H', false, 1);
+            SetOverflowingReformatStride(output ? destination : source);
+            auto sourceTensor      = WrapSparseReformatTensor(sourceBase, source, nvcv::TYPE_U8);
+            auto destinationTensor = WrapSparseReformatTensor(destinationBase, destination, nvcv::TYPE_U8);
+            EXPECT_EQ(NVCV_ERROR_INVALID_ARGUMENT,
+                      nvcv::ProtectCall([&] { reformat(nullptr, sourceTensor, destinationTensor); }));
+        }
+    }
+}
 
 template<typename T>
 inline T &ValueAt(std::vector<uint8_t> &vec, const long4_16a &pitches, int b, int y, int x, int c,
@@ -182,7 +514,7 @@ TYPED_TEST(OpReformat, correct_output)
 
     std::vector<uint8_t> inVec(inBufSize);
 
-    std::default_random_engine    randEng(0);
+    std::default_random_engine    randEng(0); // NOSONAR: test data only.
     std::uniform_int_distribution rand(0u, 255u);
 
     std::ranges::generate(inVec, [&rand, &randEng]() { return rand(randEng); });

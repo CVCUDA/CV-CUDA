@@ -24,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import cupy as cp  # noqa: E402
 import cvcuda  # noqa: E402
 from python_bench_utils import (  # noqa: E402
+    get_layout,
     get_input_kind,
     parse_shape,
     get_dtype,
@@ -45,10 +46,7 @@ def medianblur(state):
     num_channels = get_num_channels(dtype_str)
     ksize_str = state.get_string("kernelSize")
     input_kind = get_input_kind(state.get_string("inputKind"))
-    try:
-        layout = state.get_string("layout")
-    except (KeyError, RuntimeError):
-        layout = "NHWC"
+    layout = get_layout(state)
     device_id = state.get_device()
 
     ksize = parse_shape(ksize_str)

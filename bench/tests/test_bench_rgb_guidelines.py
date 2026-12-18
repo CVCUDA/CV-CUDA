@@ -129,8 +129,8 @@ def _is_round(n: int) -> bool:
     return n <= 4 or (n & (n - 1)) == 0 or n % 4 == 0
 
 
-def _max_tensor_elems(body, shape: str):
-    """Largest input/output tensor represented by a resize profile."""
+def _tensor_elems(body, shape: str):
+    """Input and largest output pixel counts represented by a resize profile."""
     try:
         dims = [int(x) for x in shape.split("x")]
     except ValueError:
@@ -138,11 +138,11 @@ def _max_tensor_elems(body, shape: str):
 
     input_elems = math.prod(dims)
     if len(dims) != 3:
-        return input_elems
+        return input_elems, input_elems
 
     batch, height, width = dims
     resize_types = body.get("string_axes", {}).get("resizeType", [])
-    output_elems = [input_elems]
+    output_elems = []
     for output_shape in body.get("string_axes", {}).get("outputShape", []):
         output_height, output_width = map(int, output_shape.split("x"))
         output_elems.append(batch * output_height * output_width)
@@ -154,7 +154,7 @@ def _max_tensor_elems(body, shape: str):
                 int(dim) for dim in resize_type.removeprefix("TARGET_").split("x")
             )
             output_elems.append(batch * target_height * target_width)
-    return max(output_elems)
+    return input_elems, max(output_elems, default=input_elems)
 
 
 CATS = _load_manifest()
@@ -246,6 +246,18 @@ def test_r4_cat_a_has_advanced_rgba_mirror():
 # ---------------------------------------------------------------------------
 # R6 — batch sizes follow explicit patterns or the legacy round-size convention.
 # ---------------------------------------------------------------------------
+def _batch_pattern_valid(count, batch_cases):
+    if count is None or count <= 0:
+        return False
+    if batch_cases is None:
+        return _is_round(count)
+    return bool(batch_cases) and all(
+        batch_case == "uniform"
+        or (batch_case in ("ordinary", "mixed-singleton") and count % 3 == 0)
+        for batch_case in batch_cases
+    )
+
+
 def test_r6_batch_sizes_match_input_pattern():
     """Uniform batches allow any positive N; heterogeneous patterns repeat triples."""
     bad = []
@@ -255,19 +267,7 @@ def test_r6_batch_sizes_match_input_pattern():
         batch_cases = body.get("string_axes", {}).get("batchCase")
         for shape in _shapes(body):
             count = _batch(shape)
-            if count is None or count <= 0:
-                valid = False
-            elif batch_cases is None:
-                valid = _is_round(count)
-            else:
-                valid = bool(batch_cases) and all(
-                    batch_case == "uniform"
-                    or (
-                        batch_case in ("ordinary", "mixed-singleton") and count % 3 == 0
-                    )
-                    for batch_case in batch_cases
-                )
-            if not valid:
+            if not _batch_pattern_valid(count, batch_cases):
                 bad.append(f"{key}: N={count} ({shape}), batchCase={batch_cases}")
     assert not bad, (
         "Cat-A batch sizes must match their batchCase or legacy round-size convention:\n  "
@@ -309,19 +309,41 @@ def test_r6_respects_explicit_batch_patterns(monkeypatch, count, batch_cases, va
 # ---------------------------------------------------------------------------
 # R8 — no tensor exceeds 2 GB (TensorWrap32), input or EXPAND output.
 # ---------------------------------------------------------------------------
+def _pixel_bytes(dtype, channels):
+    if channels:
+        return _BASE_BYTES[_base(dtype)] * max(channels)
+    return _dtype_bytes(dtype)
+
+
 def test_r8_no_tensor_exceeds_2gb():
     bad = []
     for op, key, body in _profiles():
         channels = body.get("int64_axes", {}).get("numChannels")
         for dt in body.get("dtypes", []):
-            pixel_bytes = (
-                _BASE_BYTES[_base(dt)] * max(channels) if channels else _dtype_bytes(dt)
-            )
+            pixel_bytes = _pixel_bytes(dt, channels)
             for shape in _shapes(body):
-                elems = _max_tensor_elems(body, shape)
+                elems = _tensor_elems(body, shape)
                 if elems is None:
                     continue
-                nbytes = elems * pixel_bytes
+                input_elems, output_elems = elems
+                # TvResize's explicit outputShape describes its mixed-dtype destination.
+                output_types = (
+                    body.get("string_axes", {}).get("outDataType", ["same"])
+                    if op == "tvresize"
+                    else ["same"]
+                )
+                output_channels = channels or [_channels(dt)]
+                output_pixel_bytes = max(
+                    (
+                        pixel_bytes
+                        if output_type == "same"
+                        else _pixel_bytes(output_type, output_channels)
+                    )
+                    for output_type in output_types
+                )
+                nbytes = max(
+                    input_elems * pixel_bytes, output_elems * output_pixel_bytes
+                )
                 if nbytes >= TWO_GB:
                     bad.append(f"{key}: {dt} {shape} = {nbytes/1e9:.2f} GB")
     assert not bad, "Configs exceeding the 2 GB TensorWrap32 limit:\n  " + "\n  ".join(
@@ -363,6 +385,33 @@ def test_r8_channel_and_output_accounting(
         test_r8_no_tensor_exceeds_2gb()
 
 
+@pytest.mark.parametrize(
+    "output_dtype,exceeds_limit", [("same", False), ("float32", True)]
+)
+@pytest.mark.parametrize("dtype,channels", [("uchar3", None), ("uint8", 3)])
+def test_r8_mixed_output_dtype_accounting(
+    monkeypatch, output_dtype, exceeds_limit, dtype, channels
+):
+    profile = {
+        "dtypes": [dtype],
+        "string_axes": {
+            "shape": ["1x32x32"],
+            "outputShape": ["16384x16384"],
+            "outDataType": [output_dtype],
+        },
+    }
+    if channels is not None:
+        profile["int64_axes"] = {"numChannels": [channels]}
+    monkeypatch.setitem(
+        globals(), "_profiles", lambda: [("tvresize", "mixed-output", profile)]
+    )
+    if exceeds_limit:
+        with pytest.raises(AssertionError, match="Configs exceeding"):
+            test_r8_no_tensor_exceeds_2gb()
+    else:
+        test_r8_no_tensor_exceeds_2gb()
+
+
 # ---------------------------------------------------------------------------
 # R10 — inputKind is the string container selector everywhere. Operator-specific
 # API variants TensorBatch, TensorScalar, ScalarGamma, and VarShapeToTensor are
@@ -383,8 +432,10 @@ def test_r10_input_kind_is_valid():
         invalid = [v for v in kinds if v not in allowed]
         if op != "hqresize" and "TensorBatch" in kinds:
             invalid.append("TensorBatch (only HQResize supports it)")
-        if op != "normalize" and "TensorScalar" in kinds:
-            invalid.append("TensorScalar (only Normalize supports it)")
+        if op not in {"normalize", "brightnesscontrast"} and "TensorScalar" in kinds:
+            invalid.append(
+                "TensorScalar (only Normalize and BrightnessContrast support it)"
+            )
         if op != "gammacontrast" and "ScalarGamma" in kinds:
             invalid.append("ScalarGamma (only GammaContrast supports it)")
         if op != "copymakeborder" and "VarShapeToTensor" in kinds:

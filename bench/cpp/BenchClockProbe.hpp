@@ -18,10 +18,29 @@
 #ifndef CVCUDA_BENCH_CLOCK_PROBE_HPP
 #define CVCUDA_BENCH_CLOCK_PROBE_HPP
 
+#include <cmath>
+#include <stdexcept>
+
 namespace benchutils {
 
-/** Gate a timed state on a loaded SM clock measurement taken immediately beforehand. */
-void verifyExpectedSmClock();
+/** Gate a timed state and return its verified target in MHz, or zero when no target was supplied. */
+int verifyExpectedSmClock();
+
+/** Preserve the configured throttle fraction against a verified fixed clock instead of the device default. */
+inline float blockedColdThrottleThreshold(float fraction, int verifiedExpectedMHz, double advertisedClockHz)
+{
+    if (!std::isfinite(fraction) || fraction < 0 || fraction > 1 || verifiedExpectedMHz <= 0
+        || !std::isfinite(advertisedClockHz) || advertisedClockHz <= 0)
+    {
+        throw std::invalid_argument("invalid verified clock, advertised clock, or throttle fraction");
+    }
+    const auto adjusted = static_cast<float>(fraction * (verifiedExpectedMHz * 1'000'000.0 / advertisedClockHz));
+    if (!std::isfinite(adjusted))
+    {
+        throw std::invalid_argument("invalid adjusted throttle fraction");
+    }
+    return adjusted;
+}
 
 } // namespace benchutils
 

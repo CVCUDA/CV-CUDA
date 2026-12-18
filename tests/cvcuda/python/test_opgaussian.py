@@ -65,16 +65,16 @@ RNG = np.random.default_rng(0)
     ],
 )
 def test_op_gaussian(input_args, kernel_size, sigma, border):
-    input = cvcuda.Tensor(*input_args)
-    out = cvcuda.gaussian(input, kernel_size, sigma, border)
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    input_data = cvcuda.Tensor(*input_args)
+    out = cvcuda.gaussian(input_data, kernel_size, sigma, border)
+    assert out.layout == input_data.layout
+    assert out.shape == input_data.shape
+    assert out.dtype == input_data.dtype
 
     stream = cvcuda.Stream()
-    out = cvcuda.Tensor(input.shape, input.dtype, input.layout)
+    out = cvcuda.Tensor(input_data.shape, input_data.dtype, input_data.layout)
     tmp = cvcuda.gaussian_into(
-        src=input,
+        src=input_data,
         dst=out,
         kernel_size=kernel_size,
         sigma=sigma,
@@ -82,9 +82,9 @@ def test_op_gaussian(input_args, kernel_size, sigma, border):
         stream=stream,
     )
     assert tmp is out
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    assert out.layout == input_data.layout
+    assert out.shape == input_data.shape
+    assert out.dtype == input_data.dtype
 
 
 @pytest.mark.parametrize(
@@ -150,7 +150,7 @@ def test_op_gaussianvarshape(
     num_images, img_format, img_size, max_pixel, max_kernel_size, max_sigma, border
 ):
 
-    input = util.create_image_batch(
+    input_data = util.create_image_batch(
         num_images, img_format, size=img_size, max_random=max_pixel, rng=RNG
     )
 
@@ -168,21 +168,21 @@ def test_op_gaussianvarshape(
     )
 
     out = cvcuda.gaussian(
-        input,
+        input_data,
         max_kernel_size,
         kernel_size,
         sigma,
         border,
     )
-    assert len(out) == len(input)
-    assert out.capacity == input.capacity
-    assert out.uniqueformat == input.uniqueformat
-    assert out.maxsize == input.maxsize
+    assert len(out) == len(input_data)
+    assert out.capacity == input_data.capacity
+    assert out.uniqueformat == input_data.uniqueformat
+    assert out.maxsize == input_data.maxsize
 
     stream = cvcuda.Stream()
-    out = util.clone_image_batch(input)
+    out = util.clone_image_batch(input_data)
     tmp = cvcuda.gaussian_into(
-        src=input,
+        src=input_data,
         dst=out,
         max_kernel_size=max_kernel_size,
         kernel_size=kernel_size,
@@ -191,10 +191,10 @@ def test_op_gaussianvarshape(
         stream=stream,
     )
     assert tmp is out
-    assert len(out) == len(input)
-    assert out.capacity == input.capacity
-    assert out.uniqueformat == input.uniqueformat
-    assert out.maxsize == input.maxsize
+    assert len(out) == len(input_data)
+    assert out.capacity == input_data.capacity
+    assert out.uniqueformat == input_data.uniqueformat
+    assert out.maxsize == input_data.maxsize
 
 
 def _gaussian_params(dtype, layout, channels):

@@ -41,7 +41,7 @@ def main() -> None:
     # flipCode=1 flips left-right; 0 flips top-bottom; -1 flips both axes.
     output_image: cvcuda.Tensor = cvcuda.flip(input_image, flipCode=1)
     write_image(output_image, args.output)
-    # docs_tag: end_flip
+    # End of the flip sample.
     # docs_tag: end_main
 
 

@@ -1009,13 +1009,13 @@
                     },
                     "H100_PCIe_350W_1005MHz": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 891.86221800237,
-                        "gpu_time_us_python": 896.2187834590101,
-                        "gpu_noise_us_cpp": 1.3410000000000002,
-                        "gpu_noise_us_python": 3.4870000000000005,
-                        "gpu_bwutil_cpp": 0.5746883566567662,
-                        "gpu_bwutil_python": 0.5718959207443843,
-                        "gpu_gap_stddev_us": 0.8616848239043708
+                        "gpu_time_us_cpp": 797.4339548908399,
+                        "gpu_time_us_python": 801.2061233422,
+                        "gpu_noise_us_cpp": 1.893,
+                        "gpu_noise_us_python": 3.0959999999999996,
+                        "gpu_bwutil_cpp": 0.6427408324434313,
+                        "gpu_bwutil_python": 0.639716753395708,
+                        "gpu_gap_stddev_us": 0.8845074352279115
                     },
                     "A100_PCIE_40GB_250W_1005MHz_CUDA12": {
                         "n_runs": 10,
@@ -1029,13 +1029,13 @@
                     },
                     "H100_PCIe_350W_1005MHz_CUDA12": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 888.62166521164,
-                        "gpu_time_us_python": 893.0917023252799,
-                        "gpu_noise_us_cpp": 1.381,
-                        "gpu_noise_us_python": 1.8699999999999999,
-                        "gpu_bwutil_cpp": 0.57678416460786,
-                        "gpu_bwutil_python": 0.5738981348115643,
-                        "gpu_gap_stddev_us": 0.7744921617123924
+                        "gpu_time_us_cpp": 792.58058702838,
+                        "gpu_time_us_python": 796.5689636618999,
+                        "gpu_noise_us_cpp": 2.059,
+                        "gpu_noise_us_python": 2.2920000000000003,
+                        "gpu_bwutil_cpp": 0.6466768742512455,
+                        "gpu_bwutil_python": 0.6434401535452083,
+                        "gpu_gap_stddev_us": 0.7027125755975244
                     }
                 }
             }

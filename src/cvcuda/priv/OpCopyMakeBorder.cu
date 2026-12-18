@@ -120,6 +120,7 @@ inline CvType ToCvType(int32_t bpc, nvcv::DataKind kind)
             return kU16;
         throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT, "Invalid bpc(%d) for unsigned cuda op type ", bpc);
 
+    case nvcv::DataKind::BFLOAT:
     case nvcv::DataKind::COMPLEX:
     case nvcv::DataKind::UNSPECIFIED:
         break;

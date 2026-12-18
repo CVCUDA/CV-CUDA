@@ -161,24 +161,6 @@ def _value_images(torch, dtype, kind):
         yield x.to(dtype)
 
 
-_NATIVE_BLEND_ORDER = pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="native AdjustSaturation blend rounding order (native fix pending)",
-)
-
-
-_BLEND_ORDER_GAPS = {
-    ("adjust_saturation", "uint8", 0.3): ("full", "10-240", "50-200"),
-    ("adjust_saturation", "uint8", 1.0838091373443604): _VALUE_KINDS[:4],
-    ("adjust_saturation", "uint8", 1.266): _VALUE_KINDS[:4],
-    ("adjust_saturation", "uint8", 1.3): _VALUE_KINDS[:4],
-    ("adjust_saturation", "uint8", 1.7): ("full", "10-240", "50-200"),
-    ("adjust_saturation", "uint8", 7.3): _VALUE_KINDS[:4],
-    ("adjust_saturation", "uint8", "sweep"): _VALUE_KINDS[:4],
-}
-
-
 _BLEND_FACTORS = (0.0, 0.3, 0.5, 0.6, 1.0, 1.0838091373443604, 1.266, 1.3, 1.7, 7.3)
 
 
@@ -200,14 +182,12 @@ _VALUE_RANGE_OPS = [
 def _value_range_params():
     for name, dtype, factors in _VALUE_RANGE_OPS:
         for factor, kind in itertools.product(factors, _VALUE_KINDS):
-            gaps = _BLEND_ORDER_GAPS.get((name, dtype, factor), ())
             yield pytest.param(
                 name,
                 dtype,
                 factor,
                 kind,
                 id=f"{name}-{dtype}-{factor}-{kind}",
-                marks=[_NATIVE_BLEND_ORDER] if kind in gaps else [],
             )
 
 
@@ -287,15 +267,14 @@ def _resized_crop_params(dtypes):
         _RESIZE_INTERPOLATIONS,
         (True, False),
     ):
-        atol = (
-            0
-            if interpolation is InterpolationMode.NEAREST_EXACT
-            else (
-                _F16_INTERP_ATOL
-                if dtype == "float16"
-                else 3e-5 if dtype == "float32" else 1
-            )
-        )
+        if interpolation is InterpolationMode.NEAREST_EXACT:
+            atol = 0
+        elif dtype == "float16":
+            atol = _F16_INTERP_ATOL
+        elif dtype == "float32":
+            atol = 3e-05
+        else:
+            atol = 1
         yield from _gap_params(
             channels,
             (batch, channels, 17, 29, dtype),
@@ -361,11 +340,13 @@ def _center_crop_params(dtypes):
         _BATCHES,
         enumerate(_CENTER_CROP_SIZES),
     ):
-        crop_height, crop_width = (
-            (size, size)
-            if isinstance(size, int)
-            else (size[0], size[0]) if len(size) == 1 else size
-        )
+        if isinstance(size, int):
+            tolerance = (size, size)
+        elif len(size) == 1:
+            tolerance = (size[0], size[0])
+        else:
+            tolerance = size
+        (crop_height, crop_width) = tolerance
         interleaved_gap = dtype != "uint8" and (crop_height > 17 or crop_width > 11)
         yield from _gap_params(
             channels,
@@ -426,14 +407,14 @@ def _pad_params(dtypes):
 
 
 _AFFINE_CASES = [
-    dict(angle=0.0, translate=[0, 0], scale=1.0, shear=0.0),
-    dict(angle=-10.9, translate=[1, -3], scale=0.5, shear=35.6),
-    dict(angle=18.0, translate=[2.5, -1.5], scale=1.0, shear=[5.4, 21.8]),
-    dict(angle=20.0, translate=[2, -3], scale=1.2, shear=[5.0, 8.0]),
+    {"angle": 0.0, "translate": [0, 0], "scale": 1.0, "shear": 0.0},
+    {"angle": -10.9, "translate": [1, -3], "scale": 0.5, "shear": 35.6},
+    {"angle": 18.0, "translate": [2.5, -1.5], "scale": 1.0, "shear": [5.4, 21.8]},
+    {"angle": 20.0, "translate": [2, -3], "scale": 1.2, "shear": [5.0, 8.0]},
     # A one-element shear sequence shears *both* axes in torchvision, unlike a
     # bare number which shears x only. Cover both spellings of a single value.
-    dict(angle=-10.9, translate=[6.3, -0.6], scale=0.5, shear=[-37.7]),
-    dict(angle=18.0, translate=[1, -3], scale=1.0, shear=(5.3,)),
+    {"angle": -10.9, "translate": [6.3, -0.6], "scale": 0.5, "shear": [-37.7]},
+    {"angle": 18.0, "translate": [1, -3], "scale": 1.0, "shear": (5.3,)},
 ]
 
 
@@ -860,6 +841,12 @@ def test_affine_dtype_gaps(assert_tv_parity, tvf, image):
 def test_affine_two_channel_dispatch(
     assert_tv_parity, tvf, torch, image, kw, interpolation, fill
 ):
+    if image.dtype == torch.float16:
+        tolerance = _F16_INTERP_ATOL
+    elif image.is_floating_point():
+        tolerance = 1e-05
+    else:
+        tolerance = 1
     assert_tv_parity(
         cvcuda_tv.affine,
         tvf.affine,
@@ -867,12 +854,7 @@ def test_affine_two_channel_dispatch(
         **kw,
         interpolation=interpolation,
         fill=fill,
-        atol=(
-            _F16_INTERP_ATOL
-            if image.dtype == torch.float16
-            else 1e-5 if image.is_floating_point() else 1
-        )
-        + _fill_blend_atol(image.dtype, fill),
+        atol=tolerance + _fill_blend_atol(image.dtype, fill),
         max_bad_frac=0.1 if image.dtype == torch.float16 else 0,
     )
 
@@ -928,7 +910,7 @@ def test_center_crop_two_channel_dispatch(assert_tv_parity, tvf, image, size):
         marks=pytest.mark.xfail(
             strict=True,
             raises=RuntimeError,
-            reason="cvcuda.remap rejects signed integer and float64 inputs",
+            reason="cvcuda.elastic rejects signed integer and float64 inputs",
         ),
     ),
     indirect=True,
@@ -1013,6 +995,12 @@ def test_perspective_dtype_gaps(assert_tv_parity, tvf, image):
 def test_perspective_two_channel_dispatch(
     assert_tv_parity, tvf, torch, image, startpoints, endpoints, interpolation, fill
 ):
+    if image.dtype == torch.float16:
+        tolerance = _F16_INTERP_ATOL
+    elif image.is_floating_point():
+        tolerance = 1e-05
+    else:
+        tolerance = 1
     assert_tv_parity(
         cvcuda_tv.perspective,
         tvf.perspective,
@@ -1021,12 +1009,7 @@ def test_perspective_two_channel_dispatch(
         endpoints,
         interpolation=interpolation,
         fill=fill,
-        atol=(
-            _F16_INTERP_ATOL
-            if image.dtype == torch.float16
-            else 1e-5 if image.is_floating_point() else 1
-        )
-        + _fill_blend_atol(image.dtype, fill),
+        atol=tolerance + _fill_blend_atol(image.dtype, fill),
         max_bad_frac=0.1 if image.dtype == torch.float16 else 0,
     )
 
@@ -1115,6 +1098,22 @@ def test_rotate_dtype_gaps(assert_tv_parity, tvf, image):
 def test_rotate_two_channel_dispatch(
     assert_tv_parity, tvf, torch, image, angle, center, interpolation, fill, expand
 ):
+    if interpolation is InterpolationMode.BILINEAR:
+        if image.dtype == torch.float16:
+            atol_part = _F16_INTERP_ATOL
+        elif image.is_floating_point():
+            atol_part = 1e-05
+        else:
+            atol_part = 1
+        atol = atol_part + _fill_blend_atol(image.dtype, fill)
+    else:
+        atol = 0
+    if image.dtype == torch.float16:
+        max_bad_frac = 0.1
+    elif interpolation is InterpolationMode.NEAREST:
+        max_bad_frac = 0.05
+    else:
+        max_bad_frac = 0
     assert_tv_parity(
         cvcuda_tv.rotate,
         tvf.rotate,
@@ -1124,21 +1123,8 @@ def test_rotate_two_channel_dispatch(
         center=center,
         fill=fill,
         expand=expand,
-        atol=(
-            (
-                _F16_INTERP_ATOL
-                if image.dtype == torch.float16
-                else 1e-5 if image.is_floating_point() else 1
-            )
-            + _fill_blend_atol(image.dtype, fill)
-            if interpolation is InterpolationMode.BILINEAR
-            else 0
-        ),
-        max_bad_frac=(
-            0.1
-            if image.dtype == torch.float16
-            else 0.05 if interpolation is InterpolationMode.NEAREST else 0
-        ),
+        atol=atol,
+        max_bad_frac=max_bad_frac,
     )
 
 
@@ -1331,12 +1317,14 @@ def test_allocating_scenarios(
     indirect=["image"],
 )
 def test_adjust_brightness_large_int64(assert_tv_parity, tvf, image, factor):
+    if _is_float16(image):
+        atol = 0.001
+    elif image.is_floating_point():
+        atol = 1e-06
+    else:
+        atol = 1
     assert_tv_parity(
-        cvcuda_tv.adjust_brightness,
-        tvf.adjust_brightness,
-        image,
-        factor,
-        atol=1e-3 if _is_float16(image) else 1e-6 if image.is_floating_point() else 1,
+        cvcuda_tv.adjust_brightness, tvf.adjust_brightness, image, factor, atol=atol
     )
 
 

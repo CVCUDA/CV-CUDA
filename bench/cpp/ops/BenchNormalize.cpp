@@ -23,8 +23,13 @@
 
 #include <nvbench/nvbench.cuh>
 
+#include <array>
+#include <limits>
+#include <string_view>
+
 template<typename BT>
-nvcv::Tensor MakeNormalizeTensor(const long3 &shape, int channels, bool isPlanar)
+nvcv::Tensor MakeNormalizeTensor(const long3 &shape, int channels, bool isPlanar,
+                                 const nvcv::MemAlignment &alignment = {})
 {
     if (isPlanar)
     {
@@ -33,20 +38,20 @@ nvcv::Tensor MakeNormalizeTensor(const long3 &shape, int channels, bool isPlanar
                 {shape.x, channels, shape.y, shape.z},
                 "NCHW"
         },
-            benchutils::GetDataType<BT>());
+            benchutils::GetDataType<BT>(), alignment);
     }
     return nvcv::Tensor(
         {
             {shape.x, shape.y, shape.z, channels},
             "NHWC"
     },
-        benchutils::GetDataType<BT>());
+        benchutils::GetDataType<BT>(), alignment);
 }
 
 template<typename BT>
 void RunScalarNormalizeBench(nvbench::state &state, cvcuda::Normalize &op, const long3 &srcShape, const long3 &dstShape,
                              int channels, bool isPlanar, bool isFakePlanar, float globalScale, float globalShift,
-                             float epsilon, uint32_t flags)
+                             float epsilon, uint32_t flags, bool contiguous, bool blockedCold)
 {
     if (isFakePlanar)
     {
@@ -54,18 +59,28 @@ void RunScalarNormalizeBench(nvbench::state &state, cvcuda::Normalize &op, const
         return;
     }
 
-    auto src = MakeNormalizeTensor<BT>(srcShape, channels, isPlanar);
-    auto dst = MakeNormalizeTensor<BT>(dstShape, channels, isPlanar);
+    // Explicit contiguous cases match externally wrapped tensor pitches, including odd image widths.
+    const auto alignment = contiguous ? nvcv::MemAlignment{}.rowAddr(1) : nvcv::MemAlignment{};
+    auto       src       = MakeNormalizeTensor<BT>(srcShape, channels, isPlanar, alignment);
+    auto       dst       = MakeNormalizeTensor<BT>(dstShape, channels, isPlanar, alignment);
     benchutils::FillTensor<BT>(src, benchutils::CheckerboardValues<BT>());
 
     const float4 baseValue  = {0.25f, 0.5f, 0.75f, 1.f};
     const float4 scaleValue = {1.25f, 1.5f, 1.75f, 2.f};
 
-    benchutils::warmup_and_exec(
-        state, BENCH_NORMALIZE_WARMUP_ITERATIONS,
-        [&op, &src, &baseValue, &scaleValue, channels, &dst, globalScale, globalShift, epsilon,
-         flags](cudaStream_t stream)
-        { op(stream, src, baseValue, scaleValue, channels, channels, dst, globalScale, globalShift, epsilon, flags); });
+    auto run = [&op, &src, &baseValue, &scaleValue, channels, &dst, globalScale, globalShift, epsilon,
+                flags](cudaStream_t stream)
+    {
+        op(stream, src, baseValue, scaleValue, channels, channels, dst, globalScale, globalShift, epsilon, flags);
+    };
+    if (blockedCold)
+    {
+        benchutils::warmup_and_exec(state, BENCH_NORMALIZE_WARMUP_ITERATIONS, run, nvbench::exec_tag::no_batch);
+    }
+    else
+    {
+        benchutils::warmup_and_exec(state, BENCH_NORMALIZE_WARMUP_ITERATIONS, run);
+    }
 }
 
 template<typename T>
@@ -84,9 +99,9 @@ void FillStridedNormalizeImages(nvcv::ImageBatchVarShape &batch, const nvcv::Ten
         for (int channel = 0; channel < channels; ++channel)
         {
             auto &plane     = image.planes[channel];
-            plane.width     = shape.z;
-            plane.height    = shape.y;
-            plane.rowStride = rowStride;
+            plane.width     = static_cast<int32_t>(shape.z);
+            plane.height    = static_cast<int32_t>(shape.y);
+            plane.rowStride = static_cast<int32_t>(rowStride);
             plane.basePtr   = buffer.basePtr + sample * sampleStride + channel * planeStride;
             if (fillSource)
                 benchutils::launchCheckerboardImageTyped<BT>(
@@ -102,14 +117,23 @@ void RunStridedNormalizeBench(nvbench::state &state, cvcuda::Normalize &op, cons
                               benchutils::InputKind inputKind, const nvcv::Tensor &base, const nvcv::Tensor &scale,
                               float globalScale, float globalShift, float epsilon, uint32_t flags)
 {
-    using BT                              = typename nvcv::cuda::BaseType<T>;
-    constexpr int            channels     = nvcv::cuda::NumElements<T>;
-    const int64_t            rowStride    = shape.z * sizeof(BT) + 2;
-    const int64_t            planeStride  = rowStride * shape.y;
-    const int64_t            sampleStride = planeStride * channels;
+    using BT = typename nvcv::cuda::BaseType<T>;
+    if (constexpr auto maxImageDimension = std::numeric_limits<int32_t>::max();
+        shape.x > maxImageDimension || shape.y > maxImageDimension
+        || shape.z > (maxImageDimension - 2) / static_cast<int64_t>(sizeof(BT)))
+    {
+        state.skip("Strided image dimensions and row pitch must fit int32");
+        return;
+    }
+    constexpr int                           channels     = nvcv::cuda::NumElements<T>;
+    const int64_t                           rowStride    = shape.z * sizeof(BT) + 2;
+    const int64_t                           planeStride  = rowStride * shape.y;
+    const int64_t                           sampleStride = planeStride * channels;
     // Owners outlive every wrapped view and all asynchronous benchmark invocations.
-    nvcv::Tensor             owners[2], tensors[2];
-    nvcv::ImageBatchVarShape batches[2]{nvcv::ImageBatchVarShape(shape.x), nvcv::ImageBatchVarShape(shape.x)};
+    std::array<nvcv::Tensor, 2>             owners;
+    std::array<nvcv::Tensor, 2>             tensors;
+    std::array<nvcv::ImageBatchVarShape, 2> batches{nvcv::ImageBatchVarShape(static_cast<int32_t>(shape.x)),
+                                                    nvcv::ImageBatchVarShape(static_cast<int32_t>(shape.x))};
     for (int side = 0; side < 2; ++side)
     {
         owners[side] = nvcv::Tensor({{2 + sampleStride * shape.x}, "W"}, nvcv::TYPE_U8);
@@ -151,15 +175,22 @@ void RunStridedNormalizeBench(nvbench::state &state, cvcuda::Normalize &op, cons
 }
 
 template<typename T>
-bool ValidateNormalizeStorage(nvbench::state &state, const std::string &storage, bool isPlanar, bool scalarParams,
+bool ValidateNormalizeStorage(nvbench::state &state, std::string_view storage, bool isPlanar, bool scalarParams,
                               benchutils::InputKind inputKind, bool isSpatial)
 {
     using BT                = typename nvcv::cuda::BaseType<T>;
     constexpr int channels  = nvcv::cuda::NumElements<T>;
     const bool    isStrided = storage == "Offset2Pitch2";
-    if (storage != "Native" && storage != "NativePitch" && !isStrided)
+    if (storage != "Native" && storage != "NativePitch" && storage != "Contiguous" && !isStrided)
     {
-        state.skip("Normalize benchmark supports only Native, NativePitch, and Offset2Pitch2 storage");
+        state.skip("Normalize benchmark supports only Native, NativePitch, Contiguous, and Offset2Pitch2 storage");
+        return false;
+    }
+    if (storage == "Contiguous"
+        && (!isPlanar || !scalarParams || inputKind != benchutils::InputKind::Tensor || channels != 3
+            || benchutils::GetDataType<BT>() != nvcv::TYPE_F32))
+    {
+        state.skip("Contiguous storage requires planar F32 C3 TensorScalar");
         return false;
     }
     if (storage == "NativePitch" && (!isPlanar || scalarParams || inputKind != benchutils::InputKind::Tensor))
@@ -177,14 +208,43 @@ bool ValidateNormalizeStorage(nvbench::state &state, const std::string &storage,
 }
 
 template<typename T>
+bool ValidateNormalizeExecution(nvbench::state &state, std::string_view execution, const long3 &shape,
+                                std::string_view paramKind, std::string_view storage)
+{
+    if (execution == "Sync")
+        return true;
+    if (execution != "BlockedCold")
+    {
+        state.skip("Normalize benchmark supports only Sync and BlockedCold execution");
+        return false;
+    }
+    // Divide before multiplying dimensions so invalid sizes cannot overflow the span check.
+    const bool validSize
+        = shape.x > 0 && shape.y > 0 && shape.z > 0
+       && shape.x <= std::numeric_limits<int32_t>::max() / int64_t{3 * sizeof(float)} / shape.y / shape.z;
+    if (!std::is_same_v<T, float3> || !validSize || paramKind != "PerSample" || storage != "Contiguous"
+        || benchutils::GetStringParam(state, "layout", "NHWC") != "NCHW"
+        || benchutils::GetStringParam(state, "inputKind", "Tensor") != "TensorScalar"
+        || benchutils::GetStringParam(state, "scaleMode", "stddev") != "scale"
+        || benchutils::GetStringParam(state, "globalMode", "affine") != "identity")
+    {
+        state.skip("BlockedCold execution requires the contiguous planar RGB F32 preprocessing cases");
+        return false;
+    }
+    return true;
+}
+
+template<typename T>
 void AddNormalizeMemoryCounts(nvbench::state &state, const long3 &srcShape, const long3 &dstShape, long paramSamples,
                               bool scalarParams, bool isSpatial, bool isFakePlanar)
 {
     constexpr int channels   = nvcv::cuda::NumElements<T>;
-    const long    paramBytes = scalarParams ? 0
-                             : isSpatial    ? (srcShape.x * channels * srcShape.y + srcShape.z) * sizeof(float)
-                                            : paramSamples * channels * sizeof(float) * 2;
-    const long    bytes      = srcShape.x * srcShape.y * srcShape.z * sizeof(T);
+    long          paramBytes = 0;
+    if (!scalarParams && isSpatial)
+        paramBytes = (srcShape.x * channels * srcShape.y + srcShape.z) * sizeof(float);
+    else if (!scalarParams)
+        paramBytes = paramSamples * channels * sizeof(float) * 2;
+    const long bytes = srcShape.x * srcShape.y * srcShape.z * sizeof(T);
     if (isFakePlanar)
     {
         // reformat(NCHW→NHWC) + normalize + reformat(NHWC→NCHW): reads src + interleaved src + dst
@@ -207,23 +267,59 @@ inline void InitNormalizeParams(nvcv::Tensor &base, nvcv::Tensor &scale, const l
     // interleaved path; only native planar (NCHW) uses planar params.
     // Strided/spatial parameters are tight to match Python's logical LCG sequence;
     // other modes retain their padded allocation.
-    const bool tightParams = isSpatial || isStrided;
-    base                   = tightParams ? nvcv::Tensor(
-                                 {
-                                     {paramSamples, channels, isSpatial ? srcShape.y : 1, 1},
-                                     "NCHW"
-    },
-                                 nvcv::TYPE_F32, nvcv::MemAlignment{}.rowAddr(1))
-                                         : MakeNormalizeTensor<float>({paramSamples, 1, 1}, channels, isPlanar);
-    scale                  = tightParams ? nvcv::Tensor(
-                                 {
-                                     {isSpatial ? 1 : paramSamples, isSpatial ? 1 : channels, 1, isSpatial ? srcShape.z : 1},
-                                     "NCHW"
-    },
-                                 nvcv::TYPE_F32, nvcv::MemAlignment{}.rowAddr(1))
-                                         : MakeNormalizeTensor<float>({paramSamples, 1, 1}, channels, isPlanar);
+    if (const bool tightParams = isSpatial || isStrided; tightParams)
+    {
+        const auto baseHeight    = isSpatial ? srcShape.y : 1;
+        const auto scaleSamples  = isSpatial ? 1 : paramSamples;
+        const auto scaleChannels = isSpatial ? 1 : channels;
+        const auto scaleWidth    = isSpatial ? srcShape.z : 1;
+        base                     = nvcv::Tensor(
+                                {
+                                    {paramSamples, channels, baseHeight, 1},
+                                    nvcv::TENSOR_NCHW
+        },
+                                nvcv::TYPE_F32, nvcv::MemAlignment{}.rowAddr(1));
+        scale = nvcv::Tensor(
+            {
+                {scaleSamples, scaleChannels, 1, scaleWidth},
+                nvcv::TENSOR_NCHW
+        },
+            nvcv::TYPE_F32, nvcv::MemAlignment{}.rowAddr(1));
+    }
+    else
+    {
+        base  = MakeNormalizeTensor<float>({paramSamples, 1, 1}, channels, isPlanar);
+        scale = MakeNormalizeTensor<float>({paramSamples, 1, 1}, channels, isPlanar);
+    }
     benchutils::FillTensor<float>(base, benchutils::LcgValues<float>());
     benchutils::FillTensor<float>(scale, benchutils::LcgValues<float>());
+}
+
+inline bool InitNormalizeModes(nvbench::state &state, uint32_t &flags, float &globalScale, float &globalShift)
+{
+    // Both halves of the flag are separately dispatched, so both need measuring.
+    const auto scaleMode = benchutils::GetStringParam(state, "scaleMode", "stddev");
+    if (scaleMode != "stddev" && scaleMode != "scale")
+    {
+        state.skip("Normalize benchmark supports only stddev and scale scaleMode");
+        return false;
+    }
+
+    flags = scaleMode == "stddev" ? CVCUDA_NORMALIZE_SCALE_IS_STDDEV : 0u;
+
+    const auto globalMode = benchutils::GetStringParam(state, "globalMode", "affine");
+    if (globalMode != "affine" && globalMode != "identity")
+    {
+        state.skip("Normalize benchmark supports only affine and identity globalMode");
+        return false;
+    }
+    if (globalMode == "identity")
+    {
+        globalScale = 1.f;
+        globalShift = 0.f;
+    }
+
+    return true;
 }
 
 template<typename T>
@@ -251,18 +347,12 @@ try
         return;
     }
 
-    // Both halves of the flag are separately dispatched, so both need measuring.
-    const auto scaleMode = benchutils::GetStringParam(state, "scaleMode", "stddev");
-    if (scaleMode != "stddev" && scaleMode != "scale")
-    {
-        state.skip("Normalize benchmark supports only stddev and scale scaleMode");
-        return;
-    }
-
     float    globalScale = 1.234f;
     float    globalShift = 2.345f;
     float    epsilon     = 12.34f;
-    uint32_t flags       = scaleMode == "stddev" ? CVCUDA_NORMALIZE_SCALE_IS_STDDEV : 0u;
+    uint32_t flags       = 0;
+    if (!InitNormalizeModes(state, flags, globalScale, globalShift))
+        return;
 
     using BT = typename nvcv::cuda::BaseType<T>;
 
@@ -297,6 +387,9 @@ try
     {
         return;
     }
+    const auto execution = benchutils::GetStringParam(state, "execution", "Sync");
+    if (!ValidateNormalizeExecution<T>(state, execution, srcShape, paramKind, storage))
+        return;
 
     // The native-planar var-shape path has always broadcast its parameters, so it is unaffected.
     const long paramSamples
@@ -310,11 +403,12 @@ try
     if (scalarParams)
     {
         RunScalarNormalizeBench<BT>(state, op, srcShape, dstShape, ch, isPlanar, isFakePlanar, globalScale,
-                                    globalShift, epsilon, flags);
+                                    globalShift, epsilon, flags, storage == "Contiguous", execution == "BlockedCold");
         return;
     }
 
-    nvcv::Tensor base, scale;
+    nvcv::Tensor base;
+    nvcv::Tensor scale;
     InitNormalizeParams(base, scale, srcShape, paramSamples, ch, isSpatial, isStrided, isPlanar);
 
     if (isStrided)

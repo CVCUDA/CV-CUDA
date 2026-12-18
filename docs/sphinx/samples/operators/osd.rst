@@ -76,7 +76,7 @@ OSD Element Setup
 .. literalinclude:: ../../../../samples/operators/osd.py
    :language: python
    :start-after: docs_tag: begin_osd_setup
-   :end-before: docs_tag: end_osd_setup
+   :end-before: End of the osd setup sample.
    :dedent:
 
 OSD Operator Call
@@ -85,7 +85,7 @@ OSD Operator Call
 .. literalinclude:: ../../../../samples/operators/osd.py
    :language: python
    :start-after: docs_tag: begin_osd
-   :end-before: docs_tag: end_osd
+   :end-before: End of the osd setup sample.
    :dedent:
 
 Key points:

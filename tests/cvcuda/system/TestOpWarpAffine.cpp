@@ -544,7 +544,7 @@ TEST_P(OpWarpAffine, tensor_correct_output)
     std::vector<std::vector<uint8_t>> srcVec(numberOfImages);
     int                               srcVecStride = srcWidth * fmt.planePixelStrideBytes(0);
 
-    std::default_random_engine randEng;
+    std::default_random_engine randEng; // NOSONAR: test data only.
 
     for (int i = 0; i < numberOfImages; ++i)
     {
@@ -676,7 +676,7 @@ TEST_P(OpWarpAffine, varshape_correct_output)
     ASSERT_TRUE(transMatrixTensorDataAccess);
 
     // Create input and output
-    std::default_random_engine    randEng;
+    std::default_random_engine    randEng; // NOSONAR: test data only.
     std::uniform_int_distribution rndInputDimsIndex(0, static_cast<int>(mapOfTransformationMatrix.size() - 1));
     std::uniform_int_distribution rndTransformationMatrixIndex(0, 3);
 
@@ -1217,7 +1217,7 @@ TEST(OpWarpAffineIntegerGrid, tensor_planar_coordinate_boundary_gold)
                 srcSize.h, channels, 1);
         }
 
-        const auto runTransform = [stream, &src, &dst, &op, &dstAccess, &inputs, srcSize, dstSize, borderValue, flags,
+        const auto runTransform = [stream, &src, &dst, &op, &dstAccess, &inputs, srcSize, dstSize, borderValue,
                                    numImages](const NVCVAffineTransform &matrix, float offset)
         {
             const std::vector<uint8_t> sentinel(dstSize.w * dstSize.h * channels, 0xA5);
@@ -1975,7 +1975,7 @@ TEST(OpWarpAffine_Negative, invalid_interpolation)
     // NVCV_INTERP_AREA (3) is not supported by the warp ops
     const int flags = static_cast<int>(NVCV_INTERP_AREA) | NVCV_WARP_INVERSE_MAP;
     EXPECT_EQ(NVCV_ERROR_INVALID_ARGUMENT,
-              nvcv::ProtectCall([&op, &stream, &imgSrc, &imgDst, &xform, &flags, &borderValue]
+              nvcv::ProtectCall([&op, &stream, &imgSrc, &imgDst, &xform, &borderValue]
                                 { op(stream, imgSrc, imgDst, xform, flags, NVCV_BORDER_CONSTANT, borderValue); }));
 
     ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream));
@@ -2010,7 +2010,7 @@ TEST(OpWarpAffineVarshape_Negative, invalid_border_mode)
 
     constexpr NVCVBorderType border = NVCV_BORDER_CONSTANT_COVERAGE;
     EXPECT_EQ(NVCV_ERROR_INVALID_ARGUMENT,
-              nvcv::ProtectCall([&op, &stream, &batchSrc, &batchDst, &transMatrixTensor, &flags, &border, &borderValue]
+              nvcv::ProtectCall([&op, &stream, &batchSrc, &batchDst, &transMatrixTensor, &borderValue]
                                 { op(stream, batchSrc, batchDst, transMatrixTensor, flags, border, borderValue); }));
 
     ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream));
@@ -2046,7 +2046,7 @@ TEST(OpWarpAffineVarshape_Negative, invalid_interpolation)
     const int flags = static_cast<int>(NVCV_INTERP_AREA) | NVCV_WARP_INVERSE_MAP;
     EXPECT_EQ(NVCV_ERROR_INVALID_ARGUMENT,
               nvcv::ProtectCall(
-                  [&op, &stream, &batchSrc, &batchDst, &transMatrixTensor, &flags, &borderValue]
+                  [&op, &stream, &batchSrc, &batchDst, &transMatrixTensor, &borderValue]
                   { op(stream, batchSrc, batchDst, transMatrixTensor, flags, NVCV_BORDER_CONSTANT, borderValue); }));
 
     ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream));

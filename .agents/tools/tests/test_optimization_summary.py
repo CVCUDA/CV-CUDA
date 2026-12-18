@@ -15,9 +15,14 @@
 
 from __future__ import annotations
 
+import base64
+import copy
+import hashlib
 import json
+import lzma
 import re
 import sys
+import zlib
 from dataclasses import replace
 from decimal import Decimal as D
 from pathlib import Path
@@ -29,6 +34,7 @@ sys.path.insert(0, str(REPO / ".agents" / "tools"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import evidence_fixtures as fixtures  # noqa: E402
+import optimization_summary as summary_mod  # noqa: E402
 
 from optimization_summary import (  # noqa: E402
     ALL_SCOPE,
@@ -203,6 +209,205 @@ def test_single_operator_metadata_omits_the_default_impact_metric():
         "candidate_commit": CANDIDATE,
         "evidence": fixtures.complete(),
     }
+
+
+def _large_evidence():
+    evidence = fixtures.complete()
+    example = evidence["tests"]["cases"][0]
+    evidence["tests"]["cases"] = [
+        dict(copy.deepcopy(example), id=f"Example.parameterized/{index}")
+        for index in range(18_477)
+    ]
+    return evidence
+
+
+def _metadata_payload(text):
+    return json.loads(text.splitlines()[0].split(" ", 2)[2].rsplit(" -->", 1)[0])
+
+
+def _replace_metadata_payload(text, payload):
+    first, remaining = text.split("\n", 1)
+    marker = first.split(" ", 2)[:2]
+    return (
+        " ".join(marker)
+        + " "
+        + json.dumps(payload, separators=(",", ":"))
+        + " -->\n"
+        + remaining
+    )
+
+
+def test_large_evidence_round_trips_every_test_case_without_changing_gates():
+    evidence = _large_evidence()
+    text = _render(metadata=_metadata(evidence=evidence))
+    payload = _metadata_payload(text)
+
+    assert payload["evidence"]["encoding"] == "zlib-base64"
+    assert len(text.encode("utf-8")) < 300_000
+    assert parse_summary(text).metadata.evidence == evidence
+    assert len(parse_summary(text).metadata.evidence["tests"]["cases"]) == 18_477
+    assert validate_summary(text).ok
+
+
+def test_oversized_zlib_evidence_falls_back_to_lossless_xz():
+    evidence = fixtures.complete()
+    example = evidence["tests"]["cases"][0]
+    identifiers = [
+        hashlib.sha256(str(index).encode("ascii")).hexdigest()[:32]
+        for index in range(10_000)
+    ]
+    evidence["tests"]["cases"] = [
+        dict(example, id="Example/" + identifier, reference="GoldExample/" + identifier)
+        for identifier in identifiers
+    ]
+    raw = json.dumps(
+        evidence, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+    ).encode("utf-8")
+    assert len(base64.b64encode(zlib.compress(raw, 9))) > summary_mod.MAX_METADATA_BYTES
+    text = _render(metadata=_metadata(evidence=evidence))
+    payload = _metadata_payload(text)
+    assert payload["evidence"]["encoding"] == "xz-base64"
+    assert len(text.encode("utf-8")) < summary_mod.MAX_BLOCK_BYTES
+    assert parse_summary(text).metadata.evidence == evidence
+    assert validate_summary(text).ok
+
+
+@pytest.mark.parametrize("encoding", ["zlib-base64", "xz-base64"])
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "digest",
+        "bytes",
+        "base64",
+        "trailing",
+        "duplicate",
+        "oversized",
+        "bomb",
+        "truncated",
+        "extra",
+        "encoding",
+        "schema",
+        "nested",
+    ],
+)
+def test_compressed_evidence_refuses_corrupt_or_unbounded_payloads(mutation, encoding):
+    text = _render(metadata=_metadata(evidence=_large_evidence()))
+    payload = _metadata_payload(text)
+    envelope = payload["evidence"]
+    compress = zlib.compress if encoding == "zlib-base64" else lzma.compress
+    if encoding == "xz-base64":
+        raw = zlib.decompress(base64.b64decode(envelope["data"]))
+        envelope.update(
+            encoding=encoding, data=base64.b64encode(compress(raw)).decode("ascii")
+        )
+    if mutation == "digest":
+        envelope["sha256"] = "0" * 64
+    elif mutation == "bytes":
+        envelope["uncompressed_bytes"] += 1
+    elif mutation == "base64":
+        envelope["data"] = "!" + envelope["data"]
+    elif mutation == "trailing":
+        envelope["data"] = base64.b64encode(
+            base64.b64decode(envelope["data"]) + b"trailing"
+        ).decode("ascii")
+    elif mutation == "truncated":
+        envelope["data"] = base64.b64encode(
+            base64.b64decode(envelope["data"])[:-1]
+        ).decode("ascii")
+    elif mutation == "extra":
+        envelope["untrusted"] = True
+    elif mutation == "encoding":
+        envelope["encoding"] = "unknown"
+    elif mutation == "schema":
+        raw = b'{"schema":999}'
+        envelope.update(
+            data=base64.b64encode(compress(raw)).decode("ascii"),
+            sha256=hashlib.sha256(raw).hexdigest(),
+            uncompressed_bytes=len(raw),
+        )
+    elif mutation == "nested":
+        raw = json.dumps(envelope, separators=(",", ":")).encode("utf-8")
+        envelope.update(
+            data=base64.b64encode(compress(raw)).decode("ascii"),
+            sha256=hashlib.sha256(raw).hexdigest(),
+            uncompressed_bytes=len(raw),
+        )
+    else:
+        raw = (
+            b'{"schema":1,"schema":1}'
+            if mutation == "duplicate"
+            else b" " * (16_000_000 + 1)
+        )
+        envelope.update(
+            data=base64.b64encode(compress(raw)).decode("ascii"),
+            sha256=hashlib.sha256(raw).hexdigest(),
+            uncompressed_bytes=len(raw),
+        )
+        if mutation == "bomb":
+            envelope["uncompressed_bytes"] = 1
+
+    with pytest.raises(SummaryError):
+        parse_summary(_replace_metadata_payload(text, payload))
+
+
+def test_xz_evidence_rejects_decoder_memory_above_the_limit(monkeypatch):
+    raw = json.dumps(fixtures.complete(), separators=(",", ":")).encode("utf-8")
+    envelope = {
+        "encoding": "xz-base64",
+        "uncompressed_bytes": len(raw),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "data": base64.b64encode(lzma.compress(raw, preset=6)).decode("ascii"),
+    }
+    assert summary_mod._decode_evidence(envelope) == fixtures.complete()
+    monkeypatch.setattr(summary_mod, "MAX_LZMA_MEMORY_BYTES", 1_048_576)
+    with pytest.raises(SummaryError, match="cannot be decoded") as caught:
+        summary_mod._decode_evidence(envelope)
+    assert isinstance(caught.value.__cause__, lzma.LZMAError)
+
+
+def test_xz_evidence_rejects_excessive_dictionary_memory():
+    raw = b'{"schema":1}'
+    compressed = bytearray(lzma.compress(raw, format=lzma.FORMAT_XZ, preset=6))
+    header_offset = 12
+    header_size = (compressed[header_offset] + 1) * 4
+    compressed[header_offset + 4] = 28
+    checksum_offset = header_offset + header_size - 4
+    compressed[slice(checksum_offset, checksum_offset + 4)] = zlib.crc32(
+        compressed[header_offset:checksum_offset]
+    ).to_bytes(4, "little")
+    envelope = {
+        "encoding": "xz-base64",
+        "uncompressed_bytes": len(raw),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "data": base64.b64encode(compressed).decode("ascii"),
+    }
+    with pytest.raises(SummaryError, match="cannot be decoded") as caught:
+        summary_mod._decode_evidence(envelope)
+    assert isinstance(caught.value.__cause__, lzma.LZMAError)
+    assert "Memory usage limit exceeded" in str(caught.value.__cause__)
+
+
+def test_xz_evidence_requires_xz_and_one_complete_stream():
+    raw = json.dumps(fixtures.complete(), separators=(",", ":")).encode("utf-8")
+    envelope = {
+        "encoding": "xz-base64",
+        "uncompressed_bytes": len(raw),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+    }
+    for compressed in (
+        lzma.compress(raw, format=lzma.FORMAT_ALONE),
+        lzma.compress(raw) + lzma.compress(raw),
+    ):
+        envelope["data"] = base64.b64encode(compressed).decode("ascii")
+        with pytest.raises(SummaryError):
+            summary_mod._decode_evidence(envelope)
+
+
+def test_compressed_evidence_does_not_hide_a_failing_test():
+    evidence = _large_evidence()
+    evidence["tests"]["cases"][-1]["outcome"] = "failed"
+    with pytest.raises(SummaryError):
+        _render(metadata=_metadata(evidence=evidence))
 
 
 @pytest.mark.parametrize(

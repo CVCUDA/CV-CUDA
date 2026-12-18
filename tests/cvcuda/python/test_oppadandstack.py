@@ -59,9 +59,9 @@ def test_op_padandstack(
     out_dtype,
 ):
 
-    input = cvcuda.ImageBatchVarShape(num_images)
+    input_batch = cvcuda.ImageBatchVarShape(num_images)
 
-    input.pushback(
+    input_batch.pushback(
         [
             cvcuda.Image(
                 (
@@ -77,25 +77,25 @@ def test_op_padandstack(
     left = cvcuda.Tensor((1, 1, num_images, 1), np.int32, "NHWC")
     top = cvcuda.Tensor((1, 1, num_images, 1), np.int32, "NHWC")
 
-    out = cvcuda.padandstack(input, top, left)
+    out = cvcuda.padandstack(input_batch, top, left)
     assert out.layout == out_layout
     assert out.shape == out_shape
     assert out.dtype == out_dtype
 
     out = cvcuda.Tensor(out_shape, out_dtype, out_layout)
-    tmp = cvcuda.padandstack_into(out, input, top, left)
+    tmp = cvcuda.padandstack_into(out, input_batch, top, left)
     assert tmp is out
 
     stream = cvcuda.Stream()
     out = cvcuda.padandstack(
-        src=input, left=left, top=top, border=border, bvalue=bvalue, stream=stream
+        src=input_batch, left=left, top=top, border=border, bvalue=bvalue, stream=stream
     )
     assert out.layout == out_layout
     assert out.shape == out_shape
     assert out.dtype == out_dtype
 
     tmp = cvcuda.padandstack_into(
-        src=input,
+        src=input_batch,
         dst=out,
         left=left,
         top=top,

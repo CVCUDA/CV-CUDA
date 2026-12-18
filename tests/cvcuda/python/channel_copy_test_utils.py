@@ -133,7 +133,13 @@ def read_image(image):
 
 class ImageBuffer:
     def __init__(
-        self, values, planar=False, salt=0, poison=0xA5, initialize=True, format=None
+        self,
+        values,
+        planar=False,
+        salt=0,
+        poison=0xA5,
+        initialize=True,
+        image_format=None,
     ):
         self.values = values
         self.host = []
@@ -143,58 +149,65 @@ class ImageBuffer:
         height, width, channels = values.shape
         itemsize = values.dtype.itemsize
         native_planar = planar and channels == 4 and itemsize == 1
+        pixels = None
         if native_planar:
-            if format is None:
+            if image_format is None:
                 kind = (
                     cvcuda.Format.U8.value ^ cvcuda.Format.S8.value
                     if values.dtype.kind == "i"
                     else 0
                 )
-                format = cvcuda.Format(cvcuda.Format.RGBA8p.value ^ kind)
+                image_format = cvcuda.Format(cvcuda.Format.RGBA8p.value ^ kind)
             self.image = cvcuda.Image(
-                (width, height), format, rowalign=1 << (salt % 5 + 3)
+                (width, height), image_format, rowalign=1 << (salt % 5 + 3)
             )
             pixels = cupy.asarray(self.image.cuda())
         for plane in range(channels if planar else 1):
-            plane_channels = 1 if planar else channels
-            pitch = (
-                pixels.strides[0] // height
-                if native_planar
-                else (width * plane_channels + 1 + salt + plane) * itemsize
-            )
-            offset = 0 if native_planar else (3 + salt + plane) * itemsize
-            size = pitch * height if native_planar else offset + pitch * height + 64
-            host = np.full(size, poison, np.uint8)
-            self.host.append(host)
-            self.offsets.append(offset)
-            storage = (
-                cupy.ndarray(
-                    (size,),
-                    dtype=np.uint8,
-                    memptr=pixels.data + plane * pixels.strides[0],
-                )
-                if native_planar
-                else cupy.empty_like(host)
-            )
-            self.storage.append(storage)
-            self.views.append(
-                cupy.ndarray(
-                    (height, width, plane_channels),
-                    dtype=values.dtype,
-                    memptr=storage.data + offset,
-                    strides=(pitch, plane_channels * itemsize, itemsize),
-                )
-            )
+            self._add_plane(plane, planar, salt, poison, native_planar, pixels)
         if initialize:
             self.put(values)
         for storage, host in zip(self.storage, self.host):
             storage.set(host)
         if not native_planar:
             self.image = (
-                cvcuda.as_image(self.views, format)
-                if format is not None
+                cvcuda.as_image(self.views, image_format)
+                if image_format is not None
                 else cvcuda.as_image(self.views)
             )
+
+    def _add_plane(self, plane, planar, salt, poison, native_planar, pixels):
+        values = self.values
+        height, width, channels = values.shape
+        itemsize = values.dtype.itemsize
+        plane_channels = 1 if planar else channels
+        pitch = (
+            pixels.strides[0] // height
+            if native_planar
+            else (width * plane_channels + 1 + salt + plane) * itemsize
+        )
+        offset = 0 if native_planar else (3 + salt + plane) * itemsize
+        size = pitch * height if native_planar else offset + pitch * height + 64
+        host = np.full(size, poison, np.uint8)
+        self.host.append(host)
+        self.offsets.append(offset)
+        storage = (
+            cupy.ndarray(
+                (size,),
+                dtype=np.uint8,
+                memptr=pixels.data + plane * pixels.strides[0],
+            )
+            if native_planar
+            else cupy.empty_like(host)
+        )
+        self.storage.append(storage)
+        self.views.append(
+            cupy.ndarray(
+                (height, width, plane_channels),
+                dtype=values.dtype,
+                memptr=storage.data + offset,
+                strides=(pitch, plane_channels * itemsize, itemsize),
+            )
+        )
 
     def put(self, values):
         for plane, (host, offset, view) in enumerate(

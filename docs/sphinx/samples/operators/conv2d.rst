@@ -78,7 +78,7 @@ Batch and Kernel Setup
 .. literalinclude:: ../../../../samples/operators/conv2d.py
    :language: python
    :start-after: docs_tag: begin_conv2d_setup
-   :end-before: docs_tag: end_conv2d_setup
+   :end-before: End of the conv2d setup sample.
    :dedent:
 
 Conv2D Operator Call
@@ -86,8 +86,8 @@ Conv2D Operator Call
 
 .. literalinclude:: ../../../../samples/operators/conv2d.py
    :language: python
-   :start-after: docs_tag: begin_conv2d
-   :end-before: docs_tag: end_conv2d
+   :start-after: Begin the conv2d operator call sample.
+   :end-before: End of the conv2d sample.
    :dedent:
 
 Key points:

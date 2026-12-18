@@ -63,9 +63,9 @@ def main() -> None:
     cuda_memcpy_h2d(contrast_host, contrast.cuda())
     cuda_memcpy_h2d(brightness_shift_host, brightness_shift.cuda())
     cuda_memcpy_h2d(contrast_center_host, contrast_center.cuda())
-    # docs_tag: end_brightness_contrast_setup
+    # End of the brightness contrast setup sample.
 
-    # docs_tag: begin_brightness_contrast
+    # Begin the brightness contrast operator call sample.
     # Apply brightness and contrast adjustment.
     # The operator processes the HWC tensor directly; no batch dimension is required.
     # The result has the same shape, layout, and dtype as the input (uint8 HWC),
@@ -78,7 +78,7 @@ def main() -> None:
         contrast_center=contrast_center,
     )
     write_image(output_image, args.output)
-    # docs_tag: end_brightness_contrast
+    # End of the brightness contrast sample.
     # docs_tag: end_main
 
 

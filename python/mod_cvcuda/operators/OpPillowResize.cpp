@@ -25,8 +25,12 @@
 #include <cvcuda/OpPillowResize.hpp>
 #include <cvcuda/Types.h>
 #include <cvcuda/cuda_tools/TypeTraits.hpp>
+#include <cvcuda/priv/PillowResizeMode.hpp>
+#include <cvcuda/priv/TensorAccessValidation.hpp>
 #include <nvcv/TensorDataAccess.hpp>
 
+#include <algorithm>
+#include <array>
 #include <stdexcept>
 
 namespace cvcudapy {
@@ -44,43 +48,11 @@ public:
     using std::runtime_error::runtime_error;
 };
 
-// Specialized native state for cvcuda::PillowResize with a better cache Key.
-// It allows for reusing an existing operator object from cache if its payload size is >= the required size.
-// It also allows fetching the biggest compatible payload object for reuse.
-// This is more flexible than using the generic OperatorState and its Key class.
-class PyOpPillowResize : public OperatorResource
+class PillowResizeWithWorkspace
 {
 public:
-    // Define a Key class to be used by the cache to fetch similar items for potential reuse.
-    class Key : public nvcvpy::IKey
-    {
-    public:
-        // Arguments of the key constructor should match the corresponding cvcuda operator arguments.
-        Key() = default;
-
-        size_t payloadSize() const
-        {
-            return 0;
-        }
-
-    private:
-        size_t doGetHash() const override
-        {
-            return 0;
-        }
-
-        // The comparison of keys is based on the payload size, the one in the cache is "that" key.
-        bool doIsCompatible(const nvcvpy::IKey &that_) const override
-        {
-            return dynamic_cast<const Key *>(&that_) != nullptr;
-        }
-    };
-
-    // Construct the native operator state; its key lives in OperatorCacheItem.
-    PyOpPillowResize() = default;
-
-    inline void submit(cudaStream_t stream, const nvcv::Tensor &in, const nvcv::Tensor &out, nvcv::ImageFormat format,
-                       NVCVInterpolationType interpolation) const
+    void operator()(cudaStream_t stream, const nvcv::Tensor &in, const nvcv::Tensor &out, nvcv::ImageFormat format,
+                    NVCVInterpolationType interpolation) const
     {
         int          batch_size = getBatchSize(in);
         nvcv::Size2D in_size    = imageSize(in);
@@ -109,8 +81,8 @@ public:
         return access->size();
     }
 
-    inline void submit(cudaStream_t stream, const nvcv::ImageBatchVarShape &in, const nvcv::ImageBatchVarShape &out,
-                       const NVCVInterpolationType interpolation) const
+    void operator()(cudaStream_t stream, const nvcv::ImageBatchVarShape &in, const nvcv::ImageBatchVarShape &out,
+                    const NVCVInterpolationType interpolation) const
     {
         assert(in.numImages() == out.numImages());
         auto in_sizes  = imageSizes(in);
@@ -130,74 +102,200 @@ public:
         return sizes;
     }
 
-    static size_t cacheItemRank(const Key &key)
+    static std::vector<nvcv::Size2D> imageSizes(const ImageBatchVarShape &batch)
     {
-        return key.payloadSize();
+        std::vector<nvcv::Size2D> sizes;
+        sizes.reserve(batch.numImages());
+        for (const auto &image : batch) sizes.push_back(image->impl().size());
+        return sizes;
+    }
+
+    void operator()(cudaStream_t stream, const nvcv::Tensor &input, const nvcv::Tensor &output,
+                    const nvcv::TensorDataAccessStridedImagePlanar &inputAccess,
+                    const nvcv::TensorDataAccessStridedImagePlanar &outputAccess,
+                    const std::vector<NVCVPillowResizeParams>      &params) const
+    {
+        auto                      count = static_cast<int32_t>(inputAccess.numSamples());
+        std::vector<nvcv::Size2D> inputs(count, inputAccess.size());
+        std::vector<nvcv::Size2D> outputs(count, outputAccess.size());
+        auto requirements = m_op.getWorkspaceRequirements(count, inputs.data(), outputs.data(), params.data(),
+                                                          static_cast<int32_t>(params.size()));
+        auto workspace    = WorkspaceCache::instance().get(requirements, stream);
+        m_op(stream, workspace.get(), input, output, params.data(), static_cast<int32_t>(params.size()));
+    }
+
+    void operator()(cudaStream_t stream, const ImageBatchVarShape &input, const ImageBatchVarShape &output,
+                    const std::vector<NVCVPillowResizeParams> &params) const
+    {
+        if (input.numImages() != output.numImages())
+            throw PillowResizeError("PillowResize batch sizes differ");
+        auto inputs  = imageSizes(input);
+        auto outputs = imageSizes(output);
+        auto requirements
+            = m_op.getWorkspaceRequirements(static_cast<int32_t>(inputs.size()), inputs.data(), outputs.data(),
+                                            params.data(), static_cast<int32_t>(params.size()));
+        auto workspace = WorkspaceCache::instance().get(requirements, stream);
+        m_op(stream, workspace.get(), input.impl(), output.impl(), params.data(), static_cast<int32_t>(params.size()));
     }
 
 private:
     cvcuda::PillowResize m_op;
 };
 
-Tensor &PillowResizeInto(Tensor &output, Tensor &input, nvcv::ImageFormat format, NVCVInterpolationType interp,
-                         std::optional<Stream *> pstream)
+std::vector<NVCVPillowResizeParams> PillowParams(std::optional<std::string>           mode,
+                                                 std::optional<NVCVInterpolationType> interp, const py::object &box,
+                                                 std::optional<double> gap, int count,
+                                                 std::optional<NVCVPillowImageMode> inferredMode)
 {
-    Stream &stream    = native::GetStream(pstream);
-    auto    in_access = nvcv::TensorDataAccessStridedImagePlanar::Create(input.impl().exportData());
-    if (auto out_access = nvcv::TensorDataAccessStridedImagePlanar::Create(output.impl().exportData());
-        !in_access || !out_access)
+    if (!mode && box.is_none() && !gap.has_value() && interp.has_value() && *interp != NVCV_INTERP_NEAREST)
+        return {};
+    if (!mode && !inferredMode)
+    {
+        if (!box.is_none() || gap.has_value())
+            throw py::value_error("box and reducing_gap require a Pillow-representable image format");
+        return {};
+    }
+    const std::array<const char *, 20> modes
+        = {"1",    "L",     "LA",  "La",  "P", "PA", "RGB",  "RGBX",  "RGBA",  "RGBa",
+           "CMYK", "YCbCr", "LAB", "HSV", "I", "F",  "I;16", "I;16L", "I;16B", "I;16N"};
+    if (mode)
+    {
+        auto found = std::find(modes.begin(), modes.end(), *mode);
+        if (found == modes.end())
+            throw py::value_error("Unsupported Pillow mode");
+        inferredMode = static_cast<NVCVPillowImageMode>(found - modes.begin());
+    }
+    if (gap.has_value() && *gap < 1.0)
+        throw py::value_error("reducing_gap must be at least 1.0");
+    NVCVPillowResizeParams value{};
+    value.structSize    = sizeof(value);
+    value.mode          = *inferredMode;
+    value.interpolation = interp.value_or(static_cast<NVCVInterpolationType>(-1));
+    value.reducingGap   = gap.value_or(0);
+    if (box.is_none())
+        return {value};
+    py::sequence boxes  = py::cast<py::sequence>(box);
+    bool         shared = py::len(boxes) == 4 && !py::isinstance<py::sequence>(boxes[0]);
+    if (!shared && py::len(boxes) != static_cast<size_t>(count))
+        throw py::value_error("box must be four coordinates or one box per image");
+    std::vector<NVCVPillowResizeParams> params(shared ? 1 : count, value);
+    for (size_t index = 0; index < params.size(); ++index)
+    {
+        auto coordinates     = py::cast<std::array<double, 4>>(shared ? box : boxes[index]);
+        params[index].hasBox = 1;
+        std::copy(coordinates.begin(), coordinates.end(), params[index].box);
+    }
+    return params;
+}
+
+Tensor &PillowResizeInto(Tensor &output, Tensor &input, nvcv::ImageFormat format,
+                         std::optional<NVCVInterpolationType> interp, std::optional<Stream *> pstream,
+                         const std::optional<std::string> &mode, py::object box, std::optional<double> reducingGap)
+{
+    Stream &stream     = native::GetStream(pstream);
+    auto    in_access  = nvcv::TensorDataAccessStridedImagePlanar::Create(input.impl().exportData());
+    auto    out_access = nvcv::TensorDataAccessStridedImagePlanar::Create(output.impl().exportData());
+    if (!in_access || !out_access)
     {
         throw PillowResizeError("Incompatible input/output tensor layout");
     }
 
-    // Use CreateOperatorEx to use the specialized native state above
-    // as template type, instead of the regular cvcuda::OP class used in the CreateOperator function.
-    auto pillowResize = CreateOperatorEx<PyOpPillowResize>();
+    auto pillowResize = CreateOperator<PillowResizeWithWorkspace>();
 
     ResourceGuard guard(stream);
     guard.add(LockMode::LOCK_MODE_READ, {input});
     guard.add(LockMode::LOCK_MODE_WRITE, {output});
-    guard.add(LockMode::LOCK_MODE_READWRITE, {*pillowResize});
+    guard.add(LockMode::LOCK_MODE_NONE, {*pillowResize});
 
-    guard.run([&pillowResize, &stream, &input, &output, &format, &interp]()
-              { pillowResize->submit(stream.handle(), input.impl(), output.impl(), format, interp); });
+    auto params = PillowParams(
+        mode, interp, box, reducingGap, static_cast<int32_t>(in_access->numSamples()),
+        cvcuda::priv::pillow::InferMode(input.impl().dtype(), in_access->numChannels(), format.alphaType()));
+    guard.run(
+        [&params, &pillowResize, &stream, &input, &output, &format, &interp, &in_access, &out_access]()
+        {
+            if (!params.empty())
+                pillowResize->submit(stream.handle(), input.impl(), output.impl(), *in_access, *out_access, params);
+            else
+                pillowResize->submit(stream.handle(), input.impl(), output.impl(), format,
+                                     interp.value_or(NVCV_INTERP_CUBIC));
+        });
 
     return output;
 }
 
 std::shared_ptr<Tensor> PillowResize(Tensor &input, const Shape &out_shape, nvcv::ImageFormat format,
-                                     NVCVInterpolationType interp, std::optional<Stream *> pstream)
+                                     std::optional<NVCVInterpolationType> interp, std::optional<Stream *> pstream,
+                                     const std::optional<std::string> &mode, py::object box,
+                                     std::optional<double> reducingGap)
 {
     auto stream = native::GetStream(pstream).sharedStream();
     auto output = Tensor::Create(out_shape, input.dtype(), input.layout(), 0, stream.get());
-
-    PillowResizeInto(*output, input, format, interp, stream.get());
+    PillowResizeInto(*output, input, format, interp, stream.get(), mode, box, reducingGap);
     return output;
 }
 
 ImageBatchVarShape &VarShapePillowResizeInto(ImageBatchVarShape &output, ImageBatchVarShape &input,
-                                             NVCVInterpolationType interpolation, std::optional<Stream *> pstream)
+                                             std::optional<NVCVInterpolationType> interpolation,
+                                             std::optional<Stream *> pstream, const std::optional<std::string> &mode,
+                                             py::object box, std::optional<double> reducingGap)
 {
     Stream &stream = native::GetStream(pstream);
 
-    // The same native state can be used regardless of Tensors or VarShape.
-    auto pillowResize = CreateOperatorEx<PyOpPillowResize>();
+    auto pillowResize = CreateOperator<PillowResizeWithWorkspace>();
 
     ResourceGuard guard(stream);
     guard.add(LockMode::LOCK_MODE_READ, {input});
     guard.add(LockMode::LOCK_MODE_WRITE, {output});
-    guard.add(LockMode::LOCK_MODE_READWRITE, {*pillowResize});
+    guard.add(LockMode::LOCK_MODE_NONE, {*pillowResize});
 
-    guard.run([&pillowResize, &stream, &input, &output, &interpolation]()
-              { pillowResize->submit(stream.handle(), input.impl(), output.impl(), interpolation); });
+    std::optional<NVCVPillowImageMode> inferredMode;
+    if (!mode)
+    {
+        auto format = input.impl().uniqueFormat();
+        if (format)
+            inferredMode = cvcuda::priv::pillow::InferMode(format);
+        else
+        {
+            int sample = 0;
+            while (!inferredMode && sample < input.numImages())
+            {
+                inferredMode = cvcuda::priv::pillow::InferMode(input.impl()[sample].format());
+                ++sample;
+            }
+        }
+    }
+    auto params = PillowParams(mode, interpolation, box, reducingGap, input.numImages(), inferredMode);
+    if (!mode && !params.empty() && input.impl().uniqueFormat() == nvcv::FMT_NONE)
+    {
+        if (params.size() == 1)
+            params.resize(input.numImages(), params.front());
+        for (int sample = 0; sample < input.numImages(); ++sample)
+        {
+            auto inferred = cvcuda::priv::pillow::InferMode(input.impl()[sample].format());
+            if (!inferred)
+                throw py::value_error("Mixed batches require Pillow-representable image formats");
+            params[sample].mode = *inferred;
+        }
+    }
+    guard.run(
+        [&params, &pillowResize, &stream, &input, &output, &interpolation]()
+        {
+            if (!params.empty())
+                pillowResize->submit(stream.handle(), input, output, params);
+            else
+                pillowResize->submit(stream.handle(), input.impl(), output.impl(),
+                                     interpolation.value_or(NVCV_INTERP_CUBIC));
+        });
 
     return output;
 }
 
 std::shared_ptr<ImageBatchVarShape> VarShapePillowResize(ImageBatchVarShape                      &input,
                                                          const std::vector<std::tuple<int, int>> &outSizes,
-                                                         NVCVInterpolationType                    interpolation,
-                                                         std::optional<Stream *>                  pstream)
+                                                         std::optional<NVCVInterpolationType>     interpolation,
+                                                         std::optional<Stream *>                  pstream,
+                                                         const std::optional<std::string> &mode, py::object box,
+                                                         std::optional<double> reducingGap)
 {
     if (static_cast<int32_t>(outSizes.size()) != input.numImages())
     {
@@ -218,7 +316,7 @@ std::shared_ptr<ImageBatchVarShape> VarShapePillowResize(ImageBatchVarShape     
 
     auto stream = native::GetStream(pstream).sharedStream();
     auto output = ImageBatchVarShape::CreateForOutput(input.capacity(), images, *stream);
-    VarShapePillowResizeInto(*output, input, interpolation, stream.get());
+    VarShapePillowResizeInto(*output, input, interpolation, stream.get(), mode, box, reducingGap);
     return output;
 }
 
@@ -229,15 +327,30 @@ void ExportOpPillowResize(py::module_ &m)
     using namespace nanobind::literals;
 
     m.def("pillowresize", NvtxTrace("cvcuda.pillowresize", &PillowResize), "src"_a, "shape"_a, "format"_a,
-          "interp"_a = NVCV_INTERP_LINEAR, py::kw_only(), "stream"_a = nullptr, R"pbdoc(
+          "interp"_a = py::none(), py::kw_only(), "stream"_a = nullptr, "mode"_a = py::none(), "box"_a = py::none(),
+          "reducing_gap"_a = py::none(), R"pbdoc(
         Executes the Pillow Resize operation on the given cuda stream.
 
+        Single-band F32/native-U16 use F64 coefficient normalization and F32/FMA sums
+        for windows up to 32 taps; longer windows and reduction sums use F64.
+        U8 and single-band S32 retain Pillow reference arithmetic.
+        I16B/I16N retain F64 for byte-order-dependent rounding.
+        Pillow comparisons allow 2 U16 levels or, for finite F32 inputs,
+        8 * float32 epsilon * max(abs(src)); U8/S32 comparisons remain exact.
 
         Args:
             src (cvcuda.Tensor): Input tensor containing one or more images.
             shape (tuple): Shape of the output image.
             format (cvcuda.Format): Format of the input and output images.
-            interp (cvcuda.Interp, optional): Interpolation type used for transform.
+            interp (cvcuda.Interp, optional): CUBIC by default.
+                Modes 1 and P force NEAREST. All six Pillow filters are supported.
+            mode (str, optional): Pillow 12.3.0 pixel interpretation, inferred from format when omitted.
+                Supports 1, L, LA, La, P, PA, RGB, RGBX, RGBA, RGBa, CMYK, YCbCr,
+                LAB, HSV, I, F, I;16, I;16L, I;16B, and I;16N. Palettes remain caller-owned.
+            box (sequence, optional): Fractional (left, top, right, bottom) source box,
+                or one box per image. None uses each complete source.
+            reducing_gap (float, optional): Pre-reduction gap, at least 1.0.
+                None disables reduction; follows Pillow's alpha/nearest bypass rules.
             stream (cvcuda.Stream, optional): CUDA Stream on which to perform the operation.
 
         Returns:
@@ -246,32 +359,44 @@ void ExportOpPillowResize(py::module_ &m)
     )pbdoc");
 
     m.def("pillowresize_into", NvtxTrace("cvcuda.pillowresize_into", &PillowResizeInto), "dst"_a, "src"_a, "format"_a,
-          "interp"_a = NVCV_INTERP_LINEAR, py::kw_only(), "stream"_a = nullptr, py::return_value_policy::reference,
-          R"pbdoc(
-        Executes the Pillow Resize operation on the given cuda stream.
-
+          "interp"_a = py::none(), py::kw_only(), "stream"_a = nullptr, "mode"_a = py::none(), "box"_a = py::none(),
+          "reducing_gap"_a = py::none(), py::return_value_policy::reference, R"pbdoc(
+        Resize src into dst, using dst's shape and layout. Returns dst.
 
         Args:
-            dst (cvcuda.Tensor): Output tensor to store the result of the operation.
+            dst (cvcuda.Tensor): Non-overlapping output tensor.
             src (cvcuda.Tensor): Input tensor containing one or more images.
-            shape (tuple): Shape of the output image.
-            format (cvcuda.Format): Format of the input and output images.
-            interp (cvcuda.Interp, optional): Interpolation type used for transform.
-            stream (cvcuda.Stream, optional): CUDA Stream on which to perform the operation.
+            format (cvcuda.Format): Input/output storage format.
 
-        Returns:
-            cvcuda.Tensor: The output tensor (same as dst).
+        interp, mode, box, reducing_gap, and stream have the same semantics as
+        :py:func:`cvcuda.pillowresize`.
     )pbdoc");
 
     m.def("pillowresize", NvtxTrace("cvcuda.pillowresize", &VarShapePillowResize), "src"_a, "sizes"_a,
-          "interp"_a = NVCV_INTERP_LINEAR, py::kw_only(), "stream"_a = nullptr, R"pbdoc(
+          "interp"_a = py::none(), py::kw_only(), "stream"_a = nullptr, "mode"_a = py::none(), "box"_a = py::none(),
+          "reducing_gap"_a = py::none(), R"pbdoc(
         Executes the Pillow Resize operation on the given cuda stream.
 
+        Single-band F32/native-U16 use F64 coefficient normalization and F32/FMA sums
+        for windows up to 32 taps; longer windows and reduction sums use F64.
+        U8 and single-band S32 retain Pillow reference arithmetic.
+        I16B/I16N retain F64 for byte-order-dependent rounding.
+        Pillow comparisons allow 2 U16 levels or, for finite F32 inputs,
+        8 * float32 epsilon * max(abs(src)); U8/S32 comparisons remain exact.
 
         Args:
             src (cvcuda.ImageBatchVarShape): Input image batch containing one or more images.
             sizes (Tuple[int]): Shapes of output images.
-            interp (cvcuda.Interp, optional): Interpolation type used for transform.
+            interp (cvcuda.Interp, optional): CUBIC by default.
+                Modes 1 and P force NEAREST. All six Pillow filters are supported.
+            mode (str, optional): Pillow 12.3.0 pixel interpretation,
+                inferred from each image's format when omitted.
+                Supports 1, L, LA, La, P, PA, RGB, RGBX, RGBA, RGBa, CMYK, YCbCr,
+                LAB, HSV, I, F, I;16, I;16L, I;16B, and I;16N. Palettes remain caller-owned.
+            box (sequence, optional): Fractional (left, top, right, bottom) source box,
+                or one box per image. None uses each complete source.
+            reducing_gap (float, optional): Pre-reduction gap, at least 1.0.
+                None disables reduction; follows Pillow's alpha/nearest bypass rules.
             stream (cvcuda.Stream, optional): CUDA Stream on which to perform the operation.
 
         Returns:
@@ -280,19 +405,16 @@ void ExportOpPillowResize(py::module_ &m)
     )pbdoc");
 
     m.def("pillowresize_into", NvtxTrace("cvcuda.pillowresize_into", &VarShapePillowResizeInto), "dst"_a, "src"_a,
-          "interp"_a = NVCV_INTERP_LINEAR, py::kw_only(), "stream"_a = nullptr, py::return_value_policy::reference,
-          R"pbdoc(
-        Executes the Pillow Resize operation on the given cuda stream.
-
+          "interp"_a = py::none(), py::kw_only(), "stream"_a = nullptr, "mode"_a = py::none(), "box"_a = py::none(),
+          "reducing_gap"_a = py::none(), py::return_value_policy::reference, R"pbdoc(
+        Resize src into dst, using each destination image's size. Returns dst.
 
         Args:
-            src (cvcuda.ImageBatchVarShape): Input image batch containing one or more images.
-            dst (cvcuda.ImageBatchVarShape): Output image batch containing the result of the operation.
-            interp (cvcuda.Interp, optional): Interpolation type used for transform.
-            stream (cvcuda.Stream, optional): CUDA Stream on which to perform the operation.
+            dst (cvcuda.ImageBatchVarShape): Non-overlapping output image batch.
+            src (cvcuda.ImageBatchVarShape): Input image batch.
 
-        Returns:
-            cvcuda.ImageBatchVarShape: The output image batch (same as dst).
+        interp, mode, box, reducing_gap, and stream have the same semantics as
+        :py:func:`cvcuda.pillowresize`.
     )pbdoc");
 }
 

@@ -39,6 +39,10 @@ FLAGS_MODES = {
 }
 
 
+def _crop_fits_full_source(crop_mode, out_height, out_width, height, width):
+    return crop_mode == "full" and 0 < out_height <= height and 0 < out_width <= width
+
+
 def cropflipnormalizereformat(state):
     """CropFlipNormalizeReformat operator benchmark matching C++ BenchCropFlipNormalizeReformat.cpp"""
 
@@ -76,18 +80,18 @@ def cropflipnormalizereformat(state):
         return None
     if out_shape != "same":
         out_h, out_w = parse_shape(out_shape)
-        if crop_mode != "full" or not (0 < out_h <= H and 0 < out_w <= W):
+        if not _crop_fits_full_source(crop_mode, out_h, out_w, H, W):
             state.skip("Output shape must fit the full source crop")
             return None
     dst_dtype = dtype if out_type == "same" else cvcuda.Type.F32
 
     device_id = state.get_device()
 
-    globalScale = 1.234
-    globalShift = 2.345
+    global_scale = 1.234
+    global_shift = 2.345
     epsilon = 12.34
     flags = FLAGS_MODES[flags_mode]
-    borderValue = 0.0
+    border_value = 0.0
 
     dtype_size = get_dtype_size(dtype_str)
     state.add_global_memory_reads(
@@ -156,12 +160,12 @@ def cropflipnormalizereformat(state):
             flip_code,
             base,
             scale,
-            globalscale=globalScale,
-            globalshift=globalShift,
+            globalscale=global_scale,
+            globalshift=global_shift,
             epsilon=epsilon,
             flags=flags,
             border=border,
-            bvalue=borderValue,
+            bvalue=border_value,
             stream=get_stream(launch),
         )
 

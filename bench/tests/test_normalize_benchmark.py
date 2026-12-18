@@ -87,10 +87,10 @@ def test_tensor_scalar_unsupported_storage_skips_like_cpp_benchmark(
             self.skipped = reason
 
         def add_global_memory_reads(self, _bytes):
-            pass
+            """The CPU-only fixture does not collect benchmark memory counters."""
 
         def add_global_memory_writes(self, _bytes):
-            pass
+            """The CPU-only fixture does not collect benchmark memory counters."""
 
     state = State()
 
@@ -114,13 +114,13 @@ def test_strided_fixture_uses_real_offsets_pitches_and_matching_values(
 
     class Device:
         def __init__(self, _device):
-            pass
+            """The CPU-only device/thread stub does not acquire external resources."""
 
         def __enter__(self):
             return self
 
         def __exit__(self, *_args):
-            pass
+            """No CUDA context was acquired, so this CPU-only device stub has nothing to release."""
 
     def zeros(count, dtype):
         array = np.zeros(count, dtype=dtype)
@@ -229,3 +229,185 @@ def test_tensor_fixtures_submit_expected_parameters_and_storage(
     assert source[3].get("native_allocation", False) == native_allocation
     assert destination[3].get("native_allocation", False) == native_allocation
     assert calls[0][1]["stream"] == "stream"
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        "336x448x448",
+        "120x480x854",
+        "36x1080x1920",
+        "448x448x448",
+        "76x480x854",
+        "48x1080x1920",
+    ],
+)
+def test_preprocessing_fixture_explicitly_requests_contiguous_f32_storage(
+    monkeypatch, shape
+):
+    module = _load_normalize_benchmark(monkeypatch)
+    module.get_dtype = lambda _dtype: module.cvcuda.Type.F32
+    module.create_tensor = lambda shape, dtype, device, **kwargs: (
+        shape,
+        dtype,
+        device,
+        kwargs,
+    )
+    module.create_stream_cache = lambda: lambda launch: launch
+    calls = []
+    module.cvcuda.normalize_into = lambda *args, **kwargs: calls.append((args, kwargs))
+    config = json.loads(
+        (BENCH_DIR / "config" / "operators" / "normalize.json").read_text()
+    )["configs"]["normalize_planar_rgb_f32_vlm_advanced"]
+    assert config["string_axes"]["storage"] == ["Contiguous"]
+    assert config["string_axes"]["execution"] == ["BlockedCold"]
+    assert config["string_axes"]["shape"] == [
+        "336x448x448",
+        "120x480x854",
+        "36x1080x1920",
+    ]
+    assert config["metadata"]["calibration_target_us"] == [1000, 1500]
+    values = {name: options[0] for name, options in config["string_axes"].items()}
+    values.update(shape=shape, InOutDataType=config["dtypes"][0])
+    state = types.SimpleNamespace(
+        get_string=values.__getitem__,
+        get_device=lambda: 0,
+        add_global_memory_reads=lambda _bytes: None,
+        add_global_memory_writes=lambda _bytes: None,
+        skip=lambda reason: pytest.fail(reason),
+    )
+
+    assert module.normalize_execution(state) == "BlockedCold"
+    module.normalize(state)("stream")
+
+    destination, source, base, scale, flags = calls[0][0]
+    samples, height, width = module.parse_shape(shape)
+    assert source[0] == destination[0] == (samples, 3, height, width)
+    for tensor in (source, destination):
+        assert tensor[1] is module.cvcuda.Type.F32
+        assert tensor[3]["layout"] == "NCHW"
+        assert not tensor[3].get("native_allocation", False)
+    assert base == [0.25, 0.5, 0.75]
+    assert scale == [1.25, 1.5, 1.75]
+    assert flags == 0
+    assert calls[0][1]["globalscale"] == 1.0
+    assert calls[0][1]["globalshift"] == 0.0
+
+
+@pytest.mark.parametrize(
+    "is_planar,scalar_params,input_kind,channels,dtype_name",
+    [
+        (False, True, "Tensor", 3, "F32"),
+        (True, False, "Tensor", 3, "F32"),
+        (True, True, "VarShape", 3, "F32"),
+        (True, True, "Tensor", 1, "F32"),
+        (True, True, "Tensor", 4, "F32"),
+        (True, True, "Tensor", 3, "F16"),
+    ],
+)
+def test_contiguous_storage_rejects_other_execution_paths(
+    monkeypatch, is_planar, scalar_params, input_kind, channels, dtype_name
+):
+    module = _load_normalize_benchmark(monkeypatch)
+    reasons = []
+    state = types.SimpleNamespace(skip=reasons.append)
+
+    assert not module._normalize_storage_compatible(
+        state,
+        "Contiguous",
+        (is_planar, scalar_params, input_kind),
+        channels,
+        getattr(module.cvcuda.Type, dtype_name),
+        False,
+    )
+    assert reasons == ["Contiguous storage requires planar F32 C3 TensorScalar"]
+
+
+@pytest.mark.parametrize("execution", [None, "Sync"])
+def test_normalize_execution_preserves_legacy_default(monkeypatch, execution):
+    module = _load_normalize_benchmark(monkeypatch)
+    values = {} if execution is None else {"execution": execution}
+    state = types.SimpleNamespace(get_string=values.__getitem__, skip=pytest.fail)
+
+    assert module.normalize_execution(state) == "Sync"
+
+
+@pytest.mark.parametrize(
+    "shape",
+    ["1x17x33", "2x448x448", "31x448x448", "32x480x855", "891x448x448"],
+)
+def test_normalize_blocked_execution_accepts_general_valid_sizes(monkeypatch, shape):
+    module = _load_normalize_benchmark(monkeypatch)
+    values = {
+        "execution": "BlockedCold",
+        "InOutDataType": "float3",
+        "shape": shape,
+        "layout": "NCHW",
+        "inputKind": "TensorScalar",
+        "scaleMode": "scale",
+        "globalMode": "identity",
+        "storage": "Contiguous",
+    }
+    state = types.SimpleNamespace(get_string=values.__getitem__, skip=pytest.fail)
+
+    assert module.normalize_execution(state) == "BlockedCold"
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"execution": "invalid"},
+        {"execution": "sync"},
+        {"execution": " BlockedCold"},
+        {"execution": "BlockedCold "},
+        {"InOutDataType": "half3"},
+        {"InOutDataType": "float4"},
+        {"layout": "NHWC"},
+        {"layout": "NCHW_FAKE"},
+        {"inputKind": "Tensor"},
+        {"inputKind": "VarShape"},
+        {"scaleMode": "stddev"},
+        {"globalMode": "affine"},
+        {"storage": "Native"},
+        {"shape": "0x448x448"},
+        {"shape": "-32x448x448"},
+        {"shape": "32x0x448"},
+        {"shape": "32x448x0"},
+        {"shape": "32x-1x448"},
+        {"shape": "32x448x-1"},
+        {"shape": "892x448x448"},
+        {"shape": "87x1080x1920"},
+        {"paramKind": "Broadcast"},
+        {"paramKind": "RowBaseColumnScale"},
+        {"storage": None},
+    ],
+)
+def test_normalize_blocked_execution_rejects_unproven_paths(monkeypatch, override):
+    module = _load_normalize_benchmark(monkeypatch)
+    values = {
+        "execution": "BlockedCold",
+        "InOutDataType": "float3",
+        "shape": "1x448x448",
+        "layout": "NCHW",
+        "inputKind": "TensorScalar",
+        "scaleMode": "scale",
+        "globalMode": "identity",
+        "storage": "Contiguous",
+    }
+    values.update(override)
+    reasons = []
+    state = types.SimpleNamespace(get_string=values.__getitem__, skip=reasons.append)
+
+    assert module.normalize_execution(state) is None
+    assert len(reasons) == 1
+
+
+def test_normalize_execution_does_not_hide_axis_lookup_errors(monkeypatch):
+    module = _load_normalize_benchmark(monkeypatch)
+
+    def broken_lookup(_name):
+        raise ValueError("broken axis")
+
+    state = types.SimpleNamespace(get_string=broken_lookup, skip=pytest.fail)
+    with pytest.raises(ValueError, match="broken axis"):
+        module.normalize_execution(state)

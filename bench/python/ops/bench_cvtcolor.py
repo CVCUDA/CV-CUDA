@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import cvcuda  # noqa: E402
 from python_bench_utils import (  # noqa: E402
+    get_layout,
     get_input_kind,
     parse_shape,
     get_dtype,
@@ -36,10 +37,7 @@ from python_bench_utils import (  # noqa: E402
 
 
 def _get_layout(state):
-    try:
-        layout = state.get_string("layout")
-    except (KeyError, RuntimeError):
-        layout = "NHWC"
+    layout = get_layout(state)
     if layout not in ("NHWC", "NCHW", "NCHW_FAKE"):
         state.skip("CvtColor benchmark supports only NHWC, NCHW, and NCHW_FAKE layouts")
         return None
@@ -47,6 +45,10 @@ def _get_layout(state):
 
 
 def _planar_format(img_format):
+    if img_format == cvcuda.Format.YUV8:
+        return cvcuda.Format.YUV8p
+    if img_format == cvcuda.Format.Y8_ER:
+        return img_format
     if img_format == cvcuda.Format.RGB8:
         return cvcuda.Format.RGB8p
     if img_format == cvcuda.Format.BGR8:
@@ -55,44 +57,71 @@ def _planar_format(img_format):
         return cvcuda.Format.RGBA8p
     if img_format == cvcuda.Format.LAB8:
         return cvcuda.Format.LAB8p
-    raise ValueError(
-        "Planar CvtColor var-shape benchmark supports only RGB/BGR/RGBA/Lab formats"
-    )
+    raise ValueError("Unsupported planar CvtColor benchmark format")
 
 
 def _format_for_dtype(img_format, dtype_str, channels, planar):
     dtype = get_dtype(dtype_str)
+    prefix = None
     if img_format == cvcuda.Format.BGR8:
-        if dtype == cvcuda.Type.U8:
-            return cvcuda.Format.BGR8p if planar else cvcuda.Format.BGR8
-        if dtype == cvcuda.Type.F16:
-            return cvcuda.Format.BGRf16p if planar else cvcuda.Format.BGRf16
-        if dtype == cvcuda.Type.F32:
-            return cvcuda.Format.BGRf32p if planar else cvcuda.Format.BGRf32
-    if img_format == cvcuda.Format.LAB8:
-        if dtype == cvcuda.Type.U8:
-            return cvcuda.Format.LAB8p if planar else cvcuda.Format.LAB8
-        if dtype == cvcuda.Type.F16:
-            return cvcuda.Format.LABf16p if planar else cvcuda.Format.LABf16
-        if dtype == cvcuda.Type.F32:
-            return cvcuda.Format.LABf32p if planar else cvcuda.Format.LABf32
+        prefix = "BGR"
+    elif img_format == cvcuda.Format.LAB8:
+        prefix = "LAB"
+    suffix = {
+        cvcuda.Type.U8: "8",
+        cvcuda.Type.F16: "f16",
+        cvcuda.Type.F32: "f32",
+    }.get(dtype)
+    if prefix is not None and suffix is not None:
+        planar_suffix = "p" if planar else ""
+        return getattr(cvcuda.Format, f"{prefix}{suffix}{planar_suffix}")
     return get_format_from_dtype(dtype_str, channels, planar=planar)
 
 
-def cvtcolor(state):
-    """CvtColor operator benchmark matching C++ BenchCvtColor.cpp"""
-
-    N, H, W = parse_shape(state.get_string("shape"))
-    dtype_str = state.get_string("InOutDataType")
-    dtype = get_dtype(dtype_str)
-    code_str = state.get_string("code")
-    input_kind = get_input_kind(state.get_string("inputKind"))
-    layout = _get_layout(state)
-    if layout is None:
-        return None
-    device_id = state.get_device()
-
+def _conversion_formats(code_str, dtype_str, alpha_conversion):
     code_map = {
+        "RGB2YCbCr_BT601_LIMITED": (
+            cvcuda.ColorConversion.RGB2YCbCr_BT601_LIMITED,
+            cvcuda.Format.RGB8,
+            cvcuda.Format.YUV8,
+            3,
+            3,
+        ),
+        "BGR2YCbCr_BT601_LIMITED": (
+            cvcuda.ColorConversion.BGR2YCbCr_BT601_LIMITED,
+            cvcuda.Format.BGR8,
+            cvcuda.Format.YUV8,
+            3,
+            3,
+        ),
+        "YCbCr2RGB_BT601_LIMITED": (
+            cvcuda.ColorConversion.YCbCr2RGB_BT601_LIMITED,
+            cvcuda.Format.YUV8,
+            cvcuda.Format.RGB8,
+            3,
+            3,
+        ),
+        "YCbCr2BGR_BT601_LIMITED": (
+            cvcuda.ColorConversion.YCbCr2BGR_BT601_LIMITED,
+            cvcuda.Format.YUV8,
+            cvcuda.Format.BGR8,
+            3,
+            3,
+        ),
+        "GRAY2YCbCr_BT601_LIMITED": (
+            cvcuda.ColorConversion.GRAY2YCbCr_BT601_LIMITED,
+            cvcuda.Format.Y8_ER,
+            cvcuda.Format.YUV8,
+            1,
+            3,
+        ),
+        "YCbCr2GRAY_BT601_LIMITED": (
+            cvcuda.ColorConversion.YCbCr2GRAY_BT601_LIMITED,
+            cvcuda.Format.YUV8,
+            cvcuda.Format.Y8_ER,
+            3,
+            1,
+        ),
         "RGB2BGR": (
             cvcuda.ColorConversion.RGB2BGR,
             cvcuda.Format.RGB8,
@@ -228,171 +257,198 @@ def cvtcolor(state):
         ),
     }
 
-    code, in_format, out_format, in_bpp, out_bpp = code_map[code_str]
+    if alpha_conversion:
+        channels = 2 if "LA" in code_str else 4
+        alpha_format = (
+            get_format_from_dtype(dtype_str, 2)
+            if channels == 2
+            else cvcuda.Format.RGBA8
+        )
+        return (
+            getattr(cvcuda.ColorConversion, code_str),
+            alpha_format,
+            alpha_format,
+            channels,
+            channels,
+        )
+    return code_map[code_str]
 
-    if (
-        in_format == cvcuda.Format.NV12 or out_format == cvcuda.Format.NV12
-    ) and dtype != cvcuda.Type.U8:
-        state.skip("NV12 CvtColor benchmarks support only U8")
-        return None
 
-    is_planar = layout == "NCHW"
-    is_fake_planar = layout == "NCHW_FAKE"
-    if is_fake_planar and input_kind == "VarShape":
-        state.skip("Fake-planar (NCHW_FAKE) CvtColor benchmark is tensor-only")
-        return None
-    if (is_planar or is_fake_planar) and (
-        in_bpp != int(in_bpp) or out_bpp != int(out_bpp)
+def _unsupported_reason(
+    dtype, in_format, out_format, in_bpp, out_bpp, layout, input_kind
+):
+    formats = (in_format, out_format)
+    if cvcuda.Format.NV12 in formats and dtype != cvcuda.Type.U8:
+        return "NV12 CvtColor benchmarks support only U8"
+    if layout == "NCHW_FAKE" and input_kind == "VarShape":
+        return "Fake-planar (NCHW_FAKE) CvtColor benchmark is tensor-only"
+    if layout != "NHWC" and (in_bpp != int(in_bpp) or out_bpp != int(out_bpp)):
+        return "Skipping subsampled YUV CvtColor formats for planar benchmarks"
+    return None
+
+
+def _tensor_shape(shape, channels, img_format, planar):
+    samples, height, width = shape
+    if planar:
+        return samples, int(channels), height, width
+    if img_format == cvcuda.Format.NV12:
+        return samples, height * 3 // 2, width, 1
+    return samples, height, width, int(channels)
+
+
+def _tensor_inputs(shape, dtype, device_id, layout, formats, channels, input_fill):
+    planar = layout != "NHWC"
+    tensor_layout = "NCHW" if planar else "NHWC"
+    src = create_tensor(
+        _tensor_shape(shape, channels[0], formats[0], planar),
+        dtype,
+        device_id,
+        layout=tensor_layout,
+        fill_mode=input_fill,
+    )
+    inter_src = inter_dst = None
+    if layout == "NCHW_FAKE":
+        inter_src = create_tensor(
+            _tensor_shape(shape, channels[0], formats[0], False),
+            dtype,
+            device_id,
+            layout="NHWC",
+            fill_mode=0,
+        )
+        inter_dst = create_tensor(
+            _tensor_shape(shape, channels[1], formats[1], False),
+            dtype,
+            device_id,
+            layout="NHWC",
+            fill_mode=0,
+        )
+    dst = create_tensor(
+        _tensor_shape(shape, channels[1], formats[1], planar),
+        dtype,
+        device_id,
+        layout=tensor_layout,
+        fill_mode=0,
+    )
+    return src, dst, inter_src, inter_dst
+
+
+def _varshape_formats(formats, dtype_str, channels, planar, code_str):
+    if any(
+        img_format in (cvcuda.Format.NV12, cvcuda.Format.YUV8p)
+        for img_format in formats
     ):
-        state.skip("Skipping subsampled YUV CvtColor formats for planar benchmarks")
-        return None
+        raise ValueError(
+            "Skipping formats that have subsampled planes for the varshape benchmark"
+        )
+    if get_dtype(dtype_str) != cvcuda.Type.U8:
+        return tuple(
+            _format_for_dtype(img_format, dtype_str, count, planar)
+            for img_format, count in zip(formats, channels)
+        )
+    if not planar:
+        return formats
+    if code_str in ("LA2mLA", "mLA2LA"):
+        alpha_format = get_format_from_dtype(dtype_str, 2, planar=True)
+        return alpha_format, alpha_format
+    return tuple(_planar_format(img_format) for img_format in formats)
 
+
+def _image_inputs(shape, dtype, device_id, formats, channels, input_fill):
+    samples, height, width = shape
+    src_batch = cvcuda.ImageBatchVarShape(samples)
+    dst_batch = cvcuda.ImageBatchVarShape(samples)
+    src = create_image_batch_varshape(
+        (samples, height, width, int(channels[0])),
+        0,
+        formats[0],
+        dtype,
+        device_id,
+        fill_mode=input_fill,
+        batch=src_batch,
+    )
+    dst = create_image_batch_varshape(
+        (samples, height, width, int(channels[1])),
+        0,
+        formats[1],
+        dtype,
+        device_id,
+        fill_mode=0,
+        batch=dst_batch,
+    )
+    return src, dst
+
+
+def _set_alpha_endpoints(src, input_kind, layout, width):
+    import cupy as cp
+
+    if input_kind == "Tensor":
+        source_view = cp.asarray(src.cuda())[0]
+    else:
+        source_view = cp.asarray(next(iter(src)).cuda())
+    alpha = source_view[..., -1] if layout == "NHWC" else source_view[-1, ...]
+    alpha[0, 0] = 0
+    if width > 1:
+        alpha[0, 1] = 255
+    cp.cuda.get_current_stream().synchronize()
+
+
+def cvtcolor(state):
+    """CvtColor operator benchmark matching C++ BenchCvtColor.cpp"""
+
+    shape = parse_shape(state.get_string("shape"))
+    dtype_str = state.get_string("InOutDataType")
+    dtype = get_dtype(dtype_str)
+    code_str = state.get_string("code")
+    input_kind = get_input_kind(state.get_string("inputKind"))
+    layout = _get_layout(state)
+    if layout is None:
+        return None
+    device_id = state.get_device()
+    if code_str.endswith("_BT601_LIMITED") and dtype != cvcuda.Type.U8:
+        state.skip("BT.601 limited-range CvtColor benchmarks support only U8")
+        return None
+    alpha_conversion = code_str in ("RGBA2mRGBA", "mRGBA2RGBA", "LA2mLA", "mLA2LA")
+    if alpha_conversion and dtype != cvcuda.Type.U8:
+        state.skip("Alpha CvtColor benchmarks support only U8")
+        return None
+    code, in_format, out_format, in_bpp, out_bpp = _conversion_formats(
+        code_str, dtype_str, alpha_conversion
+    )
+    reason = _unsupported_reason(
+        dtype, in_format, out_format, in_bpp, out_bpp, layout, input_kind
+    )
+    if reason:
+        state.skip(reason)
+        return None
+    input_fill = "lcg" if alpha_conversion else "checkerboard"
+    samples, height, width = shape
     dtype_size = get_dtype_size(dtype)
-    src_bytes = int(N * H * W * in_bpp * dtype_size)
-    dst_bytes = int(N * H * W * out_bpp * dtype_size)
+    src_bytes = int(samples * height * width * in_bpp * dtype_size)
+    dst_bytes = int(samples * height * width * out_bpp * dtype_size)
+    is_fake_planar = layout == "NCHW_FAKE"
     if is_fake_planar:
         state.add_global_memory_reads(2 * src_bytes + dst_bytes)
         state.add_global_memory_writes(src_bytes + 2 * dst_bytes)
     else:
         state.add_global_memory_reads(src_bytes)
         state.add_global_memory_writes(dst_bytes)
-
-    if input_kind == "Tensor":  # Tensor mode
-        if is_fake_planar:
-            in_ch = int(in_bpp)
-            out_ch = int(out_bpp)
-            src = create_tensor(
-                (N, in_ch, H, W),
-                dtype,
-                device_id,
-                layout="NCHW",
-                fill_mode="checkerboard",
+    formats = in_format, out_format
+    channels = in_bpp, out_bpp
+    if input_kind == "Tensor":
+        src, dst, inter_src, inter_dst = _tensor_inputs(
+            shape, dtype, device_id, layout, formats, channels, input_fill
+        )
+    else:
+        try:
+            formats = _varshape_formats(
+                formats, dtype_str, channels, layout == "NCHW", code_str
             )
-            inter_src = create_tensor(
-                (N, H, W, in_ch),
-                dtype,
-                device_id,
-                layout="NHWC",
-                fill_mode=0,
-            )
-            inter_dst = create_tensor(
-                (N, H, W, out_ch),
-                dtype,
-                device_id,
-                layout="NHWC",
-                fill_mode=0,
-            )
-            dst = create_tensor(
-                (N, out_ch, H, W),
-                dtype,
-                device_id,
-                layout="NCHW",
-                fill_mode=0,
-            )
-        elif is_planar:
-            in_ch = int(in_bpp)
-            out_ch = int(out_bpp)
-            src = create_tensor(
-                (N, in_ch, H, W),
-                dtype,
-                device_id,
-                layout="NCHW",
-                fill_mode="checkerboard",
-            )
-            dst = create_tensor(
-                (N, out_ch, H, W), dtype, device_id, layout="NCHW", fill_mode=0
-            )
-        elif in_format == cvcuda.Format.NV12:
-            height420 = (H * 3) // 2
-            src = create_tensor(
-                (N, height420, W, 1),
-                dtype,
-                device_id,
-                layout="NHWC",
-                fill_mode="checkerboard",
-            )
-        else:
-            in_ch = int(in_bpp)
-            src = create_tensor(
-                (N, H, W, in_ch),
-                dtype,
-                device_id,
-                layout="NHWC",
-                fill_mode="checkerboard",
-            )
-
-        if not (is_fake_planar or is_planar):
-            if out_format == cvcuda.Format.NV12:
-                height420 = (H * 3) // 2
-                dst = create_tensor(
-                    (N, height420, W, 1),
-                    dtype,
-                    device_id,
-                    layout="NHWC",
-                    fill_mode=0,
-                )
-            else:
-                out_ch = int(out_bpp)
-                dst = create_tensor(
-                    (N, H, W, out_ch),
-                    dtype,
-                    device_id,
-                    layout="NHWC",
-                    fill_mode=0,
-                )
-    else:  # ImageBatchVarShape mode
-        if (
-            in_format == cvcuda.Format.NV12
-            or out_format == cvcuda.Format.NV12
-            or in_format == cvcuda.Format.YUV8p
-            or out_format == cvcuda.Format.YUV8p
-        ):
-            state.skip(
-                "Skipping formats that have subsampled planes for the varshape benchmark"
-            )
+        except ValueError as exc:
+            state.skip(str(exc))
             return None
-
-        in_ch = int(in_bpp)
-        out_ch = int(out_bpp)
-        if dtype != cvcuda.Type.U8:
-            try:
-                in_format = _format_for_dtype(
-                    in_format, dtype_str, in_ch, planar=is_planar
-                )
-                out_format = _format_for_dtype(
-                    out_format, dtype_str, out_ch, planar=is_planar
-                )
-            except ValueError as exc:
-                state.skip(str(exc))
-                return None
-        elif is_planar:
-            try:
-                in_format = _planar_format(in_format)
-                out_format = _planar_format(out_format)
-            except ValueError as exc:
-                state.skip(str(exc))
-                return None
-
-        src_batch = cvcuda.ImageBatchVarShape(N)
-        dst_batch = cvcuda.ImageBatchVarShape(N)
-        src = create_image_batch_varshape(
-            (N, H, W, in_ch),
-            0,
-            in_format,
-            dtype,
-            device_id,
-            fill_mode="checkerboard",
-            batch=src_batch,
-        )
-        dst = create_image_batch_varshape(
-            (N, H, W, out_ch),
-            0,
-            out_format,
-            dtype,
-            device_id,
-            fill_mode=0,
-            batch=dst_batch,
-        )
+        src, dst = _image_inputs(shape, dtype, device_id, formats, channels, input_fill)
+    if alpha_conversion:
+        _set_alpha_endpoints(src, input_kind, layout, width)
 
     get_stream = create_stream_cache()
 

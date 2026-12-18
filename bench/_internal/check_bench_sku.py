@@ -119,6 +119,13 @@ def _power_cap_w():
         return None
 
 
+def _record_clock(clocks, line):
+    try:
+        clocks.add(int(line.split()[0]))
+    except (IndexError, ValueError):
+        return
+
+
 def _supported_sm_clocks():
     """Graphics (SM) clocks the driver will accept for -lgc, via
     ``nvidia-smi -q -d SUPPORTED_CLOCKS``. Returns a set, or None on failure."""
@@ -133,17 +140,11 @@ def _supported_sm_clocks():
             in_graphics = True
             head = s.split(":", 1)
             if len(head) == 2 and head[1].strip():
-                try:
-                    clocks.add(int(head[1].split()[0]))
-                except (IndexError, ValueError):
-                    pass
-        elif s.startswith("Memory") or s.startswith("SM"):
+                _record_clock(clocks, head[1])
+        elif s.startswith(("Memory", "SM")):
             in_graphics = False
         elif in_graphics and s.endswith("MHz"):
-            try:
-                clocks.add(int(s.split()[0]))
-            except (IndexError, ValueError):
-                pass
+            _record_clock(clocks, s)
     return clocks or None
 
 

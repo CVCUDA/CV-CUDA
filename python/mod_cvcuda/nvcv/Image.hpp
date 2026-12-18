@@ -131,10 +131,20 @@ private:
 
     struct WrapData
     {
+        // A user-provided constructor instead of default member initializers: clang cannot use a
+        // nested class's member initializers until the enclosing Image is complete (CWG1397), so
+        // std::optional<WrapData>::emplace() would find WrapData not default-constructible.
+        WrapData() noexcept
+            : devType{}
+            , devId{}
+            , singleBuffer{nullptr}
+        {
+        }
+
         DLDeviceType    devType;
         int             devId;
         py::object      obj;
-        ExternalBuffer *singleBuffer = nullptr; // Borrowed from obj.
+        ExternalBuffer *singleBuffer; // Borrowed from obj.
     };
 
     // If wrapping external data, it's not nullopt.

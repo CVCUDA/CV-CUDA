@@ -68,6 +68,10 @@ INSTANTIATE_TEST_SUITE_P(ExplicitTypes, DataTypeTests,
                                    Params{NVCV_DATA_TYPE_2F16, FMT_DATA_PARAMS(FLOAT, X16_Y16), 2, 32},
                                    Params{NVCV_DATA_TYPE_3F16, FMT_DATA_PARAMS(FLOAT, X16_Y16_Z16), 3, 48},
                                    Params{NVCV_DATA_TYPE_4F16, FMT_DATA_PARAMS(FLOAT, X16_Y16_Z16_W16), 4, 64},
+                                   Params{NVCV_DATA_TYPE_BF16, FMT_DATA_PARAMS(BFLOAT, X16), 1, 16},
+                                   Params{NVCV_DATA_TYPE_2BF16, FMT_DATA_PARAMS(BFLOAT, X16_Y16), 2, 32},
+                                   Params{NVCV_DATA_TYPE_3BF16, FMT_DATA_PARAMS(BFLOAT, X16_Y16_Z16), 3, 48},
+                                   Params{NVCV_DATA_TYPE_4BF16, FMT_DATA_PARAMS(BFLOAT, X16_Y16_Z16_W16), 4, 64},
                                    Params{NVCV_DATA_TYPE_F32, FMT_DATA_PARAMS(FLOAT, X32), 1, 32},
                                    Params{NVCV_DATA_TYPE_F64, FMT_DATA_PARAMS(FLOAT, X64), 1, 64},
                                    Params{NVCV_DATA_TYPE_C64, FMT_DATA_PARAMS(COMPLEX, X64), 1, 64},
@@ -206,6 +210,10 @@ TEST(DataTypeTests, get_name_predefined)
     EXPECT_STREQ("NVCV_DATA_TYPE_2F16", nvcvDataTypeGetName(NVCV_DATA_TYPE_2F16));
     EXPECT_STREQ("NVCV_DATA_TYPE_3F16", nvcvDataTypeGetName(NVCV_DATA_TYPE_3F16));
     EXPECT_STREQ("NVCV_DATA_TYPE_4F16", nvcvDataTypeGetName(NVCV_DATA_TYPE_4F16));
+    EXPECT_STREQ("NVCV_DATA_TYPE_BF16", nvcvDataTypeGetName(NVCV_DATA_TYPE_BF16));
+    EXPECT_STREQ("NVCV_DATA_TYPE_2BF16", nvcvDataTypeGetName(NVCV_DATA_TYPE_2BF16));
+    EXPECT_STREQ("NVCV_DATA_TYPE_3BF16", nvcvDataTypeGetName(NVCV_DATA_TYPE_3BF16));
+    EXPECT_STREQ("NVCV_DATA_TYPE_4BF16", nvcvDataTypeGetName(NVCV_DATA_TYPE_4BF16));
     EXPECT_STREQ("NVCV_DATA_TYPE_3F32", nvcvDataTypeGetName(NVCV_DATA_TYPE_3F32));
     EXPECT_STREQ("NVCV_DATA_TYPE_U64", nvcvDataTypeGetName(NVCV_DATA_TYPE_U64));
     EXPECT_STREQ("NVCV_DATA_TYPE_2U64", nvcvDataTypeGetName(NVCV_DATA_TYPE_2U64));
@@ -270,6 +278,7 @@ NVCV_INSTANTIATE_TEST_SUITE_P(
         {MAKE_DATA_TYPE_ABBREV(UNSIGNED, X1),    0, MAKE_DATA_TYPE_ABBREV(UNSIGNED, X1)},
         {MAKE_DATA_TYPE_ABBREV(UNSIGNED, X2),    0, MAKE_DATA_TYPE_ABBREV(UNSIGNED, X2)},
         {NVCV_DATA_TYPE_3S16,                        2, NVCV_DATA_TYPE_S16},
+        {NVCV_DATA_TYPE_4BF16,                       3, NVCV_DATA_TYPE_BF16},
         {MAKE_DATA_TYPE_ABBREV(SIGNED, X24),     0, MAKE_DATA_TYPE_ABBREV(SIGNED, X24)},
         {NVCV_DATA_TYPE_2F64,                        1, NVCV_DATA_TYPE_F64},
         {MAKE_DATA_TYPE_ABBREV(SIGNED, X96),     0, MAKE_DATA_TYPE_ABBREV(SIGNED, X96)},
@@ -324,6 +333,7 @@ NVCV_INSTANTIATE_TEST_SUITE_P(_,DataTypeStrideTests,
                                 {NVCV_DATA_TYPE_2U16, 4},
                                 {MAKE_DATA_TYPE_ABBREV(SIGNED, X256), 32},
                                 {NVCV_DATA_TYPE_2F32, 8},
+                                {NVCV_DATA_TYPE_3BF16, 6},
                                 {NVCV_DATA_TYPE_C64, 8},
                                 {NVCV_DATA_TYPE_4C64, 4*8},
                                 {NVCV_DATA_TYPE_C128, 16},
@@ -353,6 +363,7 @@ NVCV_TEST_SUITE_P(DataTypeAlignmentTests,
                                 {NVCV_DATA_TYPE_2U16, 2},
                                 {MAKE_DATA_TYPE_ABBREV(SIGNED, X256), 32},
                                 {NVCV_DATA_TYPE_2F32, 4},
+                                {NVCV_DATA_TYPE_4BF16, 2},
                                 {NVCV_DATA_TYPE_C64, 8},
                                 {NVCV_DATA_TYPE_2C64, 8},
                                 {NVCV_DATA_TYPE_C128, 16},
@@ -378,4 +389,23 @@ TEST_P(DataTypeAlignmentTests, works)
     int32_t testAlign;
     ASSERT_EQ(NVCV_SUCCESS, nvcvDataTypeGetAlignment(dtype, &testAlign));
     EXPECT_EQ(goldAlign, testAlign);
+}
+
+// Data kinds are encoded in every NVCVDataType and NVCVImageFormat, so existing values must not move.
+static_assert(NVCV_DATA_KIND_UNSPECIFIED == -1 && NVCV_DATA_KIND_UNSIGNED == 0 && NVCV_DATA_KIND_SIGNED == 1
+              && NVCV_DATA_KIND_FLOAT == 2 && NVCV_DATA_KIND_COMPLEX == 3 && NVCV_DATA_KIND_BFLOAT == 4);
+
+TEST(DataType, bfloat16_requires_16bit_channels)
+{
+    EXPECT_STREQ(nvcvDataKindGetName(NVCV_DATA_KIND_BFLOAT), "NVCV_DATA_KIND_BFLOAT");
+    NVCVDataType actual = 0;
+    ASSERT_EQ(nvcvMakeDataType(&actual, NVCV_DATA_KIND_BFLOAT, NVCV_PACKING_X16_Y16_Z16), NVCV_SUCCESS);
+    EXPECT_EQ(actual, NVCV_DATA_TYPE_3BF16);
+    for (NVCVPacking packing : {NVCV_PACKING_X8, NVCV_PACKING_X32, NVCV_PACKING_X10b6})
+    {
+        EXPECT_EQ(nvcvMakeDataType(&actual, NVCV_DATA_KIND_BFLOAT, packing), NVCV_ERROR_INVALID_ARGUMENT);
+    }
+
+    EXPECT_EQ(nvcv::DataType(nvcv::DataKind::BFLOAT, nvcv::Packing::X16_Y16), nvcv::TYPE_2BF16);
+    EXPECT_EQ(nvcv::TYPE_2BF16.channelType(1), nvcv::TYPE_BF16);
 }

@@ -29,6 +29,7 @@
 #include <nvcv/util/Math.hpp>
 
 #include <cmath>
+#include <limits>
 #include <numeric>
 
 namespace nvcv::priv {
@@ -47,12 +48,10 @@ NVCVImageBatchVarShapeRequirements ImageBatchVarShape::CalcRequirements(int32_t 
 
     reqs.alignBytes = static_cast<int32_t>(util::RoundUpNextPowerOfTwo(reqs.alignBytes));
 
-    if (reqs.alignBytes > NVCV_MAX_MEM_REQUIREMENTS_BLOCK_SIZE)
-    {
-        throw Exception(NVCV_ERROR_INVALID_ARGUMENT,
-                        "Alignment requirement of %d is larger than the maximum allowed %ld", reqs.alignBytes,
-                        NVCV_MAX_MEM_REQUIREMENTS_BLOCK_SIZE);
-    }
+    // alignBytes is int32_t, so it can never exceed the maximum block size; a runtime check would be
+    // always false (clang -Wtautological-constant-out-of-range-compare). Pin the invariant instead.
+    static_assert(std::numeric_limits<decltype(reqs.alignBytes)>::max() <= NVCV_MAX_MEM_REQUIREMENTS_BLOCK_SIZE,
+                  "alignment type can exceed the maximum memory block size");
 
     AddBuffer(reqs.mem.cudaMem, capacity * sizeof(NVCVImageBufferStrided), reqs.alignBytes);
     AddBuffer(reqs.mem.cudaMem, capacity * sizeof(NVCVImageFormat), reqs.alignBytes);

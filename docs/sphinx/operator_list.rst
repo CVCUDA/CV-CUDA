@@ -32,6 +32,8 @@
      - Blends an image toward its grayscale mean by a scalar factor (torchvision-compatible)
    * - Advanced Color Format Conversions (:py:func:`cvcuda.advcvtcolor`)
      - Converts between RGB/BGR and YUV/YVU in interleaved, planar, and semi-planar NV12/NV21 tensors. Supports BT.601, BT.709, and BT.2020, including ``_ER`` spellings; all use full-sample-range arithmetic.
+   * - AlphaComposite (:py:func:`cvcuda.alpha_composite`)
+     - Pillow-compatible full-image straight-alpha U8 source-over compositing (LA, RGBA and BGRA).
    * - AutoContrast (:py:func:`cvcuda.autocontrast`)
      - Maximizes per-channel contrast by stretching each channel to the full dynamic range
    * - AverageBlur (:py:func:`cvcuda.averageblur`)
@@ -49,7 +51,7 @@
    * - ChannelReorder (:py:func:`cvcuda.channelreorder`)
      - Gathers image channels using a host sequence for tensors or a per-image device tensor for variable-shape batches
    * - CLAHE (:py:func:`cvcuda.clahe`)
-     - Enhances local contrast using contrast-limited adaptive histogram equalization on single-channel images
+     - Enhances local contrast on U8 grayscale or RGB images, using Lab lightness or independent color channels
    * - Color_Twist (:py:func:`cvcuda.color_twist`)
      - Adjusts the hue saturation brightness and contrast of an image
    * - Composite (:py:func:`cvcuda.composite`)
@@ -63,11 +65,17 @@
    * - CustomCrop (:py:func:`cvcuda.customcrop`)
      - Crops an image with a given region-of-interest
    * - CvtColor (:py:func:`cvcuda.cvtcolor`)
-     - Converts an image from one color space to another
+     - Converts image color spaces, including U8 BT.601 limited-range 4:4:4 YCbCr, and premultiplies or unpremultiplies alpha.
    * - DataTypeConvert (:py:func:`cvcuda.convertto`)
      - Converts an image's data type with optional scaling
+   * - Debayer (:py:func:`cvcuda.debayer`)
+     - Reconstructs RGB from U8/U16 Bayer mosaics using bilinear red/blue and chroma-correlated green interpolation, with packed or planar output.
+   * - Elastic (:py:func:`cvcuda.elastic`)
+     - Displaces pixels by a per-pixel displacement field, bit-exact with torchvision's elastic transform
    * - Erase (:py:func:`cvcuda.erase`)
      - Erases image regions, including a torchvision-compatible single-region overload
+   * - FindHomography (:py:func:`cvcuda.findhomography`)
+     - Calculates a perspective transform from sets of corresponding points
    * - Flip (:py:func:`cvcuda.flip`)
      - Flips a 2D image around its axis
    * - GammaContrast (:py:func:`cvcuda.gamma_contrast`)
@@ -94,6 +102,8 @@
      - Labels connected regions in an image using 4-way connectivity for foreground and 8-way for background pixels
    * - Laplacian (:py:func:`cvcuda.laplacian`)
      - Applies a Laplace transform to an image
+   * - LUT (:py:func:`cvcuda.lut`)
+     - Maps U8 image components through shared or channel-major lookup tables without conversion.
    * - MedianBlur (:py:func:`cvcuda.median_blur`)
      - Reduces an image's salt-and-pepper noise
    * - Merge (:py:func:`cvcuda.merge`)
@@ -114,8 +124,10 @@
      - Stacks several images into a tensor with border extension
    * - PairwiseMatcher (:py:func:`cvcuda.match`)
      - Matches features computed separately (e.g. via the SIFT operator) in two images, e.g. using the brute force method
+   * - Paste (:py:func:`cvcuda.paste`)
+     - Copies images or fills rectangles with optional Pillow-style coverage-mask blending, including alpha.
    * - PillowResize (:py:func:`cvcuda.pillowresize`)
-     - Changes the size and scale of an image using python-pillow algorithm
+     - Resizes with Pillow 12.3.0 modes, filters, source boxes, and optional pre-reduction.
    * - Posterize (:py:func:`cvcuda.posterize`)
      - Reduces each channel to its most-significant bits
    * - RandomResizedCrop (:py:func:`cvcuda.random_resized_crop`)
@@ -141,7 +153,7 @@
    * - Thresholding (:py:func:`cvcuda.threshold`)
      - Chooses a global threshold value that is the same for all pixels across the image.
    * - TvResize (:py:func:`cvcuda.tvresize`)
-     - Resizes interleaved or planar tensors and uniform-format variable-shape image batches with TorchVision-style sampling and optional antialiasing.
+     - Resizes interleaved or planar tensors and uniform-format variable-shape image batches with TorchVision-style sampling and optional antialiasing. Tensor destinations may use FP32 to retain unrounded resize results directly from integer inputs.
    * - WarpAffine (:py:func:`cvcuda.warp_affine`)
      - Applies an affine transformation to an image
    * - WarpPerspective (:py:func:`cvcuda.warp_perspective`)

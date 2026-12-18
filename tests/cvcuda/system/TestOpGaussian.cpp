@@ -33,6 +33,7 @@
 
 #include <array>
 #include <cstring>
+#include <limits>
 #include <random>
 
 namespace test = nvcv::test;
@@ -179,6 +180,304 @@ TEST_P(OpGaussian, correct_output)
                    borderMode, borderValue);
 
     EXPECT_EQ(testVec, goldVec);
+}
+
+static nvcv::Tensor WrapGaussianRGB8Alignment(nvcv::Byte *base, long3 strides, int3 size, bool hwc)
+{
+    nvcv::TensorDataStridedCuda::Buffer buffer{};
+    buffer.basePtr = reinterpret_cast<NVCVByte *>(base);
+    if (hwc)
+    {
+        buffer.strides[0] = strides.y;
+        buffer.strides[1] = strides.z;
+        buffer.strides[2] = 1;
+    }
+    else
+    {
+        buffer.strides[0] = strides.x;
+        buffer.strides[1] = strides.y;
+        buffer.strides[2] = strides.z;
+        buffer.strides[3] = 1;
+    }
+    const nvcv::TensorShape shape = hwc ? nvcv::TensorShape{{size.y, size.x, 3}, "HWC"}
+                                      : nvcv::TensorShape{{size.z, size.y, size.x, 3}, "NHWC"};
+    return nvcv::TensorWrapData(nvcv::TensorDataStridedCuda{shape, nvcv::TYPE_U8, buffer});
+}
+
+struct GaussianRGB8Reference
+{
+    int3                        shape;
+    long3                       strides;
+    const std::vector<uint8_t> &input;
+    std::vector<uint8_t>       &gold;
+};
+
+struct GaussianRGB8Output
+{
+    const nvcv::Tensor   &tensor;
+    nvcv::Byte           *base;
+    long3                 strides;
+    int                   offset;
+    long                  bytes;
+    std::vector<uint8_t> &actual;
+};
+
+struct GaussianRGB8Execution
+{
+    cvcuda::Gaussian                  &op;
+    const std::array<cudaStream_t, 2> &streams;
+    size_t                            &submissionIndex;
+};
+
+static void FillGaussianRGB8PatternRow(std::vector<uint8_t> &inputGold, long3 goldStrides,
+                                       const std::array<uint8_t, 8> &patterns, int width, int sample, int row)
+{
+    for (int pixel = 0; pixel < width; ++pixel)
+    {
+        for (int channel = 0; channel < 3; ++channel)
+        {
+            inputGold[sample * goldStrides.x + row * goldStrides.y + pixel * goldStrides.z + channel]
+                = patterns[(sample * 13 + row * 7 + pixel * 5 + channel * 3) % patterns.size()];
+        }
+    }
+}
+
+static void CopyGaussianRGB8Rows(std::vector<uint8_t> &destination, const std::vector<uint8_t> &source,
+                                 long3 destinationStrides, long3 sourceStrides, int3 shape, int destinationOffset)
+{
+    for (int sample = 0; sample < shape.z; ++sample)
+    {
+        for (int row = 0; row < shape.y; ++row)
+        {
+            std::memcpy(
+                destination.data() + destinationOffset + sample * destinationStrides.x + row * destinationStrides.y,
+                source.data() + sample * sourceStrides.x + row * sourceStrides.y, shape.x * 3);
+        }
+    }
+}
+
+static void CheckGaussianRGB8Submission(cvcuda::Gaussian &op, const nvcv::Tensor &input,
+                                        const GaussianRGB8Output &output, cudaStream_t stream, nvcv::Size2D kernelSize,
+                                        double2 sigma, NVCVBorderType border)
+{
+    if (stream)
+    {
+        ASSERT_EQ(cudaSuccess, cudaMemsetAsync(output.base, 0xA5, output.bytes, stream));
+    }
+    else
+    {
+        ASSERT_EQ(cudaSuccess, cudaMemset(output.base, 0xA5, output.bytes));
+    }
+    ASSERT_NO_THROW(op(stream, input, output.tensor, kernelSize, sigma, border));
+    if (stream)
+    {
+        ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream));
+    }
+    ASSERT_EQ(cudaSuccess, cudaMemcpy(output.actual.data(), output.base, output.bytes, cudaMemcpyDeviceToHost));
+}
+
+static void CheckGaussianRGB8Sigma(const GaussianRGB8Execution &execution, const nvcv::Tensor &input,
+                                   const GaussianRGB8Output &output, const GaussianRGB8Reference &reference,
+                                   nvcv::Size2D kernelSize, double2 sigma, NVCVBorderType border)
+{
+    const double2 referenceSigma{sigma.x, sigma.y <= 0 ? sigma.x : sigma.y};
+    const auto    kernel = test::ComputeGaussianKernel(kernelSize, referenceSigma);
+    int2          anchor{-1, -1};
+    test::Convolve(reference.gold, reference.strides, reference.input, reference.strides, reference.shape,
+                   nvcv::FMT_RGB8, kernel, kernelSize, anchor, border, float4{0, 0, 0, 0});
+    std::vector<uint8_t> expected(output.bytes, 0xA5);
+    CopyGaussianRGB8Rows(expected, reference.gold, output.strides, reference.strides, reference.shape, output.offset);
+    const int reuseCount = (execution.streams[0] || execution.streams[1]) ? 2 : 1;
+    for (int reuse = 0; reuse < reuseCount; ++reuse)
+    {
+        const cudaStream_t stream = execution.streams[execution.submissionIndex++ % execution.streams.size()];
+        CheckGaussianRGB8Submission(execution.op, input, output, stream, kernelSize, sigma, border);
+        if (::testing::Test::HasFatalFailure())
+        {
+            return;
+        }
+        EXPECT_EQ(output.actual, expected);
+    }
+}
+
+static void CheckGaussianRGB8Sigmas(const GaussianRGB8Execution &execution, const nvcv::Tensor &input,
+                                    const GaussianRGB8Output &output, const GaussianRGB8Reference &reference,
+                                    nvcv::Size2D kernelSize, double2 selectedSigma, NVCVBorderType border)
+{
+    for (const double2 sigma : {
+             selectedSigma, double2{1.0, 1.0}
+    })
+    {
+        SCOPED_TRACE(border);
+        SCOPED_TRACE(sigma.x);
+        SCOPED_TRACE(sigma.y);
+        CheckGaussianRGB8Sigma(execution, input, output, reference, kernelSize, sigma, border);
+        if (::testing::Test::HasFatalFailure())
+        {
+            return;
+        }
+    }
+}
+
+static void CheckGaussianRGB8Storage(const GaussianRGB8Execution &execution, const nvcv::Tensor &input,
+                                     const GaussianRGB8Output &output, const GaussianRGB8Reference &reference,
+                                     size_t storageIndex)
+{
+    const std::array<double2, 5> sigmas{
+        {{0.5, 0.5}, {0.75, 1.25}, {1.25, 0.75}, {0.75, 0.0}, {0.8, -1.0}}
+    };
+    const std::array<NVCVBorderType, 5> borders{NVCV_BORDER_CONSTANT, NVCV_BORDER_REPLICATE, NVCV_BORDER_REFLECT,
+                                                NVCV_BORDER_WRAP, NVCV_BORDER_REFLECT101};
+    for (int kernelWidth : {5, 7})
+    {
+        SCOPED_TRACE(kernelWidth);
+        const nvcv::Size2D kernelSize{kernelWidth, kernelWidth};
+        for (size_t borderIndex = 0; borderIndex < borders.size(); ++borderIndex)
+        {
+            const auto border = borders[borderIndex];
+            CheckGaussianRGB8Sigmas(execution, input, output, reference, kernelSize,
+                                    sigmas[(storageIndex + borderIndex + kernelWidth) % sigmas.size()], border);
+            if (::testing::Test::HasFatalFailure())
+            {
+                return;
+            }
+        }
+    }
+}
+
+static void CheckGaussianRGB8Alignment(int width, int height, int batches, bool hwc,
+                                       const std::array<cudaStream_t, 2> &streams = {})
+{
+    ASSERT_TRUE(!hwc || batches == 1);
+    const int3                   shape{width, height, batches};
+    const long3                  goldStrides{height * width * 3L, width * 3L, 3};
+    const std::array<uint8_t, 8> patterns{0, 255, 1, 254, 17, 63, 128, 201};
+    std::vector<uint8_t>         inputGold(batches * goldStrides.x);
+    for (int sample = 0; sample < batches; ++sample)
+    {
+        for (int row = 0; row < height; ++row)
+        {
+            FillGaussianRGB8PatternRow(inputGold, goldStrides, patterns, width, sample, row);
+        }
+    }
+
+    struct StorageCase
+    {
+        int inputOffset;
+        int outputOffset;
+        int inputRowPadding;
+        int outputRowPadding;
+        int inputSamplePadding;
+        int outputSamplePadding;
+    };
+
+    const std::array<StorageCase, 5> storageCases{
+        {
+         {0, 0, 0, 0, 0, 0},
+         {0, 0, 1, 3, 1, 5},
+         {1, 2, 3, 1, 3, 7},
+         {2, 3, 5, 7, 5, 3},
+         {3, 1, 7, 5, 7, 1},
+         }
+    };
+    constexpr int               guardBytes = 16;
+    cvcuda::Gaussian            op({7, 7}, batches);
+    std::vector<uint8_t>        gold(inputGold.size());
+    size_t                      submissionIndex = 0;
+    const GaussianRGB8Reference reference{shape, goldStrides, inputGold, gold};
+    const GaussianRGB8Execution execution{op, streams, submissionIndex};
+
+    for (size_t storageIndex = 0; storageIndex < storageCases.size(); ++storageIndex)
+    {
+        SCOPED_TRACE(storageIndex);
+        const auto &storage      = storageCases[storageIndex];
+        const int   inputOffset  = guardBytes + storage.inputOffset;
+        const int   outputOffset = guardBytes + storage.outputOffset;
+        const long3 inputStrides{height * (width * 3L + storage.inputRowPadding) + storage.inputSamplePadding,
+                                 width * 3L + storage.inputRowPadding, 3};
+        const long3 outputStrides{height * (width * 3L + storage.outputRowPadding) + storage.outputSamplePadding,
+                                  width * 3L + storage.outputRowPadding, 3};
+        const long  inputBytes  = inputOffset + batches * inputStrides.x + guardBytes;
+        const long  outputBytes = outputOffset + batches * outputStrides.x + guardBytes;
+        ASSERT_GT(inputBytes, 0L);
+        ASSERT_LE(inputBytes, std::numeric_limits<int>::max());
+        ASSERT_GT(outputBytes, 0L);
+        ASSERT_LE(outputBytes, std::numeric_limits<int>::max());
+        auto inputStorage  = nvcv::util::CreateTensor(1, static_cast<int>(inputBytes), 1, nvcv::FMT_U8);
+        auto outputStorage = nvcv::util::CreateTensor(1, static_cast<int>(outputBytes), 1, nvcv::FMT_U8);
+        auto inputData     = inputStorage.exportData<nvcv::TensorDataStridedCuda>();
+        auto outputData    = outputStorage.exportData<nvcv::TensorDataStridedCuda>();
+        ASSERT_NE(inputData, nullptr);
+        ASSERT_NE(outputData, nullptr);
+        auto input  = WrapGaussianRGB8Alignment(inputData->basePtr() + inputOffset, inputStrides, shape, hwc);
+        auto output = WrapGaussianRGB8Alignment(outputData->basePtr() + outputOffset, outputStrides, shape, hwc);
+        std::vector<uint8_t> source(inputBytes, 0xC3);
+        CopyGaussianRGB8Rows(source, inputGold, inputStrides, goldStrides, shape, inputOffset);
+        ASSERT_EQ(cudaSuccess, cudaMemcpy(inputData->basePtr(), source.data(), inputBytes, cudaMemcpyHostToDevice));
+        if (streams[0] || streams[1])
+        {
+            ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(nullptr));
+        }
+        std::vector<uint8_t>     actual(outputBytes);
+        const GaussianRGB8Output outputCase{output,       outputData->basePtr(), outputStrides,
+                                            outputOffset, outputBytes,           actual};
+        CheckGaussianRGB8Storage(execution, input, outputCase, reference, storageIndex);
+        if (::testing::Test::HasFatalFailure())
+        {
+            return;
+        }
+        std::vector<uint8_t> sourceAfter(inputBytes);
+        ASSERT_EQ(cudaSuccess,
+                  cudaMemcpy(sourceAfter.data(), inputData->basePtr(), inputBytes, cudaMemcpyDeviceToHost));
+        EXPECT_EQ(sourceAfter, source);
+    }
+}
+
+NVCV_TEST_SUITE_P(OpGaussianRGB8Alignment, test::ValueList<int, int, int, bool>{
+                                               {  1,  1, 1, false},
+                                               {  1,  1, 1,  true},
+                                               {  3,  2, 3, false},
+                                               {  3,  2, 1,  true},
+                                               {  4,  5, 1, false},
+                                               {  4,  5, 1,  true},
+                                               {  5,  3, 3, false},
+                                               {  5,  3, 1,  true},
+                                               { 63, 15, 3, false},
+                                               { 63, 15, 1,  true},
+                                               { 64, 16, 3, false},
+                                               { 64, 16, 1,  true},
+                                               { 65, 17, 3, false},
+                                               { 65, 17, 1,  true},
+                                               {129, 33, 3, false},
+                                               {129, 33, 1,  true},
+});
+
+TEST_P(OpGaussianRGB8Alignment, matches_independent_cpu_gold_and_preserves_padding)
+{
+    CheckGaussianRGB8Alignment(GetParamValue<0>(), GetParamValue<1>(), GetParamValue<2>(), GetParamValue<3>());
+}
+
+NVCV_TEST_SUITE_P(OpGaussianRGB8OrderedStreamReuse, test::ValueList<int, int, int, bool>{
+                                                        {65, 17, 3, false},
+                                                        {65, 17, 1,  true},
+});
+
+TEST_P(OpGaussianRGB8OrderedStreamReuse, matches_independent_cpu_gold_after_sigma_changes)
+{
+    std::array<cudaStream_t, 2> streams{};
+    ASSERT_EQ(cudaSuccess, cudaStreamCreateWithFlags(&streams[0], cudaStreamNonBlocking));
+    if (const cudaError_t secondStreamStatus = cudaStreamCreateWithFlags(&streams[1], cudaStreamNonBlocking);
+        secondStreamStatus != cudaSuccess)
+    {
+        EXPECT_EQ(cudaSuccess, cudaStreamDestroy(streams[0]));
+        FAIL() << cudaGetErrorString(secondStreamStatus);
+    }
+    EXPECT_NO_FATAL_FAILURE(CheckGaussianRGB8Alignment(GetParamValue<0>(), GetParamValue<1>(), GetParamValue<2>(),
+                                                       GetParamValue<3>(), streams));
+    EXPECT_EQ(cudaSuccess, cudaStreamSynchronize(streams[0]));
+    EXPECT_EQ(cudaSuccess, cudaStreamSynchronize(streams[1]));
+    EXPECT_EQ(cudaSuccess, cudaStreamDestroy(streams[0]));
+    EXPECT_EQ(cudaSuccess, cudaStreamDestroy(streams[1]));
 }
 
 NVCV_TEST_SUITE_P(OpGaussianF32Runtime, test::ValueList<NVCVImageFormat, int, int>{
@@ -857,6 +1156,368 @@ TEST_P(OpGaussianF16, varshape_correct_output)
 }
 
 // clang-format off
+NVCV_TEST_SUITE_P(OpGaussianU8C4Alignment,
+                  test::ValueList<nvcv::TensorLayout, int, int, int, int, int, int>{
+    {nvcv::TENSOR_NHWC, 0, 100, 0, 0, 100, 0},
+    {nvcv::TENSOR_NHWC, 1, 100, 0, 0, 100, 0},
+    {nvcv::TENSOR_NHWC, 0,  99, 0, 0, 100, 0},
+    {nvcv::TENSOR_NHWC, 0, 100, 1, 0, 100, 0},
+    {nvcv::TENSOR_NHWC, 0, 100, 0, 1, 100, 0},
+    {nvcv::TENSOR_NHWC, 0, 100, 0, 0,  99, 0},
+    {nvcv::TENSOR_NHWC, 0, 100, 0, 0, 100, 1},
+    {nvcv::TENSOR_NHWC, 1,  99, 0, 1,  99, 0},
+    {nvcv::TENSOR_NHWC, 2,  98, 2, 3,  97, 3},
+    {nvcv::TENSOR_NHWC, 3,  97, 3, 2,  98, 2},
+    { nvcv::TENSOR_HWC, 0, 100, 0, 0, 100, 0},
+    { nvcv::TENSOR_HWC, 1,  99, 0, 3,  97, 0},
+    {nvcv::TENSOR_NCHW, 1,  27, 0, 3,  25, 0},
+    { nvcv::TENSOR_CHW, 3,  25, 0, 1,  27, 0},
+});
+
+// clang-format on
+
+namespace {
+
+constexpr int kGaussianPackedAlignmentWidth   = 23;
+constexpr int kGaussianPackedAlignmentHeight  = 16;
+constexpr int kGaussianPackedAlignmentSamples = 2;
+
+nvcv::TensorShape GaussianC4AlignmentShape(nvcv::TensorLayout layout, int samples, nvcv::Size2D size)
+{
+    const bool planar  = layout == nvcv::TENSOR_NCHW || layout == nvcv::TENSOR_CHW;
+    const bool batched = layout == nvcv::TENSOR_NHWC || layout == nvcv::TENSOR_NCHW;
+    if (planar)
+    {
+        return batched ? nvcv::TensorShape{{samples, 4, size.h, size.w}, layout}
+                       : nvcv::TensorShape{{4, size.h, size.w}, layout};
+    }
+    return batched ? nvcv::TensorShape{{samples, size.h, size.w, 4}, layout}
+                   : nvcv::TensorShape{{size.h, size.w, 4}, layout};
+}
+
+struct GaussianC4AlignmentStrides
+{
+    bool         planar;
+    nvcv::Size2D size;
+    int          offset;
+    int          pitch;
+    int          sampleStride;
+    long3        goldStrides;
+
+    int physicalOffset(int sample, int row, int column, int channel) const
+    {
+        return offset + sample * sampleStride + row * pitch
+             + (planar ? channel * size.h * pitch + column : 4 * column + channel);
+    }
+};
+
+void FillGaussianC4AlignmentSample(const GaussianC4AlignmentStrides &strides, int sample,
+                                   std::vector<uint8_t> &inputGold, std::vector<uint8_t> &input)
+{
+    for (int row = 0; row < strides.size.h; ++row)
+    {
+        for (int column = 0; column < strides.size.w; ++column)
+        {
+            for (int channel = 0; channel < 4; ++channel)
+            {
+                const uint8_t value = static_cast<uint8_t>(
+                    (sample * 71 + row * 37 + column * 19 + channel * 53 + column * row % 31) % 256);
+                inputGold[sample * strides.goldStrides.x + row * strides.goldStrides.y + 4 * column + channel] = value;
+                input[strides.physicalOffset(sample, row, column, channel)]                                    = value;
+            }
+        }
+    }
+}
+
+void CheckGaussianC4AlignmentSample(const GaussianC4AlignmentStrides &strides, int sample,
+                                    const std::vector<uint8_t> &gold, std::vector<uint8_t> &output)
+{
+    for (int row = 0; row < strides.size.h; ++row)
+    {
+        for (int column = 0; column < strides.size.w; ++column)
+        {
+            for (int channel = 0; channel < 4; ++channel)
+            {
+                const int index = strides.physicalOffset(sample, row, column, channel);
+                ASSERT_EQ(output[index],
+                          gold[sample * strides.goldStrides.x + row * strides.goldStrides.y + 4 * column + channel])
+                    << "sample=" << sample << " y=" << row << " x=" << column << " channel=" << channel;
+                output[index] = 0xA5;
+            }
+        }
+    }
+}
+
+void CheckGaussianPackedResidue(nvcv::DataType dtype, int residue, nvcv::Size2D kernelSize, NVCVBorderType border,
+                                const std::vector<uint8_t> &logical, const std::vector<uint8_t> &expected,
+                                cvcuda::Gaussian &op)
+{
+    const int     elemSize        = dtype.strideBytes();
+    constexpr int width           = kGaussianPackedAlignmentWidth;
+    constexpr int height          = kGaussianPackedAlignmentHeight;
+    constexpr int samples         = kGaussianPackedAlignmentSamples;
+    const int     rowBytes        = width * 4 * elemSize;
+    const int     inOffset        = elemSize * residue;
+    const int     outOffset       = elemSize * ((residue + 2) % 4);
+    const int     inPitch         = rowBytes + elemSize * (1 + residue);
+    const int     outPitch        = rowBytes + elemSize * (3 + residue);
+    const int     inSampleStride  = height * inPitch + elemSize * (residue + 1);
+    const int     outSampleStride = height * outPitch + elemSize * (residue + 2);
+    const int     inBytes         = inOffset + samples * inSampleStride + 16;
+    const int     outBytes        = outOffset + samples * outSampleStride + 16;
+    auto          inStorage       = nvcv::util::CreateTensor(1, inBytes, 1, nvcv::FMT_U8);
+    auto          outStorage      = nvcv::util::CreateTensor(1, outBytes, 1, nvcv::FMT_U8);
+    auto          inData          = inStorage.exportData<nvcv::TensorDataStridedCuda>();
+    auto          outData         = outStorage.exportData<nvcv::TensorDataStridedCuda>();
+    auto          wrap            = [&](nvcv::Byte *base, int pitch, int sampleStride)
+    {
+        nvcv::TensorDataStridedCuda::Buffer buffer{};
+        buffer.basePtr    = reinterpret_cast<NVCVByte *>(base);
+        buffer.strides[0] = sampleStride;
+        buffer.strides[1] = pitch;
+        buffer.strides[2] = 4 * elemSize;
+        buffer.strides[3] = elemSize;
+        return nvcv::TensorWrapData(nvcv::TensorDataStridedCuda{
+            {{samples, height, width, 4}, "NHWC"},
+            dtype,
+            buffer
+        });
+    };
+    auto                 src = wrap(inData->basePtr() + inOffset, inPitch, inSampleStride);
+    auto                 dst = wrap(outData->basePtr() + outOffset, outPitch, outSampleStride);
+    std::vector<uint8_t> input(inBytes, 0xC3);
+    for (int sample = 0; sample < samples; ++sample)
+    {
+        for (int row = 0; row < height; ++row)
+        {
+            std::memcpy(input.data() + inOffset + sample * inSampleStride + row * inPitch,
+                        logical.data() + (sample * height + row) * rowBytes, rowBytes);
+        }
+    }
+    ASSERT_EQ(cudaSuccess, cudaMemcpy(inData->basePtr(), input.data(), inBytes, cudaMemcpyHostToDevice));
+    ASSERT_EQ(cudaSuccess, cudaMemset(outData->basePtr(), 0xA5, outBytes));
+    ASSERT_NO_THROW(op(nullptr, src, dst, kernelSize, double2{1.7, 1.2}, border));
+    ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
+    std::vector<uint8_t> output(outBytes);
+    ASSERT_EQ(cudaSuccess, cudaMemcpy(output.data(), outData->basePtr(), outBytes, cudaMemcpyDeviceToHost));
+    for (int sample = 0; sample < samples; ++sample)
+    {
+        for (int row = 0; row < height; ++row)
+        {
+            const int offset = outOffset + sample * outSampleStride + row * outPitch;
+            ASSERT_EQ(
+                0, std::memcmp(output.data() + offset, expected.data() + (sample * height + row) * rowBytes, rowBytes));
+            std::memset(output.data() + offset, 0xA5, rowBytes);
+        }
+    }
+    EXPECT_EQ(output, std::vector<uint8_t>(outBytes, 0xA5));
+    std::vector<uint8_t> sourceAfter(inBytes);
+    ASSERT_EQ(cudaSuccess, cudaMemcpy(sourceAfter.data(), inData->basePtr(), inBytes, cudaMemcpyDeviceToHost));
+    EXPECT_EQ(sourceAfter, input);
+}
+
+struct GaussianPackedAlignmentReference
+{
+    nvcv::DataType                                  dtype;
+    nvcv::Tensor                                   &src;
+    nvcv::Tensor                                   &dst;
+    const nvcv::TensorDataStridedCuda              &outputData;
+    const nvcv::TensorDataAccessStridedImagePlanar &outputAccess;
+    const std::vector<uint8_t>                     &logical;
+};
+
+void CheckGaussianPackedBorder(const GaussianPackedAlignmentReference &reference, nvcv::Size2D kernelSize,
+                               NVCVBorderType border, cvcuda::Gaussian &op)
+{
+    constexpr int height   = kGaussianPackedAlignmentHeight;
+    constexpr int samples  = kGaussianPackedAlignmentSamples;
+    const int     rowBytes = kGaussianPackedAlignmentWidth * 4 * reference.dtype.strideBytes();
+    ASSERT_NO_THROW(op(nullptr, reference.src, reference.dst, kernelSize, double2{1.7, 1.2}, border));
+    ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
+    std::vector<uint8_t> expected(reference.logical.size());
+    for (int sample = 0; sample < samples; ++sample)
+    {
+        ASSERT_EQ(cudaSuccess,
+                  cudaMemcpy2D(expected.data() + sample * height * rowBytes, rowBytes,
+                               reference.outputData.basePtr() + sample * reference.outputAccess.sampleStride(),
+                               reference.outputAccess.rowStride(), rowBytes, height, cudaMemcpyDeviceToHost));
+    }
+    for (int residue = 0; residue < 4; ++residue)
+    {
+        SCOPED_TRACE(residue);
+        ASSERT_NO_FATAL_FAILURE(
+            CheckGaussianPackedResidue(reference.dtype, residue, kernelSize, border, reference.logical, expected, op));
+    }
+}
+
+void CheckGaussianU8C4Alignment(nvcv::TensorLayout layout, int inOffset, int inPitch, int inSamplePadding,
+                                int outOffset, int outPitch, int outSamplePadding, nvcv::Size2D kernelSize,
+                                NVCVBorderType border, int samples = 2, nvcv::Size2D size = {23, 16})
+{
+    const bool planar         = layout == nvcv::TENSOR_NCHW || layout == nvcv::TENSOR_CHW;
+    const bool batched        = layout == nvcv::TENSOR_NHWC || layout == nvcv::TENSOR_NCHW;
+    samples                   = batched ? samples : 1;
+    const int planes          = planar ? 4 : 1;
+    const int inSampleStride  = planes * size.h * inPitch + inSamplePadding;
+    const int outSampleStride = planes * size.h * outPitch + outSamplePadding;
+    const int inBytes         = inOffset + samples * inSampleStride + 16;
+    const int outBytes        = outOffset + samples * outSampleStride + 16;
+    auto      inStorage       = nvcv::util::CreateTensor(1, inBytes, 1, nvcv::FMT_U8);
+    auto      outStorage      = nvcv::util::CreateTensor(1, outBytes, 1, nvcv::FMT_U8);
+    auto      inData          = inStorage.exportData<nvcv::TensorDataStridedCuda>();
+    auto      outData         = outStorage.exportData<nvcv::TensorDataStridedCuda>();
+    ASSERT_NE(inData, nullptr);
+    ASSERT_NE(outData, nullptr);
+
+    auto wrap = [&](nvcv::Byte *base, int pitch, int sampleStride)
+    {
+        nvcv::TensorDataStridedCuda::Buffer buffer{};
+        buffer.basePtr                    = reinterpret_cast<NVCVByte *>(base);
+        const nvcv::TensorShape shape     = GaussianC4AlignmentShape(layout, samples, size);
+        int                     dimension = 0;
+        if (batched)
+            buffer.strides[dimension++] = sampleStride;
+        if (planar)
+            buffer.strides[dimension++] = size.h * pitch;
+        buffer.strides[dimension++] = pitch;
+        buffer.strides[dimension++] = planar ? 1 : 4;
+        if (!planar)
+            buffer.strides[dimension] = 1;
+        return nvcv::TensorWrapData(nvcv::TensorDataStridedCuda{shape, nvcv::TYPE_U8, buffer});
+    };
+    auto                             src = wrap(inData->basePtr() + inOffset, inPitch, inSampleStride);
+    auto                             dst = wrap(outData->basePtr() + outOffset, outPitch, outSampleStride);
+    const long3                      goldStrides{size.h * size.w * 4L, size.w * 4L, 4};
+    const GaussianC4AlignmentStrides inputStrides{planar, size, inOffset, inPitch, inSampleStride, goldStrides};
+    const GaussianC4AlignmentStrides outputStrides{planar, size, outOffset, outPitch, outSampleStride, goldStrides};
+    std::vector<uint8_t>             inputGold(samples * goldStrides.x);
+    std::vector<uint8_t>             input(inBytes, 0xC3);
+    for (int sample = 0; sample < samples; ++sample)
+    {
+        FillGaussianC4AlignmentSample(inputStrides, sample, inputGold, input);
+    }
+    const double2        sigma{1.7, 1.2};
+    const auto           weights = test::ComputeGaussianKernel(kernelSize, sigma);
+    std::vector<uint8_t> gold(inputGold.size());
+    int2                 anchor{-1, -1};
+    test::Convolve(gold, goldStrides, inputGold, goldStrides, int3{size.w, size.h, samples}, nvcv::FMT_RGBA8, weights,
+                   kernelSize, anchor, border, float4{0, 0, 0, 0});
+    ASSERT_EQ(cudaSuccess, cudaMemcpy(inData->basePtr(), input.data(), inBytes, cudaMemcpyHostToDevice));
+    ASSERT_EQ(cudaSuccess, cudaMemset(outData->basePtr(), 0xA5, outBytes));
+    cvcuda::Gaussian op(kernelSize, samples);
+    ASSERT_NO_THROW(op(nullptr, src, dst, kernelSize, sigma, border));
+    ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
+    std::vector<uint8_t> output(outBytes);
+    ASSERT_EQ(cudaSuccess, cudaMemcpy(output.data(), outData->basePtr(), outBytes, cudaMemcpyDeviceToHost));
+    for (int sample = 0; sample < samples; ++sample)
+    {
+        ASSERT_NO_FATAL_FAILURE(CheckGaussianC4AlignmentSample(outputStrides, sample, gold, output));
+    }
+    EXPECT_EQ(output, std::vector<uint8_t>(outBytes, 0xA5));
+    std::vector<uint8_t> sourceAfter(inBytes);
+    ASSERT_EQ(cudaSuccess, cudaMemcpy(sourceAfter.data(), inData->basePtr(), inBytes, cudaMemcpyDeviceToHost));
+    EXPECT_EQ(sourceAfter, input);
+}
+
+} // namespace
+
+TEST_P(OpGaussianU8C4Alignment, matches_independent_gold_and_preserves_padding)
+{
+    const auto &[layout, inOffset, inPitch, inPadding, outOffset, outPitch, outPadding] = GetParam();
+    for (const nvcv::Size2D kernelSize : {
+             nvcv::Size2D{3, 3},
+             {5, 5},
+             {7, 7},
+             {9, 9},
+             {3, 5}
+    })
+    {
+        SCOPED_TRACE(kernelSize.w);
+        SCOPED_TRACE(kernelSize.h);
+        for (NVCVBorderType border : {NVCV_BORDER_CONSTANT, NVCV_BORDER_REPLICATE, NVCV_BORDER_REFLECT,
+                                      NVCV_BORDER_WRAP, NVCV_BORDER_REFLECT101})
+        {
+            SCOPED_TRACE(border);
+            ASSERT_NO_FATAL_FAILURE(CheckGaussianU8C4Alignment(layout, inOffset, inPitch, inPadding, outOffset,
+                                                               outPitch, outPadding, kernelSize, border));
+        }
+    }
+}
+
+TEST(OpGaussianU8C4Alignment, historical_offset1_pitch99_nhwc_k9)
+{
+    CheckGaussianU8C4Alignment(nvcv::TENSOR_NHWC, 1, 99, 0, 1, 99, 0, {9, 9}, NVCV_BORDER_REFLECT101, 1);
+}
+
+TEST(OpGaussianU8C4Alignment, large_kernel_untiled_fallback)
+{
+    CheckGaussianU8C4Alignment(nvcv::TENSOR_NHWC, 1, 15, 1, 3, 17, 3, {129, 129}, NVCV_BORDER_REFLECT101, 2, {3, 2});
+}
+
+NVCV_TEST_SUITE_P(OpGaussianPackedAlignment, test::ValueList<nvcv::DataType>{
+                                                 nvcv::TYPE_U8,
+                                                 nvcv::TYPE_U16,
+                                                 nvcv::TYPE_S16,
+                                                 nvcv::TYPE_S32,
+                                                 nvcv::TYPE_F16,
+                                                 nvcv::TYPE_F32,
+                                             });
+
+TEST_P(OpGaussianPackedAlignment, scalar_alignment_matches_aligned_packed_bits)
+{
+    const nvcv::DataType dtype    = GetParam();
+    const int            elemSize = dtype.strideBytes();
+    constexpr int        width    = kGaussianPackedAlignmentWidth;
+    constexpr int        height   = kGaussianPackedAlignmentHeight;
+    constexpr int        samples  = kGaussianPackedAlignmentSamples;
+    const int            rowBytes = width * 4 * elemSize;
+    std::vector<uint8_t> logical(samples * height * rowBytes);
+    test::planar::FillDeterministicValues(logical, 17, dtype);
+    nvcv::Tensor alignedSrc(
+        {
+            {samples, height, width, 4},
+            "NHWC"
+    },
+        dtype);
+    nvcv::Tensor alignedDst(
+        {
+            {samples, height, width, 4},
+            "NHWC"
+    },
+        dtype);
+    auto                                   alignedIn  = alignedSrc.exportData<nvcv::TensorDataStridedCuda>();
+    auto                                   alignedOut = alignedDst.exportData<nvcv::TensorDataStridedCuda>();
+    auto                                   inAccess   = nvcv::TensorDataAccessStridedImagePlanar::Create(*alignedIn);
+    auto                                   outAccess  = nvcv::TensorDataAccessStridedImagePlanar::Create(*alignedOut);
+    const GaussianPackedAlignmentReference reference{dtype, alignedSrc, alignedDst, *alignedOut, *outAccess, logical};
+    for (int sample = 0; sample < samples; ++sample)
+    {
+        ASSERT_EQ(cudaSuccess, cudaMemcpy2D(alignedIn->basePtr() + sample * inAccess->sampleStride(),
+                                            inAccess->rowStride(), logical.data() + sample * height * rowBytes,
+                                            rowBytes, rowBytes, height, cudaMemcpyHostToDevice));
+    }
+    for (const nvcv::Size2D kernelSize : {
+             nvcv::Size2D{3, 3},
+             {5, 5},
+             {7, 7},
+             {9, 9},
+             {3, 5}
+    })
+    {
+        SCOPED_TRACE(kernelSize.w);
+        SCOPED_TRACE(kernelSize.h);
+        cvcuda::Gaussian op(kernelSize, samples);
+        for (NVCVBorderType border : {NVCV_BORDER_CONSTANT, NVCV_BORDER_REPLICATE, NVCV_BORDER_REFLECT,
+                                      NVCV_BORDER_WRAP, NVCV_BORDER_REFLECT101})
+        {
+            SCOPED_TRACE(border);
+            ASSERT_NO_FATAL_FAILURE(CheckGaussianPackedBorder(reference, kernelSize, border, op));
+        }
+    }
+}
+
+// clang-format off
+
 NVCV_TEST_SUITE_P(OpGaussianF16Alignment, test::ValueList<int, int, bool>{
     // width, height, planar; cover a four-half load and both fixed output-tile widths.
     {  1,  1, false}, {  3,  2, true}, {  4,  3, false}, {  5, 17, true},

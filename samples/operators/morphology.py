@@ -78,7 +78,7 @@ def main() -> None:
     # Remove the batch dimension before writing; write_image expects HWC.
     result: cvcuda.Tensor = closed.reshape(closed.shape[1:], "HWC")
     write_image(result, args.output)
-    # docs_tag: end_morphology
+    # End of the morphology sample.
     # docs_tag: end_main
 
 

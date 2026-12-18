@@ -175,7 +175,8 @@ enum class DataKind : int8_t
     UNSIGNED    = NVCV_DATA_KIND_UNSIGNED,
     SIGNED      = NVCV_DATA_KIND_SIGNED,
     FLOAT       = NVCV_DATA_KIND_FLOAT,
-    COMPLEX     = NVCV_DATA_KIND_COMPLEX
+    COMPLEX     = NVCV_DATA_KIND_COMPLEX,
+    BFLOAT      = NVCV_DATA_KIND_BFLOAT
 };
 
 enum class MemLayout : int8_t

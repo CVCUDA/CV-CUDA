@@ -30,10 +30,10 @@ class _State:
         return 0
 
     def add_global_memory_reads(self, _value):
-        pass
+        """The CPU-only fixture does not collect benchmark memory counters."""
 
     def add_global_memory_writes(self, _value):
-        pass
+        """The CPU-only fixture does not collect benchmark memory counters."""
 
 
 @pytest.mark.parametrize("dtype", ["ulonglong3", "float16"])

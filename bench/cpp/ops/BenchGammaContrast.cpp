@@ -23,7 +23,45 @@
 
 #include <nvbench/nvbench.cuh>
 
+#include <string>
+#include <string_view>
 #include <type_traits>
+
+inline bool GammaContrastBenchmarkSupported(nvbench::state &state, std::string_view layout, std::string_view inputKind,
+                                            std::string_view gammaMode, bool rgba8)
+{
+    if (inputKind != "Tensor" && inputKind != "VarShape" && inputKind != "ScalarGamma")
+    {
+        state.skip("GammaContrast benchmark supports only Tensor, VarShape, and ScalarGamma input kinds");
+        return false;
+    }
+    if (layout != "NHWC" && layout != "NCHW" && layout != "NCHW_FAKE")
+    {
+        state.skip("GammaContrast benchmark supports only NHWC, NCHW, and NCHW_FAKE layouts");
+        return false;
+    }
+    if (layout == "NCHW_FAKE" && inputKind != "Tensor")
+    {
+        state.skip("Fake-planar (NCHW_FAKE) GammaContrast benchmark is tensor-only");
+        return false;
+    }
+    if (layout == "NCHW" && inputKind == "VarShape" && rgba8)
+    {
+        state.skip("RGBA8p varshape is unsupported by the Python image API");
+        return false;
+    }
+    if (gammaMode != "PerChannel" && gammaMode != "PerImage")
+    {
+        state.skip("GammaContrast benchmark supports only PerChannel and PerImage gammaMode");
+        return false;
+    }
+    if (gammaMode == "PerImage" && inputKind != "Tensor")
+    {
+        state.skip("PerImage gammaMode requires Tensor input");
+        return false;
+    }
+    return true;
+}
 
 template<typename T>
 inline void gammacontrast(nvbench::state &state, nvbench::type_list<T>)
@@ -32,6 +70,7 @@ try
     int3       shape        = benchutils::GetShape<3, int3>(state.get_string("shape"));
     auto       layout       = benchutils::GetStringParam(state, "layout", "NHWC");
     const auto inputKindStr = state.get_string("inputKind");
+    const auto gammaMode    = benchutils::GetStringParam(state, "gammaMode", "PerChannel");
 
     using BT = typename nvcv::cuda::BaseType<T>;
 
@@ -42,30 +81,15 @@ try
     // ScalarGamma benches the host-scalar gamma/gain overload: same dense-tensor input as Tensor,
     // but gamma/gain are kernel launch arguments -- no device gamma tensor is staged or read.
     const bool isScalarGamma = inputKindStr == "ScalarGamma";
-    const bool isVarShape    = inputKindStr == "VarShape";
-    if (inputKindStr != "Tensor" && !isVarShape && !isScalarGamma)
+    if (!GammaContrastBenchmarkSupported(state, layout, inputKindStr, gammaMode,
+                                         std::is_same_v<BT, uint8_t> && ch == 4))
     {
-        state.skip("GammaContrast benchmark supports only Tensor, VarShape, and ScalarGamma input kinds");
         return;
     }
-    if (layout != "NHWC" && layout != "NCHW" && layout != "NCHW_FAKE")
-    {
-        state.skip("GammaContrast benchmark supports only NHWC, NCHW, and NCHW_FAKE layouts");
-        return;
-    }
-    if (isFakePlanar && inputKindStr != "Tensor")
-    {
-        state.skip("Fake-planar (NCHW_FAKE) GammaContrast benchmark is tensor-only");
-        return;
-    }
-    if (isPlanar && isVarShape && std::is_same_v<BT, uint8_t> && ch == 4)
-    {
-        state.skip("RGBA8p varshape is unsupported by the Python image API");
-        return;
-    }
+    const int gammaElements = shape.x * (gammaMode == "PerImage" ? 1 : ch);
 
     const long imageBytes = static_cast<long>(shape.x) * shape.y * shape.z * sizeof(T);
-    const long gammaBytes = isScalarGamma ? 0 : static_cast<long>(shape.x) * ch * sizeof(float);
+    const long gammaBytes = isScalarGamma ? 0 : static_cast<long>(gammaElements) * sizeof(float);
     if (isFakePlanar)
     {
         state.add_global_memory_reads(3 * imageBytes + gammaBytes);
@@ -78,10 +102,9 @@ try
     }
 
     cvcuda::GammaContrast op(shape.x, ch);
-
     // clang-format off
 
-    nvcv::Tensor gamma({{shape.x * ch}, "N"}, nvcv::TYPE_F32);
+    nvcv::Tensor gamma({{gammaElements}, "N"}, nvcv::TYPE_F32);
 
     // gamma: deterministic constant 0.75 (Python bench mirrors this). The ScalarGamma rows pass the
     // same 0.75 by value with gain 1.0 -- bit-exact with the Tensor rows -- and never read this tensor.

@@ -60,19 +60,130 @@ def _vlm_center_crop_roi(input_h, input_w, output_h, output_w):
     )
 
 
-def hqresize(state):
-    """HQResize operator benchmark matching C++ BenchHQResize.cpp"""
+def _valid_vlm_crop_request(
+    state, output, input_kind, layout, shape, dtype_info, interpolation
+):
+    _, height, width = shape
+    dtype_str, channels, _ = dtype_info
+    if output is None:
+        state.skip("VLM center-crop output must be a positive HxW or square value")
+        return None
+    if input_kind != "VarShape":
+        state.skip("VLM center crop requires inputKind=VarShape")
+        return None
+    if layout != "NHWC":
+        state.skip("VLM center crop requires layout=NHWC")
+        return None
+    if height <= 0:
+        state.skip("VLM center crop requires a positive input height")
+        return None
+    if width < height:
+        state.skip("VLM center crop requires landscape input (width >= height)")
+        return None
+    if dtype_str != "uint8":
+        state.skip("VLM center crop requires InOutDataType=uint8")
+        return None
+    if channels != 3:
+        state.skip("VLM center crop requires numChannels=3")
+        return None
+    if interpolation != "CUBIC":
+        state.skip("VLM center crop requires interpolation=CUBIC")
+        return None
+    return True
 
-    N, H, W = parse_shape(state.get_string("shape"))
-    dtype_str = state.get_string("InOutDataType")
-    dtype = get_dtype(dtype_str)
-    resize_type = state.get_string("resizeType")
-    interpolation = state.get_string("interpolation")
-    interp = get_interpolation_type(interpolation)
-    antialias = bool(state.get_int64("antialias"))
-    input_kind = state.get_string("inputKind")
-    device_id = state.get_device()
 
+def _hqresize_output_geometry(
+    state, shape, resize_type, input_kind, layout, dtype_info, interpolation
+):
+    batch_count, height, width = shape
+    _, channels, dtype_size = dtype_info
+    roi = None
+    effective_input_h = height
+    effective_input_w = width
+    source_bytes = batch_count * height * width * channels * dtype_size
+    vlm_prefix = "VLM_CENTER_CROP_"
+    if resize_type.startswith(vlm_prefix):
+        output = get_positive_square_or_shape(resize_type.removeprefix(vlm_prefix))
+        if not _valid_vlm_crop_request(
+            state, output, input_kind, layout, shape, dtype_info, interpolation
+        ):
+            return None
+        dst_h, dst_w = output
+
+        sample_roi = _vlm_center_crop_roi(height, width, dst_h, dst_w)
+        if sample_roi is None:
+            state.skip(
+                "VLM center-crop intermediate dimensions exceed the supported range"
+            )
+            return None
+        roi = [sample_roi] * batch_count
+        effective_input_h = float(np.float32(sample_roi[2]) - np.float32(sample_roi[0]))
+        effective_input_w = float(np.float32(sample_roi[3]) - np.float32(sample_roi[1]))
+        read_h = min(height, max(0, math.ceil(sample_roi[2]))) - min(
+            height, max(0, math.floor(sample_roi[0]))
+        )
+        read_w = min(width, max(0, math.ceil(sample_roi[3]))) - min(
+            width, max(0, math.floor(sample_roi[1]))
+        )
+        source_bytes = batch_count * read_h * read_w * channels * dtype_size
+    else:
+        try:
+            _, dst_h, dst_w = get_resize_output_shape(
+                (batch_count, height, width), resize_type
+            )
+        except ValueError as error:
+            state.skip(str(error))
+            return None
+    return roi, effective_input_h, effective_input_w, source_bytes, dst_h, dst_w
+
+
+def _hqresize_tensor_shapes(shape, output_shape, channels, planar):
+    batch_count, height, width = shape
+    dst_h, dst_w = output_shape
+    src_shape = (
+        (batch_count, channels, height, width)
+        if planar
+        else (batch_count, height, width, channels)
+    )
+    dst_shape = (
+        (batch_count, channels, dst_h, dst_w)
+        if planar
+        else (batch_count, dst_h, dst_w, channels)
+    )
+    return src_shape, dst_shape
+
+
+def _hqresize_tensor_batches(
+    state, shape, output_shape, dtype, planar, channels, device_id
+):
+    batch_count, height, width = shape
+    dst_h, dst_w = output_shape
+    dtype_size = get_dtype_size(dtype)
+    state.add_global_memory_reads(batch_count * height * width * channels * dtype_size)
+    state.add_global_memory_writes(batch_count * dst_h * dst_w * channels * dtype_size)
+
+    src_shape = (channels, height, width) if planar else (height, width, channels)
+    dst_shape = (channels, dst_h, dst_w) if planar else (dst_h, dst_w, channels)
+    batch_layout = "CHW" if planar else "HWC"
+    src_batch = cvcuda.TensorBatch(batch_count)
+    dst_batch = cvcuda.TensorBatch(batch_count)
+    for _ in range(batch_count):
+        src_batch.pushback(
+            create_tensor(
+                src_shape,
+                dtype,
+                device_id,
+                layout=batch_layout,
+                fill_mode="checkerboard",
+            )
+        )
+        dst_batch.pushback(
+            create_tensor(dst_shape, dtype, device_id, layout=batch_layout, fill_mode=0)
+        )
+    return src_batch, dst_batch
+
+
+def _hqresize_layout_options(state, input_kind):
     try:
         layout = state.get_string("layout")
     except Exception:
@@ -98,63 +209,40 @@ def hqresize(state):
     if is_fake_planar and input_kind != "Tensor":
         state.skip("Fake-planar (NCHW_FAKE) HQResize benchmark is tensor-only")
         return None
+    return layout, planar, is_fake_planar, channels
 
-    roi = None
-    effective_input_h = H
-    effective_input_w = W
+
+def hqresize(state):
+    """HQResize operator benchmark matching C++ BenchHQResize.cpp"""
+
+    N, H, W = parse_shape(state.get_string("shape"))
+    dtype_str = state.get_string("InOutDataType")
+    dtype = get_dtype(dtype_str)
+    resize_type = state.get_string("resizeType")
+    interpolation = state.get_string("interpolation")
+    interp = get_interpolation_type(interpolation)
+    antialias = bool(state.get_int64("antialias"))
+    input_kind = state.get_string("inputKind")
+    device_id = state.get_device()
+
+    layout_options = _hqresize_layout_options(state, input_kind)
+    if layout_options is None:
+        return None
+    layout, planar, is_fake_planar, channels = layout_options
+
     dtype_size = get_dtype_size(dtype)
-    source_bytes = N * H * W * channels * dtype_size
-    vlm_prefix = "VLM_CENTER_CROP_"
-    if resize_type.startswith(vlm_prefix):
-        output = get_positive_square_or_shape(resize_type.removeprefix(vlm_prefix))
-        if output is None:
-            state.skip("VLM center-crop output must be a positive HxW or square value")
-            return None
-        if input_kind != "VarShape":
-            state.skip("VLM center crop requires inputKind=VarShape")
-            return None
-        if layout != "NHWC":
-            state.skip("VLM center crop requires layout=NHWC")
-            return None
-        if H <= 0:
-            state.skip("VLM center crop requires a positive input height")
-            return None
-        if W < H:
-            state.skip("VLM center crop requires landscape input (width >= height)")
-            return None
-        if dtype_str != "uint8":
-            state.skip("VLM center crop requires InOutDataType=uint8")
-            return None
-        if channels != 3:
-            state.skip("VLM center crop requires numChannels=3")
-            return None
-        if interpolation != "CUBIC":
-            state.skip("VLM center crop requires interpolation=CUBIC")
-            return None
-        dst_h, dst_w = output
-
-        sample_roi = _vlm_center_crop_roi(H, W, dst_h, dst_w)
-        if sample_roi is None:
-            state.skip(
-                "VLM center-crop intermediate dimensions exceed the supported range"
-            )
-            return None
-        roi = [sample_roi] * N
-        effective_input_h = float(np.float32(sample_roi[2]) - np.float32(sample_roi[0]))
-        effective_input_w = float(np.float32(sample_roi[3]) - np.float32(sample_roi[1]))
-        read_h = min(H, max(0, math.ceil(sample_roi[2]))) - min(
-            H, max(0, math.floor(sample_roi[0]))
-        )
-        read_w = min(W, max(0, math.ceil(sample_roi[3]))) - min(
-            W, max(0, math.floor(sample_roi[1]))
-        )
-        source_bytes = N * read_h * read_w * channels * dtype_size
-    else:
-        try:
-            _, dst_h, dst_w = get_resize_output_shape((N, H, W), resize_type)
-        except ValueError as error:
-            state.skip(str(error))
-            return None
+    geometry = _hqresize_output_geometry(
+        state,
+        (N, H, W),
+        resize_type,
+        input_kind,
+        layout,
+        (dtype_str, channels, dtype_size),
+        interpolation,
+    )
+    if geometry is None:
+        return None
+    roi, effective_input_h, effective_input_w, source_bytes, dst_h, dst_w = geometry
     if (
         dst_h >= effective_input_h
         and dst_w >= effective_input_w
@@ -208,9 +296,8 @@ def hqresize(state):
         state.add_global_memory_reads(source_bytes)
         state.add_global_memory_writes(N * dst_h * dst_w * channels * dtype_size)
 
-        src_shape = (N, channels, H, W) if planar else (N, H, W, channels)
-        dst_shape = (
-            (N, channels, dst_h, dst_w) if planar else (N, dst_h, dst_w, channels)
+        src_shape, dst_shape = _hqresize_tensor_shapes(
+            (N, H, W), (dst_h, dst_w), channels, planar
         )
         src = create_tensor(
             src_shape, dtype, device_id, layout=layout, fill_mode="checkerboard"
@@ -269,29 +356,9 @@ def hqresize(state):
 
         return run_varshape
     else:  # TensorBatch mode
-        state.add_global_memory_reads(N * H * W * channels * dtype_size)
-        state.add_global_memory_writes(N * dst_h * dst_w * channels * dtype_size)
-
-        src_shape = (channels, H, W) if planar else (H, W, channels)
-        dst_shape = (channels, dst_h, dst_w) if planar else (dst_h, dst_w, channels)
-        batch_layout = "CHW" if planar else "HWC"
-        src_batch = cvcuda.TensorBatch(N)
-        dst_batch = cvcuda.TensorBatch(N)
-        for _ in range(N):
-            src_batch.pushback(
-                create_tensor(
-                    src_shape,
-                    dtype,
-                    device_id,
-                    layout=batch_layout,
-                    fill_mode="checkerboard",
-                )
-            )
-            dst_batch.pushback(
-                create_tensor(
-                    dst_shape, dtype, device_id, layout=batch_layout, fill_mode=0
-                )
-            )
+        src_batch, dst_batch = _hqresize_tensor_batches(
+            state, (N, H, W), (dst_h, dst_w), dtype, planar, channels, device_id
+        )
 
         def run(launch):
             cvcuda.hq_resize_into(

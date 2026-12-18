@@ -78,7 +78,7 @@ Crop Region Setup
 .. literalinclude:: ../../../../samples/operators/customcrop.py
    :language: python
    :start-after: docs_tag: begin_customcrop_setup
-   :end-before: docs_tag: end_customcrop_setup
+   :end-before: End of the customcrop setup sample.
    :dedent:
 
 Applying the Custom Crop
@@ -87,7 +87,7 @@ Applying the Custom Crop
 .. literalinclude:: ../../../../samples/operators/customcrop.py
    :language: python
    :start-after: docs_tag: begin_customcrop
-   :end-before: docs_tag: end_customcrop
+   :end-before: End of the customcrop setup sample.
    :dedent:
 
 Key points:

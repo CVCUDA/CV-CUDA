@@ -165,6 +165,7 @@ Copyright
     :maxdepth: 1
     :hidden:
 
+    v0.20.0-beta <relnotes/v0.20.0-beta>
     v0.19.0-beta <relnotes/v0.19.0-beta>
     v0.18.0-beta <relnotes/v0.18.0-beta>
     v0.17.0-beta <relnotes/v0.17.0-beta>

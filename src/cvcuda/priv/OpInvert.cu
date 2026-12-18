@@ -340,6 +340,41 @@ struct InvertStreamCarrier : elem_stream::DecliningCarrier
 {
 };
 
+template<typename BT, typename Enable = void>
+struct InvertF16StreamCarrier : elem_stream::DecliningCarrier
+{
+};
+
+template<typename BT>
+struct InvertF16StreamCarrier<BT, std::enable_if_t<cuda::detail::IsHalfV<BT>>>
+{
+    static constexpr bool kSupported = true;
+    using type                       = uint4;
+    using Param                      = elem_stream::NoParam;
+
+    static Param MakeParam()
+    {
+        return {};
+    }
+
+    inline static __device__ uint32_t ApplyWord(uint32_t v)
+    {
+        const __half2_raw input{static_cast<unsigned short>(v), static_cast<unsigned short>(v >> 16)};
+        const __half2_raw output = __hsub2(__float2half2_rn(1.f), __half2(input));
+        return static_cast<uint32_t>(output.x) | (static_cast<uint32_t>(output.y) << 16);
+    }
+
+    inline static __device__ type Apply(type v, Param)
+    {
+        return type{ApplyWord(v.x), ApplyWord(v.y), ApplyWord(v.z), ApplyWord(v.w)};
+    }
+
+    inline static __device__ void Tail(const unsigned char *s, unsigned char *d, int bytes, Param)
+    {
+        elem_stream::TailElementwise<BT>(s, d, bytes, [](BT v) { return InvertValue(v); });
+    }
+};
+
 template<typename BT>
 struct InvertStreamCarrier<BT,
                            std::enable_if_t<std::is_same_v<BT, unsigned char> || std::is_same_v<BT, unsigned short>>>
@@ -448,6 +483,60 @@ struct InvertStreamCarrier<BT, std::enable_if_t<std::is_same_v<BT, double>>>
     }
 };
 
+// Planar and single-channel half rows reuse the Tensor carrier; raw words are storage only.
+template<int NGroups, typename BT>
+__global__ void InvertF16PlanarVarShapeCarrierKernel(cuda::ImageBatchVarShapeWrap<const BT> src,
+                                                     cuda::ImageBatchVarShapeWrap<BT> dst, int numPlanes)
+{
+    using Carrier           = InvertF16StreamCarrier<BT>;
+    using Vec               = typename Carrier::type;
+    constexpr int kElements = sizeof(Vec) / sizeof(BT);
+    static_assert(cuda::detail::IsHalfV<BT> && kElements == 8);
+
+    const int group0 = blockIdx.x * blockDim.x * NGroups + threadIdx.x;
+    const int y      = blockIdx.y * blockDim.y + threadIdx.y;
+    const int batch  = blockIdx.z / numPlanes;
+    const int plane  = blockIdx.z % numPlanes;
+    const int width  = dst.width(batch, plane);
+    if (group0 * kElements >= width || y >= dst.height(batch, plane))
+    {
+        return;
+    }
+
+    const BT  *srow = src.ptr(batch, plane, y, 0);
+    BT        *drow = dst.ptr(batch, plane, y, 0);
+    const bool wide = reinterpret_cast<uintptr_t>(srow) % alignof(Vec) == 0
+                   && reinterpret_cast<uintptr_t>(drow) % alignof(Vec) == 0;
+    const typename Carrier::Param param{};
+    int                           x[NGroups];
+    bool                          full[NGroups];
+    Vec                           values[NGroups];
+#pragma unroll
+    for (int g = 0; g < NGroups; ++g)
+    {
+        x[g]    = (group0 + g * blockDim.x) * kElements;
+        full[g] = wide && x[g] + kElements <= width;
+        if (full[g])
+        {
+            values[g] = *reinterpret_cast<const Vec *>(srow + x[g]);
+        }
+    }
+#pragma unroll
+    for (int g = 0; g < NGroups; ++g)
+    {
+        if (full[g])
+        {
+            *reinterpret_cast<Vec *>(drow + x[g]) = Carrier::Apply(values[g], param);
+        }
+        else if (x[g] < width)
+        {
+            const int elements = min(kElements, width - x[g]);
+            Carrier::Tail(reinterpret_cast<const unsigned char *>(srow + x[g]),
+                          reinterpret_cast<unsigned char *>(drow + x[g]), elements * sizeof(BT), param);
+        }
+    }
+}
+
 // Run Invert kernel ----------------------------------------------------------------------
 
 template<bool isPlanar, typename ValueT, class SrcData, class DstData>
@@ -462,6 +551,17 @@ inline void RunInvert(cudaStream_t stream, const SrcData &srcData, const DstData
         const int2 size      = prep.size;
 
         using StrideType = int32_t;
+
+        // Pack half elements into 16-byte loads to improve memory-level parallelism, retaining
+        // the stream planner's alignment and scalar-tail guards.
+        if constexpr ((isPlanar || cuda::NumElements<ValueT> == 1) && cuda::detail::IsHalfV<cuda::BaseType<ValueT>>)
+        {
+            if (elem_stream::TryRunCarrier<kInvertStreamGrps, InvertF16StreamCarrier, isPlanar, ValueT>(
+                    stream, srcData, dstData, *srcAccess, *dstAccess))
+            {
+                return;
+            }
+        }
 
         // 4-byte planar is the one arm the stream does not improve; it defers to below.
         constexpr bool kStreamFirst = !(isPlanar && sizeof(cuda::BaseType<ValueT>) == 4);
@@ -504,10 +604,8 @@ inline void RunInvert(cudaStream_t stream, const SrcData &srcData, const DstData
             // like the planar paths. Reuse the vectorized planar kernel (C == 1). The multi-channel
             // interleaved cases (uchar3/uchar4/float3/float4) already move 3-4 bytes/thread and sit at
             // the bandwidth ridge, so they keep the scalar kernel untouched.
-            // F16 is excluded: the wide path's lane type is cuda::MakeType<BT, 4>, so a 2-byte BT
-            // gives ushort4, whose lanes would feed raw half bit patterns into `bound - in` as integers.
-            // Falling back to the scalar kernel keeps real half arithmetic; a dedicated half
-            // wide-load path is a future optimization.
+            // F16 uses the separately measured eight-element carrier above. Preserve its scalar
+            // fallback when that carrier's planning or alignment checks decline.
             if constexpr (cuda::NumElements<ValueT> == 1 && !cuda::detail::IsHalfV<BT>)
             {
                 constexpr int NGROUP = 4;
@@ -565,6 +663,25 @@ inline void RunInvert(cudaStream_t stream, const SrcData &srcData, const DstData
 
         const int numPlanes = dstData.uniqueFormat().numPlanes();
 
+        if constexpr ((isPlanar || cuda::NumElements<ValueT> == 1) && cuda::detail::IsHalfV<cuda::BaseType<ValueT>>)
+        {
+            using BT                = cuda::BaseType<ValueT>;
+            constexpr int kGroups   = 2;
+            constexpr int kElements = sizeof(typename InvertF16StreamCarrier<BT>::type) / sizeof(BT);
+            const int64_t planes    = static_cast<int64_t>(dstData.numImages()) * numPlanes;
+            if (planes <= elem_stream::kMaxGridYZ
+                && same_shape::FitsRowGridLimit(prep.maxSize.y, static_cast<int>(block.y)))
+            {
+                dim3 grid(util::DivUp(util::DivUp(prep.maxSize.x, kElements), static_cast<int>(block.x) * kGroups),
+                          util::DivUp(prep.maxSize.y, block.y), static_cast<unsigned int>(planes));
+                cuda::ImageBatchVarShapeWrap<const BT> srcV(srcData);
+                cuda::ImageBatchVarShapeWrap<BT>       dstV(dstData);
+                InvertF16PlanarVarShapeCarrierKernel<kGroups><<<grid, block, 0, stream>>>(srcV, dstV, numPlanes);
+                NVCV_CHECK_THROW(cudaGetLastError());
+                return;
+            }
+        }
+
         if constexpr (!isPlanar && std::is_same_v<ValueT, uchar3>)
         {
             if (UsePackedU8C3VarShapeKernelOnCurrentDevice())
@@ -599,9 +716,8 @@ inline void RunInvert(cudaStream_t stream, const SrcData &srcData, const DstData
         }
 
         // The U16 interleaved path keeps one vector group live at a time to cap register residency,
-        // which is what `Serial` selects in the shared kernel. F16 is excluded like in the tensor
-        // path: the ushort4 lanes would treat half bit patterns as integers, so it falls back to
-        // the scalar kernel's real half arithmetic.
+        // which is what `Serial` selects in the shared kernel. F16 keeps the dedicated eight-element
+        // half carrier above and its existing scalar fallback.
         if constexpr (!isPlanar && cuda::NumElements<ValueT> == 1 && sizeof(BT) == 2 && !cuda::detail::IsHalfV<BT>)
         {
             constexpr int NGROUP = 4;

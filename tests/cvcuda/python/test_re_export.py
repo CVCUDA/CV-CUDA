@@ -52,7 +52,8 @@ def test_functional_usage():
     import cupy
 
     # Create tensor using cvcuda re-exported types
-    cupy_tensor = cupy.asarray(np.random.rand(4, 32, 32, 3).astype(np.float32))
+    rng = np.random.default_rng(0)
+    cupy_tensor = cupy.asarray(rng.random((4, 32, 32, 3)).astype(np.float32))
     cvcuda_tensor = cvcuda.as_tensor(cupy_tensor, layout="NHWC")
 
     # Verify it's the right type

@@ -47,7 +47,7 @@ def main() -> None:
         cvcuda.Interp.LANCZOS,
     )
     write_image(output_image, args.output)
-    # docs_tag: end_pillowresize
+    # End of the pillowresize sample.
     # docs_tag: end_main
 
 

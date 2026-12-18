@@ -31,7 +31,11 @@ for _name, _format in FORMAT_MEMBERS:
     "format,gold_channels",
     [
         (cvcuda.Format.RGBA8, 4),
+        (cvcuda.Format.LA8, 2),
+        (cvcuda.Format.LA8p, 2),
         (cvcuda.Format.RGB8, 3),
+        (cvcuda.Format._2U8, 2),
+        (cvcuda.Format._2U8p, 2),
         (cvcuda.Format._2S16, 2),
         (cvcuda.Format.S8, 1),
         (cvcuda.Format.NV12, 3),
@@ -46,7 +50,11 @@ def test_imgformat_numchannels(format, gold_channels):
     "format,gold_planes",
     [
         (cvcuda.Format.RGBA8, 1),
+        (cvcuda.Format.LA8, 1),
+        (cvcuda.Format.LA8p, 2),
         (cvcuda.Format.RGB8, 1),
+        (cvcuda.Format._2U8, 1),
+        (cvcuda.Format._2U8p, 2),
         (cvcuda.Format._2S16, 1),
         (cvcuda.Format.S8, 1),
         (cvcuda.Format.NV12, 2),
@@ -58,7 +66,51 @@ def test_imgformat_planes(format, gold_planes):
 
 
 def test_imgformat_has_complete_member_catalog():
-    assert len(FORMAT_MEMBERS) == 91
+    assert len(FORMAT_MEMBERS) == 96
+
+
+@t.mark.parametrize(
+    "format,original_alpha",
+    [
+        (cvcuda.Format.LA8, cvcuda.AlphaType.UNASSOCIATED),
+        (cvcuda.Format.LA8p, cvcuda.AlphaType.UNASSOCIATED),
+        (cvcuda.Format.RGBA8, cvcuda.AlphaType.ASSOCIATED),
+        (cvcuda.Format.BGRA8, cvcuda.AlphaType.ASSOCIATED),
+        (cvcuda.Format.RGBA8p, cvcuda.AlphaType.ASSOCIATED),
+        (cvcuda.Format.BGRA8p, cvcuda.AlphaType.ASSOCIATED),
+    ],
+)
+def test_imgformat_alpha_metadata_is_immutable(format, original_alpha):
+    original_value = format.value
+    assert format.alpha_type == original_alpha
+    changed_alpha = (
+        cvcuda.AlphaType.ASSOCIATED
+        if original_alpha == cvcuda.AlphaType.UNASSOCIATED
+        else cvcuda.AlphaType.UNASSOCIATED
+    )
+
+    changed = format.with_alpha_type(alpha_type=changed_alpha)
+
+    assert changed != format
+    assert changed.alpha_type == changed_alpha
+    assert changed.channels == format.channels
+    assert changed.planes == format.planes
+    if changed.value in CANONICAL_FORMAT_NAMES:
+        assert changed.name == CANONICAL_FORMAT_NAMES[changed.value]
+        assert str(changed) == f"Format.{changed.name}"
+    else:
+        assert changed.name.startswith("NVCVImageFormat(")
+        assert str(changed) == changed.name
+    for reconstructed in (
+        cvcuda.Format(changed.value),
+        pickle.loads(pickle.dumps(changed)),
+    ):
+        assert reconstructed == changed
+        assert reconstructed.name == changed.name
+        assert str(reconstructed) == str(changed)
+    assert changed.with_alpha_type(original_alpha) == format
+    assert format.alpha_type == original_alpha
+    assert format.value == original_value
 
 
 def test_imgformat_doc_lists_registered_members():

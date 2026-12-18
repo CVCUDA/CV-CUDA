@@ -150,18 +150,18 @@ def test_op_warp_perspective_constant_coverage_tensor_only():
     ],
 )
 def test_op_warp_perspective(input_args, xform, flags, border_mode, border_value):
-    input = cvcuda.Tensor(*input_args)
+    input_tensor = cvcuda.Tensor(*input_args)
     out = cvcuda.warp_perspective(
-        input, xform, flags, border_mode=border_mode, border_value=border_value
+        input_tensor, xform, flags, border_mode=border_mode, border_value=border_value
     )
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    assert out.layout == input_tensor.layout
+    assert out.shape == input_tensor.shape
+    assert out.dtype == input_tensor.dtype
 
     stream = cvcuda.Stream()
-    out = cvcuda.Tensor(input.shape, input.dtype, input.layout)
+    out = cvcuda.Tensor(input_tensor.shape, input_tensor.dtype, input_tensor.layout)
     tmp = cvcuda.warp_perspective_into(
-        src=input,
+        src=input_tensor,
         dst=out,
         xform=xform,
         flags=flags,
@@ -170,9 +170,9 @@ def test_op_warp_perspective(input_args, xform, flags, border_mode, border_value
         stream=stream,
     )
     assert tmp is out
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    assert out.layout == input_tensor.layout
+    assert out.shape == input_tensor.shape
+    assert out.dtype == input_tensor.dtype
 
 
 def test_op_warp_perspective_extreme_projection_replicate_issue_249():
@@ -186,11 +186,11 @@ def test_op_warp_perspective_extreme_projection_replicate_issue_249():
         [-1.28514739e-02, 2.55201343e-01, -8.45896673e01],
         [-2.68404432e-04, -6.57235630e-04, 1.00000000e00],
     ]
-    input = cvcuda.Tensor((1208, 1928, 3), np.uint8, "HWC")
-    out = cvcuda.Tensor(input.shape, input.dtype, input.layout)
+    input_tensor = cvcuda.Tensor((1208, 1928, 3), np.uint8, "HWC")
+    out = cvcuda.Tensor(input_tensor.shape, input_tensor.dtype, input_tensor.layout)
     stream = cvcuda.Stream()
     cvcuda.warp_perspective_into(
-        src=input,
+        src=input_tensor,
         dst=out,
         xform=xform,
         flags=cvcuda.Interp.LINEAR,
@@ -267,7 +267,7 @@ def test_op_warp_perspectivevarshape(
     border_value,
 ):
 
-    input = util.create_image_batch(
+    input_batch = util.create_image_batch(
         nimages, format, max_size=max_size, max_random=max_pixel, rng=RNG
     )
 
@@ -276,18 +276,18 @@ def test_op_warp_perspectivevarshape(
     )
 
     out = cvcuda.warp_perspective(
-        input, xform, flags, border_mode=bmode, border_value=border_value
+        input_batch, xform, flags, border_mode=bmode, border_value=border_value
     )
-    assert len(out) == len(input)
-    assert out.capacity == input.capacity
-    assert out.uniqueformat == input.uniqueformat
-    assert out.maxsize == input.maxsize
+    assert len(out) == len(input_batch)
+    assert out.capacity == input_batch.capacity
+    assert out.uniqueformat == input_batch.uniqueformat
+    assert out.maxsize == input_batch.maxsize
 
     stream = cvcuda.Stream()
 
-    out = util.clone_image_batch(input)
+    out = util.clone_image_batch(input_batch)
     tmp = cvcuda.warp_perspective_into(
-        src=input,
+        src=input_batch,
         dst=out,
         xform=xform,
         flags=flags,
@@ -296,10 +296,10 @@ def test_op_warp_perspectivevarshape(
         stream=stream,
     )
     assert tmp is out
-    assert len(out) == len(input)
-    assert out.capacity == input.capacity
-    assert out.uniqueformat == input.uniqueformat
-    assert out.maxsize == input.maxsize
+    assert len(out) == len(input_batch)
+    assert out.capacity == input_batch.capacity
+    assert out.uniqueformat == input_batch.uniqueformat
+    assert out.maxsize == input_batch.maxsize
 
 
 def _warp_perspective_params(dtype, layout, channels):

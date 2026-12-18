@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import cvcuda  # noqa: E402
 from python_bench_utils import (  # noqa: E402
+    get_layout,
     get_input_kind,
     parse_shape,
     get_dtype_size,
@@ -32,6 +33,65 @@ from python_bench_utils import (  # noqa: E402
 )
 
 
+def _fake_planar_histogram(shape, dtype_str, device_id, use_mask, hist, get_stream):
+    samples, height, width = shape
+    src = create_tensor(
+        (samples, 1, height, width),
+        dtype_str,
+        device_id,
+        layout="NCHW",
+        fill_mode="checkerboard",
+    )
+    inter_src = create_tensor(
+        (samples, height, width, 1), dtype_str, device_id, layout="NHWC", fill_mode=0
+    )
+    mask = None
+    inter_mask = None
+    if use_mask:
+        mask = create_tensor(
+            (samples, 1, height, width),
+            cvcuda.Type.U8,
+            device_id,
+            layout="NCHW",
+            fill_mode="checkerboard",
+        )
+        inter_mask = create_tensor(
+            (samples, height, width, 1),
+            cvcuda.Type.U8,
+            device_id,
+            layout="NHWC",
+            fill_mode=0,
+        )
+
+    def run_fake(launch):
+        stream = get_stream(launch)
+        cvcuda.reformat_into(inter_src, src, stream=stream)
+        if mask is None:
+            cvcuda.histogram_into(histogram=hist, src=inter_src, stream=stream)
+        else:
+            cvcuda.reformat_into(inter_mask, mask, stream=stream)
+            cvcuda.histogram_into(
+                histogram=hist, src=inter_src, mask=inter_mask, stream=stream
+            )
+
+    return run_fake
+
+
+def _histogram_memory_traffic(
+    state, image_bytes, mask_bytes, hist_bytes, use_mask, planar
+):
+    if planar:
+        state.add_global_memory_reads(
+            2 * image_bytes + (2 * mask_bytes if use_mask else 0)
+        )
+        state.add_global_memory_writes(
+            image_bytes + (mask_bytes if use_mask else 0) + hist_bytes
+        )
+    else:
+        state.add_global_memory_reads(image_bytes + (mask_bytes if use_mask else 0))
+        state.add_global_memory_writes(hist_bytes)
+
+
 def histogram(state):
     """Histogram operator benchmark matching C++ BenchHistogram.cpp"""
 
@@ -39,10 +99,7 @@ def histogram(state):
     dtype_str = state.get_string("InOutDataType")
     input_kind = get_input_kind(state.get_string("inputKind"))
     mask_mode = state.get_string("maskMode")
-    try:
-        layout = state.get_string("layout")
-    except (KeyError, RuntimeError):
-        layout = "NHWC"
+    layout = get_layout(state)
 
     if input_kind == "VarShape":  # ImageBatchVarShape mode
         state.skip("ImageBatchVarShape not implemented for this benchmark")
@@ -70,16 +127,14 @@ def histogram(state):
     mask_bytes = N * H * W
     hist_bytes = N * num_bins * 4
     use_mask = mask_mode == "checkerboard"
-    if is_planar or is_fake_planar:
-        state.add_global_memory_reads(
-            2 * image_bytes + (2 * mask_bytes if use_mask else 0)
-        )
-        state.add_global_memory_writes(
-            image_bytes + (mask_bytes if use_mask else 0) + hist_bytes
-        )
-    else:
-        state.add_global_memory_reads(image_bytes + (mask_bytes if use_mask else 0))
-        state.add_global_memory_writes(hist_bytes)
+    _histogram_memory_traffic(
+        state,
+        image_bytes,
+        mask_bytes,
+        hist_bytes,
+        use_mask,
+        is_planar or is_fake_planar,
+    )
 
     hist = create_tensor(
         (N, num_bins, 1), cvcuda.Type.S32, device_id, layout="HWC", fill_mode=0
@@ -87,38 +142,9 @@ def histogram(state):
     get_stream = create_stream_cache()
 
     if is_fake_planar:
-        src = create_tensor(
-            (N, 1, H, W), dtype_str, device_id, layout="NCHW", fill_mode="checkerboard"
+        return _fake_planar_histogram(
+            (N, H, W), dtype_str, device_id, use_mask, hist, get_stream
         )
-        inter_src = create_tensor(
-            (N, H, W, 1), dtype_str, device_id, layout="NHWC", fill_mode=0
-        )
-        mask = None
-        inter_mask = None
-        if use_mask:
-            mask = create_tensor(
-                (N, 1, H, W),
-                cvcuda.Type.U8,
-                device_id,
-                layout="NCHW",
-                fill_mode="checkerboard",
-            )
-            inter_mask = create_tensor(
-                (N, H, W, 1), cvcuda.Type.U8, device_id, layout="NHWC", fill_mode=0
-            )
-
-        def run_fake(launch):
-            stream = get_stream(launch)
-            cvcuda.reformat_into(inter_src, src, stream=stream)
-            if mask is None:
-                cvcuda.histogram_into(histogram=hist, src=inter_src, stream=stream)
-            else:
-                cvcuda.reformat_into(inter_mask, mask, stream=stream)
-                cvcuda.histogram_into(
-                    histogram=hist, src=inter_src, mask=inter_mask, stream=stream
-                )
-
-        return run_fake
 
     tensor_shape = (N, 1, H, W) if is_planar else (N, H, W, 1)
     src = create_tensor(

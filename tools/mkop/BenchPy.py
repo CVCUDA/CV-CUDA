@@ -40,7 +40,7 @@ from python_bench_utils import (  # noqa: E402
 )
 
 
-def __OPNAMELOW__(state):
+def benchmark_operator_template(state):
     """__OPNAMESPACE__ operator benchmark matching C++ Bench__OPNAME__.cpp"""
 
     N, H, W = parse_shape(state.get_string("shape"))
@@ -83,4 +83,4 @@ def __OPNAMELOW__(state):
 
 
 if __name__ == "__main__":
-    run_benchmark("__OPNAMELOW__", __OPNAMELOW__)
+    run_benchmark("__OPNAMELOW__", benchmark_operator_template)

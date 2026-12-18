@@ -77,7 +77,7 @@ Average Blur Operator Call
 .. literalinclude:: ../../../../samples/operators/averageblur.py
    :language: python
    :start-after: docs_tag: begin_averageblur
-   :end-before: docs_tag: end_averageblur
+   :end-before: End of the averageblur sample.
    :dedent:
 
 Key points:

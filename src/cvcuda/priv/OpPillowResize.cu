@@ -48,6 +48,7 @@
 #include <cstdint>
 #include <limits>
 #include <type_traits>
+#include <vector>
 
 namespace cuda = nvcv::cuda;
 namespace util = nvcv::util;
@@ -56,13 +57,119 @@ namespace {
 
 using work_type = float;
 
+// Fixed-point scale for the normalized-coefficient path: a 32-bit accumulator less 8 bits of
+// sample and 2 bits of headroom (Pillow's PRECISION_BITS).
+constexpr unsigned int kPrecisionBits     = 32 - 8 - 2;
+constexpr int          kPillowFP32MaxTaps = 32;
+
+template<class Value>
+constexpr Value PillowInitial = std::is_same_v<Value, int> ? 1 << (kPrecisionBits - 1) : 0;
+
+template<class Value>
+__host__ __device__ Value PillowAdd(Value first, Value second)
+{
+#if defined(__CUDA_ARCH__) && !defined(__aarch64__)
+    if constexpr (std::is_same_v<Value, double>)
+        return __dadd_rn(first, second);
+#endif
+    return first + second;
+}
+
+template<class Value>
+__host__ __device__ Value PillowMultiply(Value first, Value second)
+{
+#if defined(__CUDA_ARCH__) && !defined(__aarch64__)
+    if constexpr (std::is_same_v<Value, double>)
+        return __dmul_rn(first, second);
+#endif
+    return first * second;
+}
+
+template<class Sum, class Weight, class Pixel>
+__device__ Sum PillowAccumulate(Sum sum, Weight weight, Pixel pixel)
+{
+    if constexpr (std::is_same_v<cuda::BaseType<Sum>, float>)
+        return sum + weight * cuda::StaticCast<float>(pixel);
+    else if constexpr (std::is_floating_point_v<cuda::BaseType<Sum>>)
+    {
+        using Arithmetic  = cuda::BaseType<Sum>;
+        const auto values = cuda::StaticCast<Arithmetic>(pixel);
+#pragma unroll
+        for (int channel = 0; channel < cuda::NumElements<Sum>; ++channel)
+        {
+#if defined(__aarch64__)
+            cuda::GetElement(sum, channel)
+                = __fma_rn(weight, cuda::GetElement(values, channel), cuda::GetElement(sum, channel));
+#else
+            cuda::GetElement(sum, channel)
+                = __dadd_rn(cuda::GetElement(sum, channel), __dmul_rn(weight, cuda::GetElement(values, channel)));
+#endif
+        }
+        return sum;
+    }
+    else if constexpr (std::is_arithmetic_v<Sum>)
+        return sum + pixel * weight;
+    else
+        return sum + weight * cuda::StaticCast<cuda::BaseType<Sum>>(pixel);
+}
+
+template<class Output, class Input>
+__device__ Output PillowCast(Input value, bool roundUp = false)
+{
+    if constexpr (std::is_same_v<cuda::BaseType<Input>, int> && std::is_same_v<cuda::BaseType<Output>, unsigned char>)
+    {
+        Output result;
+#pragma unroll
+        for (int channel = 0; channel < cuda::NumElements<Output>; ++channel)
+            cuda::GetElement(result, channel)
+                = cuda::SaturateCast<unsigned char>(cuda::GetElement(value, channel) >> kPrecisionBits);
+        return result;
+    }
+    else if constexpr (
+        std::is_same_v<
+            cuda::BaseType<Input>,
+            double> || (std::is_same_v<cuda::BaseType<Input>, float> && std::is_same_v<cuda::BaseType<Output>, std::uint16_t>))
+    {
+        Output result;
+#pragma unroll
+        for (int channel = 0; channel < cuda::NumElements<Output>; ++channel)
+        {
+            using Arithmetic        = cuda::BaseType<Input>;
+            const Arithmetic sample = cuda::GetElement(value, channel);
+            using Scalar            = cuda::BaseType<Output>;
+            if constexpr (std::is_same_v<Scalar, float>)
+                cuda::GetElement(result, channel) = static_cast<float>(sample);
+            else if constexpr (std::is_same_v<Scalar, int>)
+                cuda::GetElement(result, channel) = __double2int_rz(sample >= 0 ? sample + 0.5 : sample - 0.5);
+            else
+                cuda::GetElement(result, channel) = static_cast<Scalar>(
+                    std::fmin(Arithmetic{65535}, std::fmax(Arithmetic{0}, std::floor(sample + Arithmetic{0.5}))));
+        }
+        return result;
+    }
+    else
+    {
+        if (!roundUp)
+            return cuda::SaturateCast<Output>(value);
+        Output result;
+#pragma unroll
+        for (int channel = 0; channel < cuda::NumElements<Output>; ++channel)
+            cuda::GetElement(result, channel)
+                = cuda::SaturateCast<cuda::BaseType<Output>>(std::round(cuda::GetElement(value, channel)));
+        return result;
+    }
+}
+
+template<class Pixel, class Sum>
+__device__ auto PillowIntermediate(Sum value)
+{
+    using Output = std::conditional_t<std::is_arithmetic_v<Sum>, Pixel, cuda::MakeType<Pixel, cuda::NumElements<Sum>>>;
+    return PillowCast<Output>(value);
+}
+
 // Launch geometry: 32x8 threads for the resize passes and 64x1 for the coefficient precompute.
 constexpr int    kBlock         = 32;
 constexpr size_t kShareMemLimit = 4096;
-
-// Fixed-point scale for the normalized-coefficient path: a 32-bit accumulator less 8 bits of
-// sample and 2 bits of headroom (Pillow's PRECISION_BITS).
-constexpr unsigned int kPrecisionBits = 32 - 8 - 2;
 
 // The intermediate buffer is read/written with up-to-16-byte vector loads/stores
 // (MakeType<T, 4>), which require natural alignment; the coefficient/bounds regions preceding it
@@ -84,9 +191,14 @@ constexpr float hamming_filter_support  = 1.f;
 constexpr float bicubic_filter_support  = 2.f;
 constexpr float lanczos_filter_support  = 3.f;
 
+template<class Precision = float, class Coefficient = Precision>
 class BilinearFilter
 {
 public:
+    using work_type        = Precision;
+    using coefficient_type = Coefficient;
+    template<class Value, class Weight = Value>
+    using Rebind = BilinearFilter<Value, Weight>;
     __host__ __device__ BilinearFilter()
         : _support(bilinear_filter_support){};
 
@@ -112,9 +224,14 @@ private:
     work_type _support;
 };
 
+template<class Precision = float, class Coefficient = Precision>
 class BoxFilter
 {
 public:
+    using work_type        = Precision;
+    using coefficient_type = Coefficient;
+    template<class Value, class Weight = Value>
+    using Rebind = BoxFilter<Value, Weight>;
     __host__ __device__ BoxFilter()
         : _support(box_filter_support){};
 
@@ -137,9 +254,14 @@ private:
     work_type _support;
 };
 
+template<class Precision = float, class Coefficient = Precision>
 class HammingFilter
 {
 public:
+    using work_type        = Precision;
+    using coefficient_type = Coefficient;
+    template<class Value, class Weight = Value>
+    using Rebind = HammingFilter<Value, Weight>;
     __host__ __device__ HammingFilter()
         : _support(hamming_filter_support){};
 
@@ -158,6 +280,8 @@ public:
             return 0.0;
         }
         x = x * kPi;
+        if constexpr (std::is_same_v<work_type, double>)
+            return PillowMultiply(sin(x) / x, PillowAdd(work_type{0.54f}, PillowMultiply(work_type{0.46f}, cos(x))));
         return sin(x) / x * (0.54f + 0.46f * cos(x));
     }
 
@@ -170,9 +294,14 @@ private:
     work_type _support;
 };
 
+template<class Precision = float, class Coefficient = Precision>
 class BicubicFilter
 {
 public:
+    using work_type        = Precision;
+    using coefficient_type = Coefficient;
+    template<class Value, class Weight = Value>
+    using Rebind = BicubicFilter<Value, Weight>;
     __host__ __device__ BicubicFilter()
         : _support(bicubic_filter_support){};
 
@@ -185,10 +314,21 @@ public:
         }
         if (x < 1.0)
         {
+            if constexpr (std::is_same_v<work_type, double>)
+                return PillowAdd(
+                    PillowMultiply(
+                        PillowMultiply(PillowAdd(PillowMultiply(work_type{a + 2.0}, x), work_type{-(a + 3.0)}), x), x),
+                    work_type{1});
             return ((a + 2.0) * x - (a + 3.0)) * x * x + 1;
         }
         if (x < 2.0)
         {
+            if constexpr (std::is_same_v<work_type, double>)
+                return PillowMultiply(
+                    PillowAdd(
+                        PillowMultiply(PillowAdd(PillowMultiply(PillowAdd(x, work_type{-5}), x), work_type{8}), x),
+                        work_type{-4}),
+                    work_type{a});
             return (((x - 5) * x + 8) * x - 4) * a;
         }
         return 0.0;
@@ -203,9 +343,14 @@ private:
     work_type _support;
 };
 
+template<class Precision = float, class Coefficient = Precision>
 class LanczosFilter
 {
 public:
+    using work_type        = Precision;
+    using coefficient_type = Coefficient;
+    template<class Value, class Weight = Value>
+    using Rebind = LanczosFilter<Value, Weight>;
     __host__ __device__ LanczosFilter()
         : _support(lanczos_filter_support){};
 
@@ -252,19 +397,19 @@ void DispatchFilter(NVCVInterpolationType interpolation, const Cb &cb)
     switch (interpolation)
     {
     case NVCV_INTERP_LINEAR:
-        cb(TypeTag<BilinearFilter>{});
+        cb(TypeTag<BilinearFilter<>>{});
         break;
     case NVCV_INTERP_CUBIC:
-        cb(TypeTag<BicubicFilter>{});
+        cb(TypeTag<BicubicFilter<>>{});
         break;
     case NVCV_INTERP_LANCZOS:
-        cb(TypeTag<LanczosFilter>{});
+        cb(TypeTag<LanczosFilter<>>{});
         break;
     case NVCV_INTERP_BOX:
-        cb(TypeTag<BoxFilter>{});
+        cb(TypeTag<BoxFilter<>>{});
         break;
     case NVCV_INTERP_HAMMING:
-        cb(TypeTag<HammingFilter>{});
+        cb(TypeTag<HammingFilter<>>{});
         break;
     default:
         throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT, "Unsupported interpolation method %d",
@@ -280,12 +425,14 @@ inline bool PillowResizeSupportsFusedDownscale()
 }
 
 // A pass stages its coefficients through shared memory only when the block's whole slice fits in
-// kShareMemLimit; otherwise it reads them from global memory and is launched with no dynamic shared
-// memory at all. Zeroes the size(s) in that case and reports which way the pass went. The two-size
+// kShareMemLimit (double the byte budget for double coefficient precompute); otherwise it reads them
+// from global memory with no dynamic shared memory. Zeroes the size(s) and reports which way the pass went. The two-size
 // overload is for the horizontal/vertical pair, which share one decision.
+template<class Coefficient = float>
 inline bool FitSharedMem(size_t &size)
 {
-    if (size <= kShareMemLimit)
+    constexpr size_t limit = std::is_same_v<Coefficient, double> ? 2 * kShareMemLimit : kShareMemLimit;
+    if (size <= limit)
         return true;
     size = 0;
     return false;
@@ -367,6 +514,14 @@ struct InterleavedPtr
                                      + (x * ch + c) * static_cast<int>(sizeof(T)));
     }
 
+    __host__ InterleavedPtr sliceRows(int64_t offset, int count) const
+    {
+        auto result = *this;
+        result.data = reinterpret_cast<T *>(reinterpret_cast<uintptr_t>(data) + offset * rowStride);
+        result.rows = count;
+        return result;
+    }
+
     // Every address this view produces is `data` plus a multiple of the strides, so the whole buffer
     // is safe for `align`-wide vector accesses iff the base and both strides are aligned.
     __host__ bool isAlignedTo(std::uintptr_t align) const
@@ -419,6 +574,14 @@ struct PlanarPtr
                                      + x * static_cast<int>(sizeof(T)));
     }
 
+    __host__ PlanarPtr sliceRows(int64_t offset, int count) const
+    {
+        auto result = *this;
+        result.data = reinterpret_cast<T *>(reinterpret_cast<uintptr_t>(data) + offset * rowStride);
+        result.rows = count;
+        return result;
+    }
+
     // See InterleavedPtr::isAlignedTo; the plane stride is the extra term here.
     __host__ bool isAlignedTo(std::uintptr_t align) const
     {
@@ -448,17 +611,24 @@ struct PlanarPtr
 // the math itself lives here once. Writes the resampling weights into `kk_out` (cooperatively
 // staged through shared memory when `use_share_mem`) and the [xmin, xmax) support bounds for
 // output index `xx` into `bounds_out`.
-template<class Filter>
-__device__ inline void PillowPrecomputeCoeffs(int xx, int local_id, int x_offset, int in_size, int in0, work_type scale,
-                                              work_type filterscale, work_type support, int out_size, int k_size,
+template<class Filter, class work_type = typename Filter::coefficient_type>
+__device__ inline void PillowPrecomputeCoeffs(int xx, int local_id, int x_offset, int in_size,
+                                              typename Filter::work_type in0, typename Filter::work_type scale,
+                                              typename Filter::work_type filterscale,
+                                              typename Filter::work_type support, int out_size, int k_size,
                                               Filter &filterp, int *bounds_out, work_type *kk_out, bool normalize_coeff,
                                               bool use_share_mem, unsigned int precision)
 {
-    work_type *kk = kk_out + x_offset * k_size;
+    using math_type           = typename Filter::work_type;
+    work_type *kk             = kk_out + x_offset * k_size;
+    math_type *cached_weights = nullptr;
     if (use_share_mem)
     {
-        extern __shared__ __align__(sizeof(work_type)) unsigned char smem_raw[];
-        kk = reinterpret_cast<work_type *>(smem_raw);
+        extern __shared__ __align__(16) unsigned char smem_raw[];
+        if constexpr (std::is_same_v<work_type, math_type>)
+            kk = reinterpret_cast<work_type *>(smem_raw);
+        else
+            cached_weights = reinterpret_cast<math_type *>(smem_raw);
     }
 
     if (xx < out_size)
@@ -466,12 +636,12 @@ __device__ inline void PillowPrecomputeCoeffs(int xx, int local_id, int x_offset
         int             x          = 0;
         int             xmin       = 0;
         int             xmax       = 0;
-        work_type       center     = 0;
-        work_type       ww         = 0;
-        work_type       ss         = 0;
-        const work_type half_pixel = 0.5;
+        math_type       center     = 0;
+        math_type       ww         = 0;
+        math_type       ss         = 0;
+        const math_type half_pixel = 0.5;
 
-        center = in0 + (xx + half_pixel) * scale;
+        center = PillowAdd<math_type>(in0, PillowMultiply<math_type>(xx + half_pixel, scale));
         ww     = 0.0;
         ss     = 1.0 / filterscale;
         // Round the value.
@@ -490,35 +660,82 @@ __device__ inline void PillowPrecomputeCoeffs(int xx, int local_id, int x_offset
         work_type *k = &kk[local_id * k_size];
         for (x = 0; x < xmax; ++x)
         {
-            work_type w = filterp.filter((x + xmin - center + half_pixel) * ss);
-            k[x]        = w;
-            ww += w;
+            math_type w = filterp.filter(PillowMultiply(x + xmin - center + half_pixel, ss));
+            if constexpr (!std::is_same_v<work_type, int> && std::is_same_v<work_type, math_type>)
+                k[x] = w;
+            else if (use_share_mem)
+                cached_weights[local_id * k_size + x] = w;
+            ww = PillowAdd(ww, w);
         }
         for (x = 0; x < xmax; ++x)
         {
-            if (std::fabs(ww) > 1e-5)
+            if constexpr (std::is_same_v<work_type, int>)
             {
-                k[x] /= ww;
+                math_type weight = use_share_mem ? cached_weights[local_id * k_size + x]
+                                                 : filterp.filter(PillowMultiply(x + xmin - center + half_pixel, ss));
+                if (ww != 0)
+                    weight /= ww;
+                work_type coefficient = static_cast<int>(PillowAdd(weight < 0 ? -half_pixel : half_pixel,
+                                                                   PillowMultiply(weight, math_type(1U << precision))));
+                if (use_share_mem)
+                    cached_weights[local_id * k_size + x] = coefficient;
+                else
+                    k[x] = coefficient;
             }
+            else if constexpr (std::is_floating_point_v<work_type> && !std::is_same_v<work_type, math_type>)
+            {
+                math_type weight = use_share_mem ? cached_weights[local_id * k_size + x]
+                                                 : filterp.filter(PillowMultiply(x + xmin - center + half_pixel, ss));
+                if (ww != 0)
+                    weight /= ww;
+                work_type coefficient = static_cast<work_type>(weight);
+                if (use_share_mem)
+                    cached_weights[local_id * k_size + x] = coefficient;
+                else
+                    k[x] = coefficient;
+            }
+            else if (std::is_same_v<math_type, double> ? ww != 0 : std::fabs(ww) > 1e-5)
+                k[x] /= ww;
         }
         // Remaining values should stay empty if they are used despite of xmax.
         for (; x < k_size; ++x)
         {
-            k[x] = .0f;
+            if constexpr (!std::is_same_v<work_type, math_type>)
+            {
+                if (use_share_mem)
+                    cached_weights[local_id * k_size + x] = 0;
+                else
+                    k[x] = 0;
+            }
+            else
+                k[x] = 0;
         }
-        if (normalize_coeff)
+        if (!std::is_same_v<work_type, int> && normalize_coeff)
         {
             for (int i = 0; i < k_size; i++)
             {
-                work_type val = k[i];
+                work_type val;
+                if constexpr (!std::is_same_v<work_type, math_type>)
+                    val = use_share_mem ? static_cast<work_type>(cached_weights[local_id * k_size + i]) : k[i];
+                else
+                    val = k[i];
                 if (val < 0)
                 {
-                    k[i] = static_cast<int>(-half_pixel + val * (1U << precision));
+                    val = static_cast<int>(-half_pixel + val * (1U << precision));
                 }
                 else
                 {
-                    k[i] = static_cast<int>(half_pixel + val * (1U << precision));
+                    val = static_cast<int>(half_pixel + val * (1U << precision));
                 }
+                if constexpr (!std::is_same_v<work_type, math_type>)
+                {
+                    if (use_share_mem)
+                        cached_weights[local_id * k_size + i] = val;
+                    else
+                        k[i] = val;
+                }
+                else
+                    k[i] = val;
             }
         }
 
@@ -530,7 +747,10 @@ __device__ inline void PillowPrecomputeCoeffs(int xx, int local_id, int x_offset
         __syncthreads();
         for (int i = local_id; i < (out_size - x_offset) * k_size && i < blockDim.x * k_size; i += blockDim.x)
         {
-            kk_out[x_offset * k_size + i] = kk[i];
+            if constexpr (!std::is_same_v<work_type, math_type>)
+                kk_out[x_offset * k_size + i] = static_cast<work_type>(cached_weights[i]);
+            else
+                kk_out[x_offset * k_size + i] = kk[i];
         }
     }
 }
@@ -540,6 +760,7 @@ __device__ inline void PillowPrecomputeCoeffs(int xx, int local_id, int x_offset
 // returns the thread block's slice of the global table directly. `block_extent` is the block dimension
 // spanning the staged axis (blockDim.x for the horizontal pass, blockDim.y for the vertical pass).
 // Shared by the horizontal/vertical resize passes across the tensor, var-shape, and planar paths.
+template<class work_type>
 inline __device__ work_type *PillowStageCoeffs(work_type *kk_global, work_type *smem, int offset, int ksize,
                                                int out_extent, int block_extent, bool use_share_mem)
 {
@@ -560,8 +781,9 @@ inline __device__ work_type *PillowStageCoeffs(work_type *kk_global, work_type *
 // Tensor kernels
 // ---------------------------------------------------------------------------------------------
 
-template<class Filter>
-__global__ void PrecomputeCoeffs(int in_size, int in0, work_type scale, work_type filterscale, work_type support,
+template<class Filter, class work_type = typename Filter::coefficient_type>
+__global__ void PrecomputeCoeffs(int in_size, typename Filter::work_type in0, typename Filter::work_type scale,
+                                 typename Filter::work_type filterscale, typename Filter::work_type support,
                                  int out_size, int k_size, Filter filterp, int *bounds_out, work_type *kk_out,
                                  bool normalize_coeff, bool use_share_mem)
 {
@@ -587,7 +809,8 @@ __global__ void PrecomputeCoeffs(int in_size, int in0, work_type scale, work_typ
 // bandwidth. NC == 0 selects the original scalar channel loop, used for the planar (NCHW) layout where
 // the channels live in separate planes and are not contiguous.
 // OPT amortizes coefficient/bounds setup across adjacent outputs without changing each tap sum.
-template<int NC, class T, class Filter, class SrcPtr2d, class DstPtr2d, int OPT = 1>
+template<int NC, class T, class Filter, class SrcPtr2d, class DstPtr2d, int OPT = 1,
+         class work_type = typename Filter::coefficient_type>
 __global__ void horizontal_pass(const SrcPtr2d src, DstPtr2d dst, NVCVRectI roi, Filter &filterp, int h_ksize,
                                 int v_ksize, int *h_bounds, work_type *h_kk, int *v_bounds, work_type *v_kk,
                                 work_type init_buffer, bool round_up, bool use_share_mem)
@@ -599,7 +822,7 @@ __global__ void horizontal_pass(const SrcPtr2d src, DstPtr2d dst, NVCVRectI roi,
     const int batch_idx  = blockIdx.z;
     int       out_height = dst.rows, out_width = dst.cols;
 
-    extern __shared__ __align__(sizeof(work_type)) unsigned char kk_smem_h[];
+    extern __shared__ __align__(16) unsigned char kk_smem_h[];
     work_type *h_k_tmp = PillowStageCoeffs(h_kk, reinterpret_cast<work_type *>(kk_smem_h), x_offset, h_ksize, out_width,
                                            blockDim.x * OPT, use_share_mem);
 
@@ -627,10 +850,10 @@ __global__ void horizontal_pass(const SrcPtr2d src, DstPtr2d dst, NVCVRectI roi,
                 using accum_t = cuda::MakeType<work_type, NC>;
 
                 const std::byte *p    = reinterpret_cast<const std::byte *>(src.ptr(batch_idx, dst_y, xmin, 0));
-                accum_t          h_ss = cuda::SetAll<accum_t>(work_type{0});
+                accum_t          h_ss = cuda::SetAll<accum_t>(PillowInitial<work_type>);
                 for (int x = 0; x < xmax; ++x)
                 {
-                    h_ss = h_ss + h_k[x] * cuda::StaticCast<work_type>(*reinterpret_cast<const vec_t *>(p));
+                    h_ss = PillowAccumulate(h_ss, h_k[x], *reinterpret_cast<const vec_t *>(p));
                     p += sizeof(vec_t);
                 }
 
@@ -641,28 +864,27 @@ __global__ void horizontal_pass(const SrcPtr2d src, DstPtr2d dst, NVCVRectI roi,
                     // exactness with the scalar path; cuda::round has no half-away mode.
                     work_type *acc = reinterpret_cast<work_type *>(&h_ss);
 #pragma unroll
-                    for (int c = 0; c < NC; ++c)
-                        reinterpret_cast<T *>(out)[c] = cuda::SaturateCast<T>(std::round(acc[c]));
+                    for (int c = 0; c < NC; ++c) reinterpret_cast<T *>(out)[c] = PillowCast<T>(acc[c], true);
                 }
                 else
                 {
-                    *out = cuda::SaturateCast<vec_t>(h_ss);
+                    *out = PillowCast<vec_t>(h_ss);
                 }
             }
             else
             {
                 for (int c = 0; c < src.ch; ++c)
                 {
-                    work_type h_ss = 0.0;
+                    work_type h_ss = PillowInitial<work_type>;
                     for (int x = 0; x < xmax; ++x)
                     {
-                        h_ss = h_ss + *src.ptr(batch_idx, dst_y, x + xmin, c) * h_k[x];
+                        h_ss = PillowAccumulate(h_ss, h_k[x], *src.ptr(batch_idx, dst_y, x + xmin, c));
                     }
 
                     if (round_up)
-                        *dst.ptr(batch_idx, dst_y, dst_x, c) = cuda::SaturateCast<T>(std::round(h_ss));
+                        *dst.ptr(batch_idx, dst_y, dst_x, c) = PillowCast<T>(h_ss, true);
                     else
-                        *dst.ptr(batch_idx, dst_y, dst_x, c) = cuda::SaturateCast<T>(h_ss);
+                        *dst.ptr(batch_idx, dst_y, dst_x, c) = PillowCast<T>(h_ss);
                 }
             }
         }
@@ -675,7 +897,8 @@ __global__ void horizontal_pass(const SrcPtr2d src, DstPtr2d dst, NVCVRectI roi,
 // the fma count and the ascending per-output tap order identical to horizontal_pass (bit-exact);
 // only the load count drops. The launch site doubles the block's output span for the staged
 // coefficients.
-template<int NC, class T, class Filter, class SrcPtr2d, class DstPtr2d>
+template<int NC, class T, class Filter, class SrcPtr2d, class DstPtr2d,
+         class work_type = typename Filter::coefficient_type>
 __global__ void horizontal_pass_paired(const SrcPtr2d src, DstPtr2d dst, NVCVRectI roi, Filter &filterp, int h_ksize,
                                        int v_ksize, int *h_bounds, work_type *h_kk, int *v_bounds, work_type *v_kk,
                                        work_type init_buffer, bool round_up, bool use_share_mem)
@@ -688,7 +911,7 @@ __global__ void horizontal_pass_paired(const SrcPtr2d src, DstPtr2d dst, NVCVRec
     const int batch_idx  = blockIdx.z;
     int       out_height = dst.rows, out_width = dst.cols;
 
-    extern __shared__ __align__(sizeof(work_type)) unsigned char kk_smem_hq[];
+    extern __shared__ __align__(16) unsigned char kk_smem_hq[];
     work_type *h_k_tmp = PillowStageCoeffs(h_kk, reinterpret_cast<work_type *>(kk_smem_hq), x_offset, h_ksize,
                                            out_width, blockDim.x * 2, use_share_mem);
 
@@ -711,32 +934,28 @@ __global__ void horizontal_pass_paired(const SrcPtr2d src, DstPtr2d dst, NVCVRec
 
         const int end1 = xmin1 + xmax1;
 
-        accum_t s0 = cuda::SetAll<accum_t>(work_type{0});
-        accum_t s1 = cuda::SetAll<accum_t>(work_type{0});
+        accum_t s0 = cuda::SetAll<accum_t>(PillowInitial<work_type>);
+        accum_t s1 = cuda::SetAll<accum_t>(PillowInitial<work_type>);
 
         const std::byte *base   = reinterpret_cast<const std::byte *>(src.ptr(batch_idx, dst_y, 0, 0));
         const int        preEnd = min(xmin1, end0);
         for (int x = xmin0; x < preEnd; ++x)
         {
-            s0 = s0
-               + k0[x - xmin0]
-                     * cuda::StaticCast<work_type>(
-                         *reinterpret_cast<const vec_t *>(base + static_cast<size_t>(x) * sizeof(vec_t)));
+            s0 = PillowAccumulate(s0, k0[x - xmin0],
+                                  *reinterpret_cast<const vec_t *>(base + static_cast<size_t>(x) * sizeof(vec_t)));
         }
         for (int x = xmin1; x < end0; ++x)
         {
             const accum_t px = cuda::StaticCast<work_type>(
                 *reinterpret_cast<const vec_t *>(base + static_cast<size_t>(x) * sizeof(vec_t)));
-            s0 = s0 + k0[x - xmin0] * px;
-            s1 = s1 + k1[x - xmin1] * px;
+            s0 = PillowAccumulate(s0, k0[x - xmin0], px);
+            s1 = PillowAccumulate(s1, k1[x - xmin1], px);
         }
         const int sufBegin = max(xmin1, end0);
         for (int x = sufBegin; x < end1; ++x)
         {
-            s1 = s1
-               + k1[x - xmin1]
-                     * cuda::StaticCast<work_type>(
-                         *reinterpret_cast<const vec_t *>(base + static_cast<size_t>(x) * sizeof(vec_t)));
+            s1 = PillowAccumulate(s1, k1[x - xmin1],
+                                  *reinterpret_cast<const vec_t *>(base + static_cast<size_t>(x) * sizeof(vec_t)));
         }
 
         vec_t *out0 = reinterpret_cast<vec_t *>(dst.ptr(batch_idx, dst_y, pair0, 0));
@@ -744,11 +963,11 @@ __global__ void horizontal_pass_paired(const SrcPtr2d src, DstPtr2d dst, NVCVRec
         {
             work_type *acc0 = reinterpret_cast<work_type *>(&s0);
 #pragma unroll
-            for (int c = 0; c < NC; ++c) reinterpret_cast<T *>(out0)[c] = cuda::SaturateCast<T>(std::round(acc0[c]));
+            for (int c = 0; c < NC; ++c) reinterpret_cast<T *>(out0)[c] = PillowCast<T>(acc0[c], true);
         }
         else
         {
-            *out0 = cuda::SaturateCast<vec_t>(s0);
+            *out0 = PillowCast<vec_t>(s0);
         }
         if (has1)
         {
@@ -757,18 +976,18 @@ __global__ void horizontal_pass_paired(const SrcPtr2d src, DstPtr2d dst, NVCVRec
             {
                 work_type *acc1 = reinterpret_cast<work_type *>(&s1);
 #pragma unroll
-                for (int c = 0; c < NC; ++c)
-                    reinterpret_cast<T *>(out1)[c] = cuda::SaturateCast<T>(std::round(acc1[c]));
+                for (int c = 0; c < NC; ++c) reinterpret_cast<T *>(out1)[c] = PillowCast<T>(acc1[c], true);
             }
             else
             {
-                *out1 = cuda::SaturateCast<vec_t>(s1);
+                *out1 = PillowCast<vec_t>(s1);
             }
         }
     }
 }
 
-template<int PC, class T, class Filter, class SrcPtr2d, class DstPtr2d, int OPT = 1, bool PACKED_TAPS = false>
+template<int PC, class T, class Filter, class SrcPtr2d, class DstPtr2d, int OPT = 1, bool PACKED_TAPS = false,
+         class work_type = typename Filter::coefficient_type>
 __global__ void horizontal_pass_planar_channels(const SrcPtr2d src, DstPtr2d dst, NVCVRectI roi, Filter &filterp,
                                                 int h_ksize, int v_ksize, int *h_bounds, work_type *h_kk, int *v_bounds,
                                                 work_type *v_kk, work_type init_buffer, bool round_up,
@@ -776,7 +995,10 @@ __global__ void horizontal_pass_planar_channels(const SrcPtr2d src, DstPtr2d dst
 {
     static_assert(
         !PACKED_TAPS
-        || (PC == 3 && std::is_same_v<T, unsigned char> && std::is_same_v<Filter, BicubicFilter> && OPT == 1));
+        || (PC == 3
+            && std::is_same_v<
+                T,
+                unsigned char> && std::is_same_v<Filter, BicubicFilter<typename Filter::work_type, work_type>> && OPT == 1));
     const int first_x    = OPT == 1 ? blockIdx.x * blockDim.x + threadIdx.x : 0;
     const int lane_base  = static_cast<int>(threadIdx.x);
     const int dst_y      = blockIdx.y * blockDim.y + threadIdx.y;
@@ -784,7 +1006,7 @@ __global__ void horizontal_pass_planar_channels(const SrcPtr2d src, DstPtr2d dst
     const int batch_idx  = blockIdx.z;
     int       out_height = dst.rows, out_width = dst.cols;
 
-    extern __shared__ __align__(sizeof(work_type)) unsigned char kk_smem_hp[];
+    extern __shared__ __align__(16) unsigned char kk_smem_hp[];
     work_type *h_k_tmp = PillowStageCoeffs(h_kk, reinterpret_cast<work_type *>(kk_smem_hp), x_offset, h_ksize,
                                            out_width, blockDim.x * OPT, use_share_mem);
 
@@ -806,7 +1028,7 @@ __global__ void horizontal_pass_planar_channels(const SrcPtr2d src, DstPtr2d dst
 
             work_type h_ss[PC];
 #pragma unroll
-            for (int c = 0; c < PC; ++c) h_ss[c] = 0.0;
+            for (int c = 0; c < PC; ++c) h_ss[c] = PillowInitial<work_type>;
 
             // Hoist the per-plane row pointers: the tap loop then advances plain pointers instead of
             // re-deriving the full (b, y, x, c) offset for every tap of every plane. Three byte planes
@@ -826,7 +1048,7 @@ __global__ void horizontal_pass_planar_channels(const SrcPtr2d src, DstPtr2d dst
                         const work_type weight = h_k[0];
 #pragma unroll
                         for (int channel = 0; channel < PC; ++channel)
-                            h_ss[channel] = h_ss[channel] + row[channel][0] * weight;
+                            h_ss[channel] = PillowAccumulate(h_ss[channel], weight, row[channel][0]);
                         tap = 1;
                     }
 #pragma unroll 2
@@ -842,10 +1064,9 @@ __global__ void horizontal_pass_planar_channels(const SrcPtr2d src, DstPtr2d dst
                             const work_type weight = h_k[tap + offset];
 #pragma unroll
                             for (int channel = 0; channel < PC; ++channel)
-                                h_ss[channel]
-                                    = h_ss[channel]
-                                    + __uint2float_rn(reinterpret_cast<const unsigned char *>(&values[channel])[offset])
-                                          * weight;
+                                h_ss[channel] = PillowAccumulate(
+                                    h_ss[channel], weight,
+                                    reinterpret_cast<const unsigned char *>(&values[channel])[offset]);
                         }
                     }
                     if (tap < xmax)
@@ -853,7 +1074,7 @@ __global__ void horizontal_pass_planar_channels(const SrcPtr2d src, DstPtr2d dst
                         const work_type weight = h_k[tap];
 #pragma unroll
                         for (int channel = 0; channel < PC; ++channel)
-                            h_ss[channel] = h_ss[channel] + row[channel][tap] * weight;
+                            h_ss[channel] = PillowAccumulate(h_ss[channel], weight, row[channel][tap]);
                     }
                 }
                 else
@@ -863,7 +1084,7 @@ __global__ void horizontal_pass_planar_channels(const SrcPtr2d src, DstPtr2d dst
                         const work_type weight = h_k[tap];
 #pragma unroll
                         for (int channel = 0; channel < PC; ++channel)
-                            h_ss[channel] = h_ss[channel] + row[channel][tap] * weight;
+                            h_ss[channel] = PillowAccumulate(h_ss[channel], weight, row[channel][tap]);
                     }
                 }
             }
@@ -875,7 +1096,7 @@ __global__ void horizontal_pass_planar_channels(const SrcPtr2d src, DstPtr2d dst
 #pragma unroll
                     for (int c = 0; c < PC; ++c)
                     {
-                        h_ss[c] = h_ss[c] + *src.ptr(batch_idx, dst_y, x + xmin, c) * k;
+                        h_ss[c] = PillowAccumulate(h_ss[c], k, *src.ptr(batch_idx, dst_y, x + xmin, c));
                     }
                 }
             }
@@ -884,15 +1105,16 @@ __global__ void horizontal_pass_planar_channels(const SrcPtr2d src, DstPtr2d dst
             for (int c = 0; c < PC; ++c)
             {
                 if (round_up)
-                    *dst.ptr(batch_idx, dst_y, dst_x, c) = cuda::SaturateCast<T>(std::round(h_ss[c]));
+                    *dst.ptr(batch_idx, dst_y, dst_x, c) = PillowCast<T>(h_ss[c], true);
                 else
-                    *dst.ptr(batch_idx, dst_y, dst_x, c) = cuda::SaturateCast<T>(h_ss[c]);
+                    *dst.ptr(batch_idx, dst_y, dst_x, c) = PillowCast<T>(h_ss[c]);
             }
         }
     }
 }
 
-template<int NC, class T, class Filter, class SrcPtr2d, class DstPtr2d>
+template<int NC, class T, class Filter, class SrcPtr2d, class DstPtr2d,
+         class work_type = typename Filter::coefficient_type>
 __global__ void vertical_pass(const SrcPtr2d src, DstPtr2d dst, NVCVRectI roi, Filter &filterp, int h_ksize,
                               int v_ksize, int *h_bounds, work_type *h_kk, int *v_bounds, work_type *v_kk,
                               work_type init_buffer, bool round_up, bool use_share_mem)
@@ -904,7 +1126,7 @@ __global__ void vertical_pass(const SrcPtr2d src, DstPtr2d dst, NVCVRectI roi, F
     const int batch_idx  = blockIdx.z;
     int       out_height = dst.rows, out_width = dst.cols;
 
-    extern __shared__ __align__(sizeof(work_type)) unsigned char kk_smem_v[];
+    extern __shared__ __align__(16) unsigned char kk_smem_v[];
     work_type *v_k_tmp = PillowStageCoeffs(v_kk, reinterpret_cast<work_type *>(kk_smem_v), y_offset, v_ksize,
                                            out_height, blockDim.y, use_share_mem);
 
@@ -926,7 +1148,7 @@ __global__ void vertical_pass(const SrcPtr2d src, DstPtr2d dst, NVCVRectI roi, F
             accum_t          ss = cuda::SetAll<accum_t>(init_buffer);
             for (int y = 0; y < ymax; ++y)
             {
-                ss = ss + v_k[y] * cuda::StaticCast<work_type>(*reinterpret_cast<const vec_t *>(p));
+                ss = PillowAccumulate(ss, v_k[y], *reinterpret_cast<const vec_t *>(p));
                 p += src.rowStride;
             }
 
@@ -935,11 +1157,11 @@ __global__ void vertical_pass(const SrcPtr2d src, DstPtr2d dst, NVCVRectI roi, F
             {
                 work_type *acc = reinterpret_cast<work_type *>(&ss);
 #pragma unroll
-                for (int c = 0; c < NC; ++c) reinterpret_cast<T *>(out)[c] = cuda::SaturateCast<T>(std::round(acc[c]));
+                for (int c = 0; c < NC; ++c) reinterpret_cast<T *>(out)[c] = PillowCast<T>(acc[c], true);
             }
             else
             {
-                *out = cuda::SaturateCast<vec_t>(ss);
+                *out = PillowCast<vec_t>(ss);
             }
         }
         else
@@ -949,13 +1171,13 @@ __global__ void vertical_pass(const SrcPtr2d src, DstPtr2d dst, NVCVRectI roi, F
                 work_type ss = init_buffer;
                 for (int y = 0; y < ymax; ++y)
                 {
-                    ss = ss + *src.ptr(batch_idx, y + ymin, dst_x, c) * v_k[y];
+                    ss = PillowAccumulate(ss, v_k[y], *src.ptr(batch_idx, y + ymin, dst_x, c));
                 }
 
                 if (round_up)
-                    *dst.ptr(batch_idx, dst_y, dst_x, c) = cuda::SaturateCast<T>(std::round(ss));
+                    *dst.ptr(batch_idx, dst_y, dst_x, c) = PillowCast<T>(ss, true);
                 else
-                    *dst.ptr(batch_idx, dst_y, dst_x, c) = cuda::SaturateCast<T>(ss);
+                    *dst.ptr(batch_idx, dst_y, dst_x, c) = PillowCast<T>(ss);
             }
         }
     }
@@ -976,7 +1198,7 @@ struct alignas(sizeof(T) * VEC) PillowSpan
 
 // Accumulates a flat span of VEC consecutive scalars that share one weight per tap. Used by the
 // vertical passes, where all cols*ch scalars of an output row share the same v_k.
-template<class T, int VEC>
+template<class T, int VEC, class work_type = float>
 struct PillowSpanAccum
 {
     using pack_type  = PillowSpan<T, VEC>;
@@ -996,7 +1218,7 @@ struct PillowSpanAccum
     inline __device__ void tap(work_type k, const pack_type &px)
     {
 #pragma unroll
-        for (int g = 0; g < kGroups; ++g) s[g] = s[g] + k * nvcv::cuda::StaticCast<work_type>(px.v[g]);
+        for (int g = 0; g < kGroups; ++g) s[g] = PillowAccumulate(s[g], k, px.v[g]);
     }
 
     inline __device__ void store(T *dst, bool round_up) const
@@ -1007,23 +1229,23 @@ struct PillowSpanAccum
             // exactness with the scalar path; cuda::round has no half-away mode.
             const work_type *acc = reinterpret_cast<const work_type *>(s);
 #pragma unroll
-            for (int i = 0; i < VEC; ++i) dst[i] = nvcv::cuda::SaturateCast<T>(std::round(acc[i]));
+            for (int i = 0; i < VEC; ++i) dst[i] = PillowCast<T>(acc[i], true);
         }
         else
         {
             pack_type out;
 #pragma unroll
-            for (int g = 0; g < kGroups; ++g) out.v[g] = nvcv::cuda::SaturateCast<group_type>(s[g]);
+            for (int g = 0; g < kGroups; ++g) out.v[g] = PillowCast<group_type>(s[g]);
             *reinterpret_cast<pack_type *>(dst) = out;
         }
     }
 };
 
-template<class T, int VEC>
-__device__ PillowSpanAccum<T, VEC> PillowVerticalSpan(const std::byte *p, int taps, int rowStride, const work_type *k,
-                                                      work_type seed)
+template<class T, int VEC, class work_type>
+__device__ PillowSpanAccum<T, VEC, work_type> PillowVerticalSpan(const std::byte *p, int taps, int rowStride,
+                                                                 const work_type *k, work_type seed)
 {
-    PillowSpanAccum<T, VEC> a;
+    PillowSpanAccum<T, VEC, work_type> a;
     a.init(seed);
     for (int y = 0; y < taps; ++y)
     {
@@ -1035,7 +1257,8 @@ __device__ PillowSpanAccum<T, VEC> PillowVerticalSpan(const std::byte *p, int ta
 
 // Vertical weights are shared across an output row. Each thread accumulates several adjacent
 // elements to amortize setup; vector-aligned rows use the span path and tails remain scalar.
-template<int VEC, class T, class Filter, class SrcPtr2d, class DstPtr2d>
+template<int VEC, class T, class Filter, class SrcPtr2d, class DstPtr2d,
+         class work_type = typename Filter::coefficient_type>
 __global__ void vertical_pass_vec(const SrcPtr2d src, DstPtr2d dst, NVCVRectI roi, Filter &filterp, int h_ksize,
                                   int v_ksize, int *h_bounds, work_type *h_kk, int *v_bounds, work_type *v_kk,
                                   work_type init_buffer, bool round_up, bool use_share_mem)
@@ -1048,7 +1271,7 @@ __global__ void vertical_pass_vec(const SrcPtr2d src, DstPtr2d dst, NVCVRectI ro
     const int out_height = dst.rows;
     const int row_elems  = dst.cols * dst.ch;
 
-    extern __shared__ __align__(sizeof(work_type)) unsigned char kk_smem_vv[];
+    extern __shared__ __align__(16) unsigned char kk_smem_vv[];
     work_type *v_k_tmp = PillowStageCoeffs(v_kk, reinterpret_cast<work_type *>(kk_smem_vv), y_offset, v_ksize,
                                            out_height, blockDim.y, use_share_mem);
 
@@ -1073,18 +1296,18 @@ __global__ void vertical_pass_vec(const SrcPtr2d src, DstPtr2d dst, NVCVRectI ro
                 accum_t ss = cuda::SetAll<accum_t>(init_buffer);
                 for (int y = 0; y < ymax; ++y)
                 {
-                    ss = ss + v_k[y] * cuda::StaticCast<work_type>(*reinterpret_cast<const vec_t *>(src_row));
+                    ss = PillowAccumulate(ss, v_k[y], *reinterpret_cast<const vec_t *>(src_row));
                     src_row += src.rowStride;
                 }
                 if (round_up)
                 {
                     work_type *acc = reinterpret_cast<work_type *>(&ss);
 #pragma unroll
-                    for (int i = 0; i < VEC; ++i) dst_row[i] = cuda::SaturateCast<T>(std::round(acc[i]));
+                    for (int i = 0; i < VEC; ++i) dst_row[i] = PillowCast<T>(acc[i], true);
                 }
                 else
                 {
-                    *reinterpret_cast<vec_t *>(dst_row) = cuda::SaturateCast<vec_t>(ss);
+                    *reinterpret_cast<vec_t *>(dst_row) = PillowCast<vec_t>(ss);
                 }
             }
             else
@@ -1100,10 +1323,10 @@ __global__ void vertical_pass_vec(const SrcPtr2d src, DstPtr2d dst, NVCVRectI ro
                 work_type        ss = init_buffer;
                 for (int y = 0; y < ymax; ++y)
                 {
-                    ss = ss + *reinterpret_cast<const T *>(p) * v_k[y];
+                    ss = PillowAccumulate(ss, v_k[y], *reinterpret_cast<const T *>(p));
                     p += src.rowStride;
                 }
-                dst_row[i] = round_up ? cuda::SaturateCast<T>(std::round(ss)) : cuda::SaturateCast<T>(ss);
+                dst_row[i] = round_up ? PillowCast<T>(ss, true) : PillowCast<T>(ss);
             }
         }
     }
@@ -1113,7 +1336,9 @@ __global__ void vertical_pass_vec(const SrcPtr2d src, DstPtr2d dst, NVCVRectI ro
 // Quantize each horizontal result before the vertical blend, as the intermediate buffer does.
 inline __device__ uchar3 PillowLinear2xBlend(uchar3 a, uchar3 b, float ka)
 {
-    return cuda::SaturateCast<uchar3>(ka * cuda::StaticCast<float>(a) + (1.0f - ka) * cuda::StaticCast<float>(b));
+    const int  firstWeight = static_cast<int>(ka * 4);
+    const auto sum         = firstWeight * cuda::StaticCast<int>(a) + (4 - firstWeight) * cuda::StaticCast<int>(b) + 2;
+    return cuda::StaticCast<unsigned char>(sum >> 2);
 }
 
 inline __device__ uchar3 PillowLinear2xHorizontal(const uchar3 *row, int x, int width, bool odd)
@@ -1179,7 +1404,8 @@ __global__ void fused_pass_linear_2x(InterleavedPtr<unsigned char> src, Interlea
 // register, eliminating its full-frame DRAM round-trip -- the dominant cost at high resolution, where
 // both passes sit at the DRAM ridge. FLOAT ONLY: an integer intermediate is quantized between passes
 // (Pillow semantics), so fusing it would change results; that path keeps the separable kernels.
-template<int NC, class T, class Filter, class SrcPtr2d, class DstPtr2d>
+template<int NC, class T, class Filter, class SrcPtr2d, class DstPtr2d,
+         class work_type = typename Filter::coefficient_type>
 __global__ void fused_pass(const SrcPtr2d src, DstPtr2d dst, NVCVRectI roi, Filter &filterp, int h_ksize, int v_ksize,
                            int *h_bounds, work_type *h_kk, int *v_bounds, work_type *v_kk, work_type init_buffer,
                            bool round_up, bool use_share_mem)
@@ -1210,13 +1436,13 @@ __global__ void fused_pass(const SrcPtr2d src, DstPtr2d dst, NVCVRectI roi, Filt
     {
         // inner == the intermediate value at (ymin + y, dst_x): identical taps, identical order.
         const std::byte *p     = reinterpret_cast<const std::byte *>(src.ptr(batch_idx, ymin + y, xmin, 0));
-        accum_t          inner = cuda::SetAll<accum_t>(work_type{0});
+        accum_t          inner = cuda::SetAll<accum_t>(PillowInitial<work_type>);
         for (int x = 0; x < xmax; ++x)
         {
-            inner = inner + h_k[x] * cuda::StaticCast<work_type>(*reinterpret_cast<const vec_t *>(p));
+            inner = PillowAccumulate(inner, h_k[x], *reinterpret_cast<const vec_t *>(p));
             p += sizeof(vec_t);
         }
-        ss = ss + v_k[y] * inner;
+        ss = PillowAccumulate(ss, v_k[y], PillowIntermediate<T>(inner));
     }
 
     vec_t *out = reinterpret_cast<vec_t *>(dst.ptr(batch_idx, dst_y, dst_x, 0));
@@ -1224,11 +1450,11 @@ __global__ void fused_pass(const SrcPtr2d src, DstPtr2d dst, NVCVRectI roi, Filt
     {
         work_type *acc = reinterpret_cast<work_type *>(&ss);
 #pragma unroll
-        for (int c = 0; c < NC; ++c) reinterpret_cast<T *>(out)[c] = cuda::SaturateCast<T>(std::round(acc[c]));
+        for (int c = 0; c < NC; ++c) reinterpret_cast<T *>(out)[c] = PillowCast<T>(acc[c], true);
     }
     else
     {
-        *out = cuda::SaturateCast<vec_t>(ss);
+        *out = PillowCast<vec_t>(ss);
     }
 }
 
@@ -1257,7 +1483,8 @@ __global__ void fused_pass(const SrcPtr2d src, DstPtr2d dst, NVCVRectI roi, Filt
 #    define CVCUDA_FUSED_PLANAR_BOUNDS
 #endif
 
-template<int PC, class T, class Filter, class SrcPtr2d, class DstPtr2d>
+template<int PC, class T, class Filter, class SrcPtr2d, class DstPtr2d,
+         class work_type = typename Filter::coefficient_type>
 __device__ void fused_planar_body(const SrcPtr2d src, DstPtr2d dst, NVCVRectI roi, Filter &filterp, int h_ksize,
                                   int v_ksize, int *h_bounds, work_type *h_kk, int *v_bounds, work_type *v_kk,
                                   work_type init_buffer, bool round_up, bool use_share_mem)
@@ -1292,25 +1519,25 @@ __device__ void fused_planar_body(const SrcPtr2d src, DstPtr2d dst, NVCVRectI ro
 
         work_type inner[PC];
 #pragma unroll
-        for (int c = 0; c < PC; ++c) inner[c] = work_type{0};
+        for (int c = 0; c < PC; ++c) inner[c] = PillowInitial<work_type>;
         for (int x = 0; x < xmax; ++x)
         {
             const work_type k = h_k[x];
 #pragma unroll
-            for (int c = 0; c < PC; ++c) inner[c] = inner[c] + row[c][x] * k;
+            for (int c = 0; c < PC; ++c) inner[c] = PillowAccumulate(inner[c], k, row[c][x]);
         }
         const work_type vk = v_k[y];
 #pragma unroll
-        for (int c = 0; c < PC; ++c) ss[c] = ss[c] + vk * inner[c];
+        for (int c = 0; c < PC; ++c) ss[c] = PillowAccumulate(ss[c], vk, PillowIntermediate<T>(inner[c]));
     }
 
 #pragma unroll
     for (int c = 0; c < PC; ++c)
     {
         if (round_up)
-            *dst.ptr(batch_idx, dst_y, dst_x, c) = cuda::SaturateCast<T>(std::round(ss[c]));
+            *dst.ptr(batch_idx, dst_y, dst_x, c) = PillowCast<T>(ss[c], true);
         else
-            *dst.ptr(batch_idx, dst_y, dst_x, c) = cuda::SaturateCast<T>(ss[c]);
+            *dst.ptr(batch_idx, dst_y, dst_x, c) = PillowCast<T>(ss[c]);
     }
 }
 
@@ -1326,7 +1553,8 @@ __device__ void fused_planar_body(const SrcPtr2d src, DstPtr2d dst, NVCVRectI ro
 // Measured on A100 against the pre-migration baseline, both CUDA majors and both language drivers:
 // the bound is worth -7.0 to -8.2% on the expand-linear float4 rows and +21.4 to +22.7% on the
 // contract-linear ones. Splitting keeps the first and gives back the second.
-template<int PC, class T, class Filter, class SrcPtr2d, class DstPtr2d>
+template<int PC, class T, class Filter, class SrcPtr2d, class DstPtr2d,
+         class work_type = typename Filter::coefficient_type>
 CVCUDA_FUSED_PLANAR_BOUNDS __global__ void fused_pass_planar_upscale(const SrcPtr2d src, DstPtr2d dst, NVCVRectI roi,
                                                                      Filter &filterp, int h_ksize, int v_ksize,
                                                                      int *h_bounds, work_type *h_kk, int *v_bounds,
@@ -1337,7 +1565,8 @@ CVCUDA_FUSED_PLANAR_BOUNDS __global__ void fused_pass_planar_upscale(const SrcPt
                              round_up, use_share_mem);
 }
 
-template<int PC, class T, class Filter, class SrcPtr2d, class DstPtr2d>
+template<int PC, class T, class Filter, class SrcPtr2d, class DstPtr2d,
+         class work_type = typename Filter::coefficient_type>
 __global__ void fused_pass_planar_downscale(const SrcPtr2d src, DstPtr2d dst, NVCVRectI roi, Filter &filterp,
                                             int h_ksize, int v_ksize, int *h_bounds, work_type *h_kk, int *v_bounds,
                                             work_type *v_kk, work_type init_buffer, bool round_up, bool use_share_mem)
@@ -1348,7 +1577,8 @@ __global__ void fused_pass_planar_downscale(const SrcPtr2d src, DstPtr2d dst, NV
 
 // Within each plane, adjacent columns share vertical weights and can reuse the span accumulator.
 // The launch verifies base, row, sample and plane alignment; partial spans remain scalar.
-template<int VEC, class T, class Filter, class SrcPtr2d, class DstPtr2d>
+template<int VEC, class T, class Filter, class SrcPtr2d, class DstPtr2d,
+         class work_type = typename Filter::coefficient_type>
 __global__ void vertical_pass_planar_vec(const SrcPtr2d src, DstPtr2d dst, NVCVRectI roi, Filter &filterp, int h_ksize,
                                          int v_ksize, int *h_bounds, work_type *h_kk, int *v_bounds, work_type *v_kk,
                                          work_type init_buffer, bool round_up, bool use_share_mem)
@@ -1360,7 +1590,7 @@ __global__ void vertical_pass_planar_vec(const SrcPtr2d src, DstPtr2d dst, NVCVR
     const int batch_idx  = blockIdx.z;
     int       out_height = dst.rows, out_width = dst.cols;
 
-    extern __shared__ __align__(sizeof(work_type)) unsigned char kk_smem_vp[];
+    extern __shared__ __align__(16) unsigned char kk_smem_vp[];
     work_type *v_k_tmp = PillowStageCoeffs(v_kk, reinterpret_cast<work_type *>(kk_smem_vp), y_offset, v_ksize,
                                            out_height, blockDim.y, use_share_mem);
 
@@ -1384,7 +1614,7 @@ __global__ void vertical_pass_planar_vec(const SrcPtr2d src, DstPtr2d dst, NVCVR
                     accum_t          ss = cuda::SetAll<accum_t>(init_buffer);
                     for (int y = 0; y < ymax; ++y)
                     {
-                        ss = ss + v_k[y] * cuda::StaticCast<work_type>(*reinterpret_cast<const vec_t *>(p));
+                        ss = PillowAccumulate(ss, v_k[y], *reinterpret_cast<const vec_t *>(p));
                         p += src.rowStride;
                     }
 
@@ -1393,12 +1623,11 @@ __global__ void vertical_pass_planar_vec(const SrcPtr2d src, DstPtr2d dst, NVCVR
                     {
                         work_type *acc = reinterpret_cast<work_type *>(&ss);
 #pragma unroll
-                        for (int i = 0; i < VEC; ++i)
-                            reinterpret_cast<T *>(out)[i] = cuda::SaturateCast<T>(std::round(acc[i]));
+                        for (int i = 0; i < VEC; ++i) reinterpret_cast<T *>(out)[i] = PillowCast<T>(acc[i], true);
                     }
                     else
                     {
-                        *out = cuda::SaturateCast<vec_t>(ss);
+                        *out = PillowCast<vec_t>(ss);
                     }
                 }
                 else
@@ -1416,13 +1645,13 @@ __global__ void vertical_pass_planar_vec(const SrcPtr2d src, DstPtr2d dst, NVCVR
                     work_type ss    = init_buffer;
                     for (int y = 0; y < ymax; ++y)
                     {
-                        ss = ss + *src.ptr(batch_idx, y + ymin, dst_x, c) * v_k[y];
+                        ss = PillowAccumulate(ss, v_k[y], *src.ptr(batch_idx, y + ymin, dst_x, c));
                     }
 
                     if (round_up)
-                        *dst.ptr(batch_idx, dst_y, dst_x, c) = cuda::SaturateCast<T>(std::round(ss));
+                        *dst.ptr(batch_idx, dst_y, dst_x, c) = PillowCast<T>(ss, true);
                     else
-                        *dst.ptr(batch_idx, dst_y, dst_x, c) = cuda::SaturateCast<T>(ss);
+                        *dst.ptr(batch_idx, dst_y, dst_x, c) = PillowCast<T>(ss);
                 }
             }
         }
@@ -1435,7 +1664,8 @@ __global__ void vertical_pass_planar_vec(const SrcPtr2d src, DstPtr2d dst, NVCVR
 // segment loops like horizontal_pass_paired). Per-output tap order and FMA sequence are identical
 // to vertical_pass_planar_vec (bit-exact); only the load/convert count drops. The launch site
 // doubles the per-block output-row span for the coefficient indexing.
-template<int VEC, class T, class Filter, class SrcPtr2d, class DstPtr2d>
+template<int VEC, class T, class Filter, class SrcPtr2d, class DstPtr2d,
+         class work_type = typename Filter::coefficient_type>
 __global__ void vertical_pass_planar_vec_paired(const SrcPtr2d src, DstPtr2d dst, NVCVRectI roi, Filter &filterp,
                                                 int h_ksize, int v_ksize, int *h_bounds, work_type *h_kk, int *v_bounds,
                                                 work_type *v_kk, work_type init_buffer, bool round_up,
@@ -1448,7 +1678,7 @@ __global__ void vertical_pass_planar_vec_paired(const SrcPtr2d src, DstPtr2d dst
     const int batch_idx  = blockIdx.z;
     int       out_height = dst.rows, out_width = dst.cols;
 
-    extern __shared__ __align__(sizeof(work_type)) unsigned char kk_smem_vpq[];
+    extern __shared__ __align__(16) unsigned char kk_smem_vpq[];
     work_type *v_k_tmp = PillowStageCoeffs(v_kk, reinterpret_cast<work_type *>(kk_smem_vpq), y_offset, v_ksize,
                                            out_height, blockDim.y * 2, use_share_mem);
 
@@ -1470,14 +1700,14 @@ __global__ void vertical_pass_planar_vec_paired(const SrcPtr2d src, DstPtr2d dst
         const int preEnd   = min(ymin1, end0);
         const int sufBegin = max(ymin1, end0);
 
-        using pack_t = typename PillowSpanAccum<T, VEC>::pack_type;
+        using pack_t = typename PillowSpanAccum<T, VEC, work_type>::pack_type;
 
         const bool full = (dst_x0 + VEC <= out_width);
         for (int c = 0; c < src.ch; ++c)
         {
             if (full)
             {
-                PillowSpanAccum<T, VEC> s0, s1;
+                PillowSpanAccum<T, VEC, work_type> s0, s1;
                 s0.init(init_buffer);
                 s1.init(init_buffer);
 
@@ -1517,24 +1747,24 @@ __global__ void vertical_pass_planar_vec_paired(const SrcPtr2d src, DstPtr2d dst
                     work_type ss    = init_buffer;
                     for (int y = 0; y < ymax0; ++y)
                     {
-                        ss = ss + *src.ptr(batch_idx, y + ymin0, dst_x, c) * k0[y];
+                        ss = PillowAccumulate(ss, k0[y], *src.ptr(batch_idx, y + ymin0, dst_x, c));
                     }
                     if (round_up)
-                        *dst.ptr(batch_idx, row0, dst_x, c) = cuda::SaturateCast<T>(std::round(ss));
+                        *dst.ptr(batch_idx, row0, dst_x, c) = PillowCast<T>(ss, true);
                     else
-                        *dst.ptr(batch_idx, row0, dst_x, c) = cuda::SaturateCast<T>(ss);
+                        *dst.ptr(batch_idx, row0, dst_x, c) = PillowCast<T>(ss);
 
                     if (has1)
                     {
                         work_type st = init_buffer;
                         for (int y = 0; y < ymax1; ++y)
                         {
-                            st = st + *src.ptr(batch_idx, y + ymin1, dst_x, c) * k1[y];
+                            st = PillowAccumulate(st, k1[y], *src.ptr(batch_idx, y + ymin1, dst_x, c));
                         }
                         if (round_up)
-                            *dst.ptr(batch_idx, row0 + 1, dst_x, c) = cuda::SaturateCast<T>(std::round(st));
+                            *dst.ptr(batch_idx, row0 + 1, dst_x, c) = PillowCast<T>(st, true);
                         else
-                            *dst.ptr(batch_idx, row0 + 1, dst_x, c) = cuda::SaturateCast<T>(st);
+                            *dst.ptr(batch_idx, row0 + 1, dst_x, c) = PillowCast<T>(st);
                     }
                 }
             }
@@ -1542,20 +1772,62 @@ __global__ void vertical_pass_planar_vec_paired(const SrcPtr2d src, DstPtr2d dst
     }
 }
 
-template<typename Filter, typename elem_type>
+inline bool PillowVerticalFirst(int inWidth, int inHeight, int outHeight)
+{
+    return static_cast<int64_t>(inHeight) > static_cast<int64_t>(inWidth) * 100 && outHeight < inHeight;
+}
+
+template<class Value, class Filter, class Source, class Destination>
+void PillowFilterRows(Source source, Destination destination, bool horizontal, int kernelSize, int *bounds,
+                      typename Filter::coefficient_type *coefficients, bool roundUp, cudaStream_t stream,
+                      int batches = 1)
+{
+    using Coefficient = typename Filter::coefficient_type;
+    Filter    filter;
+    NVCVRectI roi{0, 0, source.cols, source.rows};
+    dim3      block(kBlock, kBlock / 4);
+    size_t    shared    = (horizontal ? block.x : block.y) * kernelSize * sizeof(Coefficient);
+    bool      useShared = FitSharedMem<Coefficient>(shared);
+    for (int64_t offset = 0; offset < destination.rows; offset += 65535 * block.y)
+    {
+        int  rows   = std::min(int64_t(65535 * block.y), int64_t(destination.rows) - offset);
+        auto target = destination.sliceRows(offset, rows);
+        dim3 grid(util::DivUp(destination.cols, block.x), util::DivUp(rows, block.y), batches);
+        if (horizontal)
+            horizontal_pass<0, Value, Filter><<<grid, block, useShared ? shared : 0, stream>>>(
+                source.sliceRows(offset, rows), target, roi, filter, kernelSize, 0, bounds, coefficients, bounds,
+                coefficients, PillowInitial<Coefficient>, roundUp, useShared);
+        else
+            vertical_pass<0, Value, Filter><<<grid, block, useShared ? shared : 0, stream>>>(
+                source, target, roi, filter, 0, kernelSize, bounds + offset * 2, coefficients + offset * kernelSize,
+                bounds + offset * 2, coefficients + offset * kernelSize, PillowInitial<Coefficient>, roundUp,
+                useShared);
+        NVCV_CHECK_THROW(cudaGetLastError());
+    }
+}
+
+template<typename Filter, typename elem_type, class work_type = typename Filter::coefficient_type>
 void pillow_resize_v2(const nvcv::TensorDataAccessStridedImagePlanar &inData,
                       const nvcv::TensorDataAccessStridedImagePlanar &outData, void *gpu_workspace,
-                      bool normalize_coeff, work_type init_buffer, bool round_up, bool planar, cudaStream_t stream)
+                      bool normalize_coeff, typename Filter::coefficient_type init_buffer, bool round_up, bool planar,
+                      cudaStream_t stream, const double *box = nullptr, bool precompute = true)
 {
+    using math_type                = typename Filter::work_type;
     const int                 in_N = inData.numSamples(), in_C = inData.numChannels(), in_H = inData.numRows();
     InterleavedPtr<elem_type> src_ptr(inData);
     InterleavedPtr<elem_type> dst_ptr(outData);
     NVCVRectI                 roi = {0, 0, src_ptr.cols, src_ptr.rows};
     Filter                    filterp;
-    work_type                 h_scale = 0, v_scale = 0;
-    work_type                 h_filterscale = 0, v_filterscale = 0;
-    h_filterscale = h_scale = static_cast<work_type>(roi.width) / dst_ptr.cols;
-    v_filterscale = v_scale = static_cast<work_type>(roi.height) / dst_ptr.rows;
+    math_type                 h_scale = 0, v_scale = 0;
+    math_type                 h_filterscale = 0, v_filterscale = 0;
+    const math_type           left   = box ? box[0] : 0;
+    const math_type           top    = box ? box[1] : 0;
+    const math_type           right  = box ? box[2] : static_cast<float>(roi.width);
+    const math_type           bottom = box ? box[3] : static_cast<float>(roi.height);
+    h_filterscale                    = h_scale
+        = static_cast<float>(static_cast<float>(right) - static_cast<float>(left)) / math_type(dst_ptr.cols);
+    v_filterscale = v_scale
+        = static_cast<float>(static_cast<float>(bottom) - static_cast<float>(top)) / math_type(dst_ptr.rows);
 
     int out_width  = dst_ptr.cols;
     int out_height = dst_ptr.rows;
@@ -1570,12 +1842,24 @@ void pillow_resize_v2(const nvcv::TensorDataAccessStridedImagePlanar &inData,
     }
 
     // Determine support size (length of resampling filter).
-    work_type h_support = filterp.support() * h_filterscale;
-    work_type v_support = filterp.support() * v_filterscale;
+    math_type h_support = filterp.support() * h_filterscale;
+    math_type v_support = filterp.support() * v_filterscale;
 
     // Maximum number of coeffs.
     int h_k_size = static_cast<int>(ceil(h_support)) * 2 + 1;
     int v_k_size = static_cast<int>(ceil(v_support)) * 2 + 1;
+
+    if constexpr (std::is_same_v<math_type, double> && std::is_same_v<work_type, float>)
+    {
+        if (std::min(src_ptr.cols, h_k_size) > kPillowFP32MaxTaps
+            || std::min(src_ptr.rows, v_k_size) > kPillowFP32MaxTaps)
+        {
+            pillow_resize_v2<typename Filter::template Rebind<double>, elem_type>(
+                inData, outData, gpu_workspace, normalize_coeff, init_buffer, round_up, planar, stream, box,
+                precompute);
+            return;
+        }
+    }
 
     work_type     *h_kk     = (work_type *)((char *)gpu_workspace);
     work_type     *v_kk     = (work_type *)((char *)h_kk + dst_ptr.cols * h_k_size * sizeof(work_type));
@@ -1592,42 +1876,146 @@ void pillow_resize_v2(const nvcv::TensorDataAccessStridedImagePlanar &inData,
     dim3 h_coef_grid(util::DivUp(dst_ptr.cols, coef_block.x), 1, 1);
     dim3 v_coef_grid(util::DivUp(dst_ptr.rows, coef_block.x), 1, 1);
 
-    size_t h_sm_size = coef_block.x * (h_k_size * sizeof(work_type));
-    size_t v_sm_size = coef_block.x * (v_k_size * sizeof(work_type));
+    size_t h_sm_size = coef_block.x * (h_k_size * sizeof(math_type));
+    size_t v_sm_size = coef_block.x * (v_k_size * sizeof(math_type));
 
     size_t hv_sm_size1 = h_k_size * sizeof(work_type) * blockSize.x;
     size_t hv_sm_size2 = v_k_size * sizeof(work_type) * blockSize.y;
 
-    bool h_use_share_mem  = FitSharedMem(h_sm_size);
-    bool v_use_share_mem  = FitSharedMem(v_sm_size);
+    bool h_use_share_mem  = FitSharedMem<math_type>(h_sm_size);
+    bool v_use_share_mem  = FitSharedMem<math_type>(v_sm_size);
     bool hv_use_share_mem = FitSharedMem(hv_sm_size1, hv_sm_size2);
 
-    // compute horizental coef
-    PrecomputeCoeffs<Filter><<<h_coef_grid, coef_block, h_sm_size, stream>>>(
-        src_ptr.cols, roi.x, h_scale, h_filterscale, h_support, dst_ptr.cols, h_k_size, filterp, h_bounds, h_kk,
-        normalize_coeff, h_use_share_mem);
-    NVCV_CHECK_THROW(cudaGetLastError());
+    bool horizontal = out_width != src_ptr.cols || (box && (left != 0 || right != src_ptr.cols));
+    bool vertical   = out_height != src_ptr.rows || (box && (top != 0 || bottom != src_ptr.rows));
+    if (horizontal && precompute)
+    {
+        PrecomputeCoeffs<Filter><<<h_coef_grid, coef_block, h_sm_size, stream>>>(
+            src_ptr.cols, left, h_scale, h_filterscale, h_support, dst_ptr.cols, h_k_size, filterp, h_bounds, h_kk,
+            normalize_coeff, h_use_share_mem);
+        NVCV_CHECK_THROW(cudaGetLastError());
+    }
+    if (vertical && precompute)
+    {
+        PrecomputeCoeffs<Filter><<<v_coef_grid, coef_block, v_sm_size, stream>>>(
+            src_ptr.rows, top, v_scale, v_filterscale, v_support, dst_ptr.rows, v_k_size, filterp, v_bounds, v_kk,
+            normalize_coeff, v_use_share_mem);
+        NVCV_CHECK_THROW(cudaGetLastError());
+    }
+    if (!horizontal || !vertical)
+    {
+        auto storage = [](const auto &access)
+        {
+            uintptr_t begin = reinterpret_cast<uintptr_t>(access.sampleData(0));
+            uintptr_t bytes = (access.numSamples() - 1) * access.sampleStride()
+                            + (access.numChannels() - 1) * access.chStride()
+                            + (access.numRows() - 1) * access.rowStride() + (access.numCols() - 1) * access.colStride()
+                            + sizeof(elem_type);
+            return cvcuda::priv::PillowStorageRange{begin, begin + bytes};
+        };
+        bool disjoint = cvcuda::priv::PillowStorageRangesDisjoint(storage(inData), storage(outData));
+        auto copy     = [&](auto source, auto destination)
+        {
+            for (int sample = 0; sample < in_N; ++sample)
+                for (int channel = 0; channel < (planar ? in_C : 1); ++channel)
+                    NVCV_CHECK_THROW(cudaMemcpy2DAsync(destination.ptr(sample, 0, 0, channel), destination.rowStride,
+                                                       source.ptr(sample, 0, 0, channel), source.rowStride,
+                                                       size_t(out_width) * (planar ? 1 : in_C) * sizeof(elem_type),
+                                                       out_height, cudaMemcpyDeviceToDevice, stream));
+        };
+        auto resize = [&](auto source, auto destination)
+        {
+            if (horizontal || vertical)
+                PillowFilterRows<elem_type, Filter>(source, destination, horizontal, horizontal ? h_k_size : v_k_size,
+                                                    horizontal ? h_bounds : v_bounds, horizontal ? h_kk : v_kk,
+                                                    round_up, stream, in_N);
+            else
+                copy(source, destination);
+            if (!disjoint)
+            {
+                if (planar)
+                    copy(destination, PlanarPtr<elem_type>(outData));
+                else
+                    copy(destination, dst_ptr);
+            }
+        };
+        if (planar)
+            resize(PlanarPtr<elem_type>(inData),
+                   disjoint ? PlanarPtr<elem_type>(outData)
+                            : PlanarPtr<elem_type>(in_N, out_height, out_width, in_C, d_h_data));
+        else
+            resize(src_ptr,
+                   disjoint ? dst_ptr : InterleavedPtr<elem_type>(in_N, out_height, out_width, in_C, d_h_data));
+        return;
+    }
 
-    // compute vertical coef
-    PrecomputeCoeffs<Filter><<<v_coef_grid, coef_block, v_sm_size, stream>>>(
-        src_ptr.rows, roi.y, v_scale, v_filterscale, v_support, dst_ptr.rows, v_k_size, filterp, v_bounds, v_kk,
-        normalize_coeff, v_use_share_mem);
-    NVCV_CHECK_THROW(cudaGetLastError());
+    if (in_H > 65535 * 8 || out_height > 65535 * 8)
+    {
+        const bool verticalFirst
+            = std::is_same_v<math_type, double> && PillowVerticalFirst(src_ptr.cols, src_ptr.rows, out_height);
+        auto resize = [&](auto source, auto intermediate, auto destination)
+        {
+            PillowFilterRows<elem_type, Filter>(
+                source, intermediate, !verticalFirst, verticalFirst ? v_k_size : h_k_size,
+                verticalFirst ? v_bounds : h_bounds, verticalFirst ? v_kk : h_kk, round_up, stream, in_N);
+            PillowFilterRows<elem_type, Filter>(
+                intermediate, destination, verticalFirst, verticalFirst ? h_k_size : v_k_size,
+                verticalFirst ? h_bounds : v_bounds, verticalFirst ? h_kk : v_kk, round_up, stream, in_N);
+        };
+        int rows    = verticalFirst ? out_height : in_H;
+        int columns = verticalFirst ? src_ptr.cols : out_width;
+        if (planar)
+            resize(PlanarPtr<elem_type>(inData), PlanarPtr<elem_type>(in_N, rows, columns, in_C, d_h_data),
+                   PlanarPtr<elem_type>(outData));
+        else
+            resize(src_ptr, InterleavedPtr<elem_type>(in_N, rows, columns, in_C, d_h_data), dst_ptr);
+        return;
+    }
 
     // Horizontal then vertical separable pass. The intermediate buffer holds the horizontally-resized
     // image (out_width columns, source rows) in the SAME layout as the input so the channel loop and
     // grid (z = N) match. Interleaved uses InterleavedPtr; planar uses PlanarPtr, which keeps one
     // z-slice per sample and amortizes the per-pixel bounds/weight setup across the C planes.
+    if constexpr (std::is_same_v<math_type, double>)
+    {
+        if (PillowVerticalFirst(src_ptr.cols, src_ptr.rows, out_height))
+        {
+            auto resize = [&](auto source, auto intermediate, auto destination)
+            {
+                dim3 grid(util::DivUp(src_ptr.cols, blockSize.x), util::DivUp(out_height, blockSize.y), in_N);
+                vertical_pass<0, elem_type, Filter><<<grid, blockSize, hv_sm_size2, stream>>>(
+                    source, intermediate, roi, filterp, h_k_size, v_k_size, h_bounds, h_kk, v_bounds, v_kk, init_buffer,
+                    round_up, hv_use_share_mem);
+                NVCV_CHECK_THROW(cudaGetLastError());
+                horizontal_pass<0, elem_type, Filter><<<gridSizeV, blockSize, hv_sm_size1, stream>>>(
+                    intermediate, destination, roi, filterp, h_k_size, v_k_size, h_bounds, h_kk, v_bounds, v_kk,
+                    init_buffer, round_up, hv_use_share_mem);
+                NVCV_CHECK_THROW(cudaGetLastError());
+            };
+            if (planar)
+                resize(PlanarPtr<elem_type>(inData),
+                       PlanarPtr<elem_type>(in_N, out_height, src_ptr.cols, in_C, d_h_data),
+                       PlanarPtr<elem_type>(outData));
+            else
+                resize(src_ptr, InterleavedPtr<elem_type>(in_N, out_height, src_ptr.cols, in_C, d_h_data), dst_ptr);
+            return;
+        }
+    }
+
     auto launch = [&](auto nc_const, auto src_p, auto inter_p, auto dst_p)
     {
         constexpr int NC = decltype(nc_const)::value;
 
         // The fused byte path preserves intermediate quantization. Packed RGB stores require
         // four-byte-aligned destination rows; source uchar3 accesses need no extra alignment.
-        if constexpr (NC == 3 && std::is_same_v<elem_type, unsigned char> && std::is_same_v<Filter, BilinearFilter>)
+        if constexpr (
+            NC == 3
+            && std::is_same_v<
+                elem_type,
+                unsigned char> && std::is_same_v<Filter, BilinearFilter<typename Filter::work_type, work_type>>)
         {
             // Above this extent, float coefficient centers cannot represent the quarter-pixel positions.
-            if (src_ptr.cols <= (1 << 22) && src_ptr.rows <= (1 << 22) && out_width == 2 * src_ptr.cols
+            if (!box && src_ptr.cols <= (1 << 22) && src_ptr.rows <= (1 << 22) && out_width == 2 * src_ptr.cols
                 && out_height == 2 * src_ptr.rows && dst_p.isAlignedTo(alignof(uchar4)))
             {
                 (void)inter_p; // the intermediate buffer is unused on the fused path
@@ -1644,7 +2032,7 @@ void pillow_resize_v2(const nvcv::TensorDataAccessStridedImagePlanar &inData,
         // the architecture families selected by PillowResizeSupportsFusedDownscale. FLOAT only: an
         // integer intermediate is quantized between passes (Pillow semantics), and the byte rows are
         // issue-bound, not DRAM-bound -- the fused recompute measured 25-41% slower for uchar3.
-        constexpr bool can_fuse     = (NC > 0 && std::is_same_v<elem_type, float>);
+        constexpr bool can_fuse     = NC > 0 && std::is_same_v<elem_type, float> && std::is_same_v<work_type, float>;
         const bool     is_upscale   = h_scale < work_type(1) && v_scale < work_type(1);
         const bool     small_kernel = h_k_size <= kPillowResizeFuseMaxKSize && v_k_size <= kPillowResizeFuseMaxKSize;
         const bool     fuse_pass    = can_fuse && filterp.support() <= work_type(1)
@@ -1673,8 +2061,9 @@ void pillow_resize_v2(const nvcv::TensorDataAccessStridedImagePlanar &inData,
                     const size_t paired_sm  = 2 * hv_sm_size1;
                     const bool   paired_use = hv_use_share_mem && paired_sm <= kShareMemLimit;
                     const dim3   pairedBlock
-                        = std::is_same_v<elem_type,
-                                         unsigned char> && std::is_same_v<Filter, BicubicFilter> && paired_use
+                        = std::is_same_v<
+                              elem_type,
+                              unsigned char> && std::is_same_v<Filter, BicubicFilter<typename Filter::work_type, work_type>> && paired_use
                                && util::DivUp<int64_t>(out_width, kBlock) * util::DivUp<int64_t>(in_H, kBlock / 2)
                                       < util::DivUp<int64_t>(out_width, 2 * kBlock)
                                             * util::DivUp<int64_t>(in_H, kBlock / 4)
@@ -1839,7 +2228,11 @@ void pillow_resize_v2(const nvcv::TensorDataAccessStridedImagePlanar &inData,
         auto launchPlanarHorizontal = [&](auto pc_const)
         {
             constexpr int PC = decltype(pc_const)::value;
-            if constexpr (PC == 3 && std::is_same_v<elem_type, unsigned char> && std::is_same_v<Filter, BicubicFilter>)
+            if constexpr (
+                PC == 3
+                && std::is_same_v<
+                    elem_type,
+                    unsigned char> && std::is_same_v<Filter, BicubicFilter<typename Filter::work_type, work_type>>)
             {
                 if (h_scale > work_type(1) && v_scale > work_type(1) && src_p.isAlignedTo(alignof(uchar2)))
                 {
@@ -1978,9 +2371,10 @@ void pillow_resize_v2(const nvcv::TensorDataAccessStridedImagePlanar &inData,
 // Var-shape kernels
 // ---------------------------------------------------------------------------------------------
 
-template<class Filter>
-__global__ void PrecomputeCoeffsVarShape(int *in_size_batch, int *in0_batch, work_type *scale_batch,
-                                         work_type *filterscale_batch, work_type *support_batch, int *out_size_batch,
+template<class Filter, class work_type = typename Filter::coefficient_type>
+__global__ void PrecomputeCoeffsVarShape(int *in_size_batch, int *in0_batch, typename Filter::work_type *scale_batch,
+                                         typename Filter::work_type *filterscale_batch,
+                                         typename Filter::work_type *support_batch, int *out_size_batch,
                                          int *k_size_batch, Filter filterp, int *bounds_out_batch,
                                          int *bound_out_offset, work_type *kk_out_batch, int *kk_out_offset,
                                          bool normalize_coeff, bool use_share_mem)
@@ -1992,9 +2386,9 @@ __global__ void PrecomputeCoeffsVarShape(int *in_size_batch, int *in0_batch, wor
     const int  batch_idx   = blockIdx.z;
     int        in_size     = in_size_batch[batch_idx];
     int        in0         = in0_batch[batch_idx];
-    work_type  scale       = scale_batch[batch_idx];
-    work_type  filterscale = filterscale_batch[batch_idx];
-    work_type  support     = support_batch[batch_idx];
+    auto       scale       = scale_batch[batch_idx];
+    auto       filterscale = filterscale_batch[batch_idx];
+    auto       support     = support_batch[batch_idx];
     int        out_size    = out_size_batch[batch_idx];
     int        k_size      = k_size_batch[batch_idx];
     int       *bounds_out  = bounds_out_batch + bound_out_offset[batch_idx];
@@ -2004,7 +2398,7 @@ __global__ void PrecomputeCoeffsVarShape(int *in_size_batch, int *in0_batch, wor
                                    filterp, bounds_out, kk_out, normalize_coeff, use_share_mem, kPrecisionBits);
 }
 
-template<int NC, class T1, class T2, class Filter>
+template<int NC, class T1, class T2, class Filter, class work_type = typename Filter::coefficient_type>
 __global__ void horizontal_pass_var_shape(const cuda::ImageBatchVarShapeWrapNHWC<T1> src, InterleavedPtr<T2> dst,
                                           Filter &filterp, int *h_ksize_batch, int *out_cols_batch, int *v_ksize_batch,
                                           int *h_bounds_batch, int *h_bounds_offset, work_type *h_kk_batch,
@@ -2026,7 +2420,7 @@ __global__ void horizontal_pass_var_shape(const cuda::ImageBatchVarShapeWrapNHWC
     int out_height = dst.rows, out_width = out_cols_batch[batch_idx];
     int in_height = src.height(batch_idx);
 
-    extern __shared__ __align__(sizeof(work_type)) unsigned char kk_smem_h[];
+    extern __shared__ __align__(16) unsigned char kk_smem_h[];
     work_type *h_k_tmp = PillowStageCoeffs(h_kk, reinterpret_cast<work_type *>(kk_smem_h), x_offset, h_ksize, out_width,
                                            blockDim.x, use_share_mem);
 
@@ -2056,13 +2450,13 @@ __global__ void horizontal_pass_var_shape(const cuda::ImageBatchVarShapeWrapNHWC
                 = reinterpret_cast<std::uintptr_t>(src.ptr(batch_idx, 1, 0, 0)) - base; // row stride in bytes
             if (((base | step) & (alignof(vin_t) - 1)) == 0)
             {
-                accum_t h_ss = cuda::SetAll<accum_t>(work_type{0});
+                accum_t h_ss = cuda::SetAll<accum_t>(PillowInitial<work_type>);
                 if (dst_y < in_height)
                 {
                     const std::byte *p = reinterpret_cast<const std::byte *>(src.ptr(batch_idx, dst_y, xmin, 0));
                     for (int x = 0; x < xmax; ++x)
                     {
-                        h_ss = h_ss + h_k[x] * cuda::StaticCast<work_type>(*reinterpret_cast<const vin_t *>(p));
+                        h_ss = PillowAccumulate(h_ss, h_k[x], *reinterpret_cast<const vin_t *>(p));
                         p += sizeof(vin_t);
                     }
                 }
@@ -2071,12 +2465,11 @@ __global__ void horizontal_pass_var_shape(const cuda::ImageBatchVarShapeWrapNHWC
                 {
                     work_type *acc = reinterpret_cast<work_type *>(&h_ss);
 #pragma unroll
-                    for (int c = 0; c < NC; ++c)
-                        reinterpret_cast<T2 *>(out)[c] = cuda::SaturateCast<T2>(std::round(acc[c]));
+                    for (int c = 0; c < NC; ++c) reinterpret_cast<T2 *>(out)[c] = PillowCast<T2>(acc[c], true);
                 }
                 else
                 {
-                    *out = cuda::SaturateCast<vout_t>(h_ss);
+                    *out = PillowCast<vout_t>(h_ss);
                 }
                 did_vec = true;
             }
@@ -2085,20 +2478,20 @@ __global__ void horizontal_pass_var_shape(const cuda::ImageBatchVarShapeWrapNHWC
         {
             for (int c = 0; c < src.numChannels(); ++c)
             {
-                work_type h_ss = 0.0;
+                work_type h_ss = PillowInitial<work_type>;
                 if (dst_y < in_height)
                 {
                     const std::byte *p = reinterpret_cast<const std::byte *>(src.ptr(batch_idx, dst_y, xmin, c));
                     for (int x = 0; x < xmax; ++x)
                     {
-                        h_ss = h_ss + *reinterpret_cast<const T1 *>(p) * h_k[x];
+                        h_ss = PillowAccumulate(h_ss, h_k[x], *reinterpret_cast<const T1 *>(p));
                         p += src.numChannels() * sizeof(T1);
                     }
                 }
                 if (round_up)
-                    *dst.ptr(batch_idx, dst_y, dst_x, c) = cuda::SaturateCast<T2>(std::round(h_ss));
+                    *dst.ptr(batch_idx, dst_y, dst_x, c) = PillowCast<T2>(h_ss, true);
                 else
-                    *dst.ptr(batch_idx, dst_y, dst_x, c) = cuda::SaturateCast<T2>(h_ss);
+                    *dst.ptr(batch_idx, dst_y, dst_x, c) = PillowCast<T2>(h_ss);
             }
         }
     }
@@ -2109,7 +2502,7 @@ __global__ void horizontal_pass_var_shape(const cuda::ImageBatchVarShapeWrapNHWC
 // outputs with fma count and ascending per-output tap order identical to the per-pixel kernel.
 // The per-image input alignment is checked once (uniform across this block's image); unaligned
 // images take a per-output scalar channel loop.
-template<int NC, class T1, class T2, class Filter>
+template<int NC, class T1, class T2, class Filter, class work_type = typename Filter::coefficient_type>
 __global__ void horizontal_pass_var_shape_paired(const cuda::ImageBatchVarShapeWrapNHWC<T1> src, InterleavedPtr<T2> dst,
                                                  Filter &filterp, int *h_ksize_batch, int *out_cols_batch,
                                                  int *h_bounds_batch, int *h_bounds_offset, work_type *h_kk_batch,
@@ -2132,7 +2525,7 @@ __global__ void horizontal_pass_var_shape_paired(const cuda::ImageBatchVarShapeW
     int out_height = dst.rows, out_width = out_cols_batch[batch_idx];
     int in_height = src.height(batch_idx);
 
-    extern __shared__ __align__(sizeof(work_type)) unsigned char kk_smem_hp2[];
+    extern __shared__ __align__(16) unsigned char kk_smem_hp2[];
     work_type *h_k_tmp = PillowStageCoeffs(h_kk, reinterpret_cast<work_type *>(kk_smem_hp2), x_offset, h_ksize,
                                            out_width, blockDim.x * 2, use_share_mem);
 
@@ -2160,33 +2553,31 @@ __global__ void horizontal_pass_var_shape_paired(const cuda::ImageBatchVarShapeW
         const std::uintptr_t istep = reinterpret_cast<std::uintptr_t>(src.ptr(batch_idx, 1, 0, 0)) - ibase;
         if (((ibase | istep) & (alignof(vin_t) - 1)) == 0)
         {
-            accum_t s0 = cuda::SetAll<accum_t>(work_type{0});
-            accum_t s1 = cuda::SetAll<accum_t>(work_type{0});
+            accum_t s0 = cuda::SetAll<accum_t>(PillowInitial<work_type>);
+            accum_t s1 = cuda::SetAll<accum_t>(PillowInitial<work_type>);
             if (dst_y < in_height)
             {
                 const std::byte *base   = reinterpret_cast<const std::byte *>(src.ptr(batch_idx, dst_y, 0, 0));
                 const int        preEnd = min(xmin1, end0);
                 for (int x = xmin0; x < preEnd; ++x)
                 {
-                    s0 = s0
-                       + k0[x - xmin0]
-                             * cuda::StaticCast<work_type>(
-                                 *reinterpret_cast<const vin_t *>(base + static_cast<size_t>(x) * sizeof(vin_t)));
+                    s0 = PillowAccumulate(
+                        s0, k0[x - xmin0],
+                        *reinterpret_cast<const vin_t *>(base + static_cast<size_t>(x) * sizeof(vin_t)));
                 }
                 for (int x = xmin1; x < end0; ++x)
                 {
                     const accum_t px = cuda::StaticCast<work_type>(
                         *reinterpret_cast<const vin_t *>(base + static_cast<size_t>(x) * sizeof(vin_t)));
-                    s0 = s0 + k0[x - xmin0] * px;
-                    s1 = s1 + k1[x - xmin1] * px;
+                    s0 = PillowAccumulate(s0, k0[x - xmin0], px);
+                    s1 = PillowAccumulate(s1, k1[x - xmin1], px);
                 }
                 const int sufBegin = max(xmin1, end0);
                 for (int x = sufBegin; x < end1; ++x)
                 {
-                    s1 = s1
-                       + k1[x - xmin1]
-                             * cuda::StaticCast<work_type>(
-                                 *reinterpret_cast<const vin_t *>(base + static_cast<size_t>(x) * sizeof(vin_t)));
+                    s1 = PillowAccumulate(
+                        s1, k1[x - xmin1],
+                        *reinterpret_cast<const vin_t *>(base + static_cast<size_t>(x) * sizeof(vin_t)));
                 }
             }
             vout_t *out0 = reinterpret_cast<vout_t *>(dst.ptr(batch_idx, dst_y, pair0, 0));
@@ -2194,12 +2585,11 @@ __global__ void horizontal_pass_var_shape_paired(const cuda::ImageBatchVarShapeW
             {
                 work_type *acc0 = reinterpret_cast<work_type *>(&s0);
 #pragma unroll
-                for (int c = 0; c < NC; ++c)
-                    reinterpret_cast<T2 *>(out0)[c] = cuda::SaturateCast<T2>(std::round(acc0[c]));
+                for (int c = 0; c < NC; ++c) reinterpret_cast<T2 *>(out0)[c] = PillowCast<T2>(acc0[c], true);
             }
             else
             {
-                *out0 = cuda::SaturateCast<vout_t>(s0);
+                *out0 = PillowCast<vout_t>(s0);
             }
             if (has1)
             {
@@ -2208,12 +2598,11 @@ __global__ void horizontal_pass_var_shape_paired(const cuda::ImageBatchVarShapeW
                 {
                     work_type *acc1 = reinterpret_cast<work_type *>(&s1);
 #pragma unroll
-                    for (int c = 0; c < NC; ++c)
-                        reinterpret_cast<T2 *>(out1)[c] = cuda::SaturateCast<T2>(std::round(acc1[c]));
+                    for (int c = 0; c < NC; ++c) reinterpret_cast<T2 *>(out1)[c] = PillowCast<T2>(acc1[c], true);
                 }
                 else
                 {
-                    *out1 = cuda::SaturateCast<vout_t>(s1);
+                    *out1 = PillowCast<vout_t>(s1);
                 }
             }
         }
@@ -2227,27 +2616,27 @@ __global__ void horizontal_pass_var_shape_paired(const cuda::ImageBatchVarShapeW
                 work_type *hk    = o ? k1 : k0;
                 for (int c = 0; c < src.numChannels(); ++c)
                 {
-                    work_type h_ss = 0.0;
+                    work_type h_ss = PillowInitial<work_type>;
                     if (dst_y < in_height)
                     {
                         const std::byte *p = reinterpret_cast<const std::byte *>(src.ptr(batch_idx, dst_y, xmin, c));
                         for (int x = 0; x < xmax; ++x)
                         {
-                            h_ss = h_ss + *reinterpret_cast<const T1 *>(p) * hk[x];
+                            h_ss = PillowAccumulate(h_ss, hk[x], *reinterpret_cast<const T1 *>(p));
                             p += src.numChannels() * sizeof(T1);
                         }
                     }
                     if (round_up)
-                        *dst.ptr(batch_idx, dst_y, dst_x, c) = cuda::SaturateCast<T2>(std::round(h_ss));
+                        *dst.ptr(batch_idx, dst_y, dst_x, c) = PillowCast<T2>(h_ss, true);
                     else
-                        *dst.ptr(batch_idx, dst_y, dst_x, c) = cuda::SaturateCast<T2>(h_ss);
+                        *dst.ptr(batch_idx, dst_y, dst_x, c) = PillowCast<T2>(h_ss);
                 }
             }
         }
     }
 }
 
-template<int NC, class T1, class T2, class Filter>
+template<int NC, class T1, class T2, class Filter, class work_type = typename Filter::coefficient_type>
 __global__ void vertical_pass_var_shape(const InterleavedPtr<T1> src, cuda::ImageBatchVarShapeWrapNHWC<T2> dst,
                                         Filter &filterp, int *h_ksize_batch, int *v_ksize_batch, int *h_bounds_batch,
                                         int *h_bounds_offset, work_type *h_kk_batch, int *h_kk_offset,
@@ -2266,7 +2655,7 @@ __global__ void vertical_pass_var_shape(const InterleavedPtr<T1> src, cuda::Imag
 
     int out_height = dst.height(batch_idx), out_width = dst.width(batch_idx);
 
-    extern __shared__ __align__(sizeof(work_type)) unsigned char kk_smem_v[];
+    extern __shared__ __align__(16) unsigned char kk_smem_v[];
     work_type *v_k_tmp = PillowStageCoeffs(v_kk, reinterpret_cast<work_type *>(kk_smem_v), y_offset, v_ksize,
                                            out_height, blockDim.y, use_share_mem);
 
@@ -2299,7 +2688,7 @@ __global__ void vertical_pass_var_shape(const InterleavedPtr<T1> src, cuda::Imag
                 accum_t          ss = cuda::SetAll<accum_t>(init_buffer);
                 for (int y = 0; y < ymax; ++y)
                 {
-                    ss = ss + v_k[y] * cuda::StaticCast<work_type>(*reinterpret_cast<const vin_t *>(p));
+                    ss = PillowAccumulate(ss, v_k[y], *reinterpret_cast<const vin_t *>(p));
                     p += src.rowStride;
                 }
                 vout_t *out = reinterpret_cast<vout_t *>(dst.ptr(batch_idx, dst_y, dst_x, 0));
@@ -2307,12 +2696,11 @@ __global__ void vertical_pass_var_shape(const InterleavedPtr<T1> src, cuda::Imag
                 {
                     work_type *acc = reinterpret_cast<work_type *>(&ss);
 #pragma unroll
-                    for (int c = 0; c < NC; ++c)
-                        reinterpret_cast<T2 *>(out)[c] = cuda::SaturateCast<T2>(std::round(acc[c]));
+                    for (int c = 0; c < NC; ++c) reinterpret_cast<T2 *>(out)[c] = PillowCast<T2>(acc[c], true);
                 }
                 else
                 {
-                    *out = cuda::SaturateCast<vout_t>(ss);
+                    *out = PillowCast<vout_t>(ss);
                 }
                 did_vec = true;
             }
@@ -2325,14 +2713,14 @@ __global__ void vertical_pass_var_shape(const InterleavedPtr<T1> src, cuda::Imag
                 work_type        ss = init_buffer;
                 for (int y = 0; y < ymax; ++y)
                 {
-                    ss = ss + *reinterpret_cast<const T1 *>(p) * v_k[y];
+                    ss = PillowAccumulate(ss, v_k[y], *reinterpret_cast<const T1 *>(p));
                     p += src.rowStride;
                 }
 
                 if (round_up)
-                    *dst.ptr(batch_idx, dst_y, dst_x, c) = cuda::SaturateCast<T2>(std::round(ss));
+                    *dst.ptr(batch_idx, dst_y, dst_x, c) = PillowCast<T2>(ss, true);
                 else
-                    *dst.ptr(batch_idx, dst_y, dst_x, c) = cuda::SaturateCast<T2>(ss);
+                    *dst.ptr(batch_idx, dst_y, dst_x, c) = PillowCast<T2>(ss);
             }
         }
     }
@@ -2345,7 +2733,7 @@ __global__ void vertical_pass_var_shape(const InterleavedPtr<T1> src, cuda::Imag
 // image) and the row tail or an unaligned image falls back to a per-element loop with identical
 // per-element arithmetic. Weights are read straight from L1: threads of a warp share dst_y, so the
 // per-tap loads are broadcasts and shared-memory staging would only add a block barrier.
-template<int VEC, class T1, class T2, class Filter>
+template<int VEC, class T1, class T2, class Filter, class work_type = typename Filter::coefficient_type>
 __global__ void vertical_pass_var_shape_vec(const InterleavedPtr<T1> src, cuda::ImageBatchVarShapeWrapNHWC<T2> dst,
                                             Filter &filterp, int *v_ksize_batch, int *v_bounds_batch,
                                             int *v_bounds_offset, work_type *v_kk_batch, int *v_kk_offset,
@@ -2389,18 +2777,18 @@ __global__ void vertical_pass_var_shape_vec(const InterleavedPtr<T1> src, cuda::
             accum_t ss = cuda::SetAll<accum_t>(init_buffer);
             for (int y = 0; y < ymax; ++y)
             {
-                ss = ss + v_k[y] * cuda::StaticCast<work_type>(*reinterpret_cast<const vin_t *>(src_row));
+                ss = PillowAccumulate(ss, v_k[y], *reinterpret_cast<const vin_t *>(src_row));
                 src_row += src.rowStride;
             }
             if (round_up)
             {
                 work_type *acc = reinterpret_cast<work_type *>(&ss);
 #pragma unroll
-                for (int i = 0; i < VEC; ++i) dst_row[i] = cuda::SaturateCast<T2>(std::round(acc[i]));
+                for (int i = 0; i < VEC; ++i) dst_row[i] = PillowCast<T2>(acc[i], true);
             }
             else
             {
-                *reinterpret_cast<vout_t *>(dst_row) = cuda::SaturateCast<vout_t>(ss);
+                *reinterpret_cast<vout_t *>(dst_row) = PillowCast<vout_t>(ss);
             }
         }
         else
@@ -2411,10 +2799,10 @@ __global__ void vertical_pass_var_shape_vec(const InterleavedPtr<T1> src, cuda::
                 work_type        ss = init_buffer;
                 for (int y = 0; y < ymax; ++y)
                 {
-                    ss = ss + *reinterpret_cast<const T1 *>(p) * v_k[y];
+                    ss = PillowAccumulate(ss, v_k[y], *reinterpret_cast<const T1 *>(p));
                     p += src.rowStride;
                 }
-                dst_row[i] = round_up ? cuda::SaturateCast<T2>(std::round(ss)) : cuda::SaturateCast<T2>(ss);
+                dst_row[i] = round_up ? PillowCast<T2>(ss, true) : PillowCast<T2>(ss);
             }
         }
     }
@@ -2428,7 +2816,7 @@ __global__ void vertical_pass_var_shape_vec(const InterleavedPtr<T1> src, cuda::
 // Used only for small filter kernels (host-side max-k gate): the inner sum is recomputed v_ksize times,
 // so large supports would go compute-bound and regress, and keep the separable passes. The per-image
 // vector path is gated on input AND output alignment (vec and scalar give identical float results).
-template<int NC, class T, class Filter>
+template<int NC, class T, class Filter, class work_type = typename Filter::coefficient_type>
 __global__ void fused_pass_var_shape(const cuda::ImageBatchVarShapeWrapNHWC<T> src,
                                      cuda::ImageBatchVarShapeWrapNHWC<T> dst, Filter &filterp, int *h_ksize_batch,
                                      int *v_ksize_batch, int *h_bounds_batch, int *h_bounds_offset,
@@ -2480,24 +2868,24 @@ __global__ void fused_pass_var_shape(const cuda::ImageBatchVarShapeWrapNHWC<T> s
         {
             // inner == the float intermediate at (ymin + y, dst_x): identical taps, order, and bounds.
             const std::byte *p     = reinterpret_cast<const std::byte *>(src.ptr(batch_idx, ymin + y, xmin, 0));
-            accum_t          inner = cuda::SetAll<accum_t>(work_type{0});
+            accum_t          inner = cuda::SetAll<accum_t>(PillowInitial<work_type>);
             for (int x = 0; x < xmax; ++x)
             {
-                inner = inner + h_k[x] * cuda::StaticCast<work_type>(*reinterpret_cast<const vin_t *>(p));
+                inner = PillowAccumulate(inner, h_k[x], *reinterpret_cast<const vin_t *>(p));
                 p += sizeof(vin_t);
             }
-            ss = ss + v_k[y] * inner;
+            ss = PillowAccumulate(ss, v_k[y], PillowIntermediate<T>(inner));
         }
         vin_t *out = reinterpret_cast<vin_t *>(dst.ptr(batch_idx, dst_y, dst_x, 0));
         if (round_up)
         {
             work_type *acc = reinterpret_cast<work_type *>(&ss);
 #pragma unroll
-            for (int c = 0; c < NC; ++c) reinterpret_cast<T *>(out)[c] = cuda::SaturateCast<T>(std::round(acc[c]));
+            for (int c = 0; c < NC; ++c) reinterpret_cast<T *>(out)[c] = PillowCast<T>(acc[c], true);
         }
         else
         {
-            *out = cuda::SaturateCast<vin_t>(ss);
+            *out = PillowCast<vin_t>(ss);
         }
     }
     else
@@ -2508,18 +2896,18 @@ __global__ void fused_pass_var_shape(const cuda::ImageBatchVarShapeWrapNHWC<T> s
             for (int y = 0; y < ymax; ++y)
             {
                 const std::byte *p     = reinterpret_cast<const std::byte *>(src.ptr(batch_idx, ymin + y, xmin, c));
-                work_type        inner = 0;
+                work_type        inner = PillowInitial<work_type>;
                 for (int x = 0; x < xmax; ++x)
                 {
-                    inner = inner + *reinterpret_cast<const T *>(p) * h_k[x];
+                    inner = PillowAccumulate(inner, h_k[x], *reinterpret_cast<const T *>(p));
                     p += src.numChannels() * sizeof(T);
                 }
-                ss = ss + v_k[y] * inner;
+                ss = PillowAccumulate(ss, v_k[y], PillowIntermediate<T>(inner));
             }
             if (round_up)
-                *dst.ptr(batch_idx, dst_y, dst_x, c) = cuda::SaturateCast<T>(std::round(ss));
+                *dst.ptr(batch_idx, dst_y, dst_x, c) = PillowCast<T>(ss, true);
             else
-                *dst.ptr(batch_idx, dst_y, dst_x, c) = cuda::SaturateCast<T>(ss);
+                *dst.ptr(batch_idx, dst_y, dst_x, c) = PillowCast<T>(ss);
         }
     }
 }
@@ -2529,7 +2917,7 @@ __global__ void fused_pass_var_shape(const cuda::ImageBatchVarShapeWrapNHWC<T> s
 // interleaved (indexed by plane in its channel slot). One grid-z slice is launched per image
 // (blockIdx.z = image); the C channel planes are looped inside the thread so the per-output-pixel
 // bounds / weight setup -- shared by all planes of an image -- is computed once and reused.
-template<class T1, class T2, class Filter>
+template<class T1, class T2, class Filter, class work_type = typename Filter::coefficient_type>
 __global__ void horizontal_pass_var_shape_planar(const cuda::ImageBatchVarShapeWrap<const T1> src,
                                                  InterleavedPtr<T2> dst, Filter &filterp, int *h_ksize_batch,
                                                  int *out_cols_batch, int channels, int *h_bounds_batch,
@@ -2552,7 +2940,7 @@ __global__ void horizontal_pass_var_shape_planar(const cuda::ImageBatchVarShapeW
     int out_height = dst.rows, out_width = out_cols_batch[batch_idx];
     int in_height = src.height(batch_idx, 0);
 
-    extern __shared__ __align__(sizeof(work_type)) unsigned char kk_smem_h[];
+    extern __shared__ __align__(16) unsigned char kk_smem_h[];
     work_type *h_k_tmp = PillowStageCoeffs(h_kk, reinterpret_cast<work_type *>(kk_smem_h), x_offset, h_ksize, out_width,
                                            blockDim.x, use_share_mem);
 
@@ -2569,24 +2957,24 @@ __global__ void horizontal_pass_var_shape_planar(const cuda::ImageBatchVarShapeW
         const bool validRow = dst_y < in_height;
         for (int plane = 0; plane < channels; ++plane)
         {
-            work_type h_ss = 0.0;
+            work_type h_ss = PillowInitial<work_type>;
             if (validRow)
             {
                 const T1 *row = src.ptr(batch_idx, plane, dst_y, xmin);
                 for (int x = 0; x < xmax; ++x)
                 {
-                    h_ss = h_ss + row[x] * h_k[x];
+                    h_ss = PillowAccumulate(h_ss, h_k[x], row[x]);
                 }
             }
             if (round_up)
-                *dst.ptr(batch_idx, dst_y, dst_x, plane) = cuda::SaturateCast<T2>(std::round(h_ss));
+                *dst.ptr(batch_idx, dst_y, dst_x, plane) = PillowCast<T2>(h_ss, true);
             else
-                *dst.ptr(batch_idx, dst_y, dst_x, plane) = cuda::SaturateCast<T2>(h_ss);
+                *dst.ptr(batch_idx, dst_y, dst_x, plane) = PillowCast<T2>(h_ss);
         }
     }
 }
 
-template<int PC, class T1, class T2, class Filter>
+template<int PC, class T1, class T2, class Filter, class work_type = typename Filter::coefficient_type>
 __global__ void horizontal_pass_var_shape_planar_channels(const cuda::ImageBatchVarShapeWrap<const T1> src,
                                                           InterleavedPtr<T2> dst, Filter &filterp, int *h_ksize_batch,
                                                           int *out_cols_batch, int *h_bounds_batch,
@@ -2607,7 +2995,7 @@ __global__ void horizontal_pass_var_shape_planar_channels(const cuda::ImageBatch
     int out_height = dst.rows, out_width = out_cols_batch[batch_idx];
     int in_height = src.height(batch_idx, 0);
 
-    extern __shared__ __align__(sizeof(work_type)) unsigned char kk_smem_h[];
+    extern __shared__ __align__(16) unsigned char kk_smem_h[];
     work_type *h_k_tmp = PillowStageCoeffs(h_kk, reinterpret_cast<work_type *>(kk_smem_h), x_offset, h_ksize, out_width,
                                            blockDim.x, use_share_mem);
 
@@ -2626,7 +3014,7 @@ __global__ void horizontal_pass_var_shape_planar_channels(const cuda::ImageBatch
 #pragma unroll
         for (int plane = 0; plane < PC; ++plane)
         {
-            h_ss[plane] = 0.0;
+            h_ss[plane] = PillowInitial<work_type>;
         }
 
         // The max-sized launch still needs the per-image height guard: shorter images store zero
@@ -2640,7 +3028,7 @@ __global__ void horizontal_pass_var_shape_planar_channels(const cuda::ImageBatch
             }
 
             constexpr bool is_rgb8 = PC == 3 && std::is_same_v<T1, uint8_t> && std::is_same_v<T2, uint8_t>;
-            if constexpr (is_rgb8 && std::is_same_v<Filter, BicubicFilter>)
+            if constexpr (is_rgb8 && std::is_same_v<Filter, BicubicFilter<typename Filter::work_type, work_type>>)
             {
 #pragma unroll 1
                 for (int tap = 0; tap < xmax; ++tap)
@@ -2649,7 +3037,7 @@ __global__ void horizontal_pass_var_shape_planar_channels(const cuda::ImageBatch
 #pragma unroll
                     for (int plane = 0; plane < PC; ++plane)
                     {
-                        h_ss[plane] = h_ss[plane] + row[plane][tap] * coefficient;
+                        h_ss[plane] = PillowAccumulate(h_ss[plane], coefficient, row[plane][tap]);
                     }
                 }
             }
@@ -2661,7 +3049,7 @@ __global__ void horizontal_pass_var_shape_planar_channels(const cuda::ImageBatch
 #pragma unroll
                     for (int plane = 0; plane < PC; ++plane)
                     {
-                        h_ss[plane] = h_ss[plane] + row[plane][x] * k;
+                        h_ss[plane] = PillowAccumulate(h_ss[plane], k, row[plane][x]);
                     }
                 }
             }
@@ -2671,14 +3059,14 @@ __global__ void horizontal_pass_var_shape_planar_channels(const cuda::ImageBatch
         for (int plane = 0; plane < PC; ++plane)
         {
             if (round_up)
-                *dst.ptr(batch_idx, dst_y, dst_x, plane) = cuda::SaturateCast<T2>(std::round(h_ss[plane]));
+                *dst.ptr(batch_idx, dst_y, dst_x, plane) = PillowCast<T2>(h_ss[plane], true);
             else
-                *dst.ptr(batch_idx, dst_y, dst_x, plane) = cuda::SaturateCast<T2>(h_ss[plane]);
+                *dst.ptr(batch_idx, dst_y, dst_x, plane) = PillowCast<T2>(h_ss[plane]);
         }
     }
 }
 
-template<class T1, class T2, class Filter>
+template<class T1, class T2, class Filter, class work_type = typename Filter::coefficient_type>
 __global__ void vertical_pass_var_shape_planar(const InterleavedPtr<T1> src, cuda::ImageBatchVarShapeWrap<T2> dst,
                                                Filter &filterp, int *v_ksize_batch, int channels, int *v_bounds_batch,
                                                int *v_bounds_offset, work_type *v_kk_batch, int *v_kk_offset,
@@ -2697,7 +3085,7 @@ __global__ void vertical_pass_var_shape_planar(const InterleavedPtr<T1> src, cud
     // All channel planes of an image share its size; setup is computed once and reused across planes.
     int out_height = dst.height(batch_idx, 0), out_width = dst.width(batch_idx, 0);
 
-    extern __shared__ __align__(sizeof(work_type)) unsigned char kk_smem_v[];
+    extern __shared__ __align__(16) unsigned char kk_smem_v[];
     work_type *v_k_tmp = PillowStageCoeffs(v_kk, reinterpret_cast<work_type *>(kk_smem_v), y_offset, v_ksize,
                                            out_height, blockDim.y, use_share_mem);
 
@@ -2716,14 +3104,14 @@ __global__ void vertical_pass_var_shape_planar(const InterleavedPtr<T1> src, cud
             work_type        ss = init_buffer;
             for (int y = 0; y < ymax; ++y)
             {
-                ss = ss + *reinterpret_cast<const T1 *>(p) * v_k[y];
+                ss = PillowAccumulate(ss, v_k[y], *reinterpret_cast<const T1 *>(p));
                 p += src.rowStride;
             }
 
             if (round_up)
-                *dst.ptr(batch_idx, plane, dst_y, dst_x) = cuda::SaturateCast<T2>(std::round(ss));
+                *dst.ptr(batch_idx, plane, dst_y, dst_x) = PillowCast<T2>(ss, true);
             else
-                *dst.ptr(batch_idx, plane, dst_y, dst_x) = cuda::SaturateCast<T2>(ss);
+                *dst.ptr(batch_idx, plane, dst_y, dst_x) = PillowCast<T2>(ss);
         }
     }
 }
@@ -2762,7 +3150,7 @@ struct PillowVarShapeU8TileAdapter
 #    define CVCUDA_PILLOW_U8_TILE_BOUNDS __launch_bounds__(cvcuda::priv::kPillowU8TileThreads, MinBlocks)
 #endif
 
-template<class ImageAdapter, int MinBlocks>
+template<class ImageAdapter, int MinBlocks, class work_type = int>
 __global__ CVCUDA_PILLOW_U8_TILE_BOUNDS void pillow_fused_u8_tile(
     ImageAdapter images, const int *horizontalSize, const int *verticalSize, const int *horizontalBounds,
     const int *horizontalBoundsOffset, const work_type *horizontalWeights, const int *horizontalWeightsOffset,
@@ -2798,7 +3186,7 @@ __global__ CVCUDA_PILLOW_U8_TILE_BOUNDS void pillow_fused_u8_tile(
             continue;
         const int        firstTap = horizontalWindows[column * 2], taps = horizontalWindows[column * 2 + 1];
         const work_type *weights = horizontal + column * horizontalSize[sample];
-        work_type        sums[3] = {};
+        work_type        sums[3] = {1 << (kPrecisionBits - 1), 1 << (kPrecisionBits - 1), 1 << (kPrecisionBits - 1)};
         for (int tap = 0; tap < taps; ++tap)
         {
 #pragma unroll
@@ -2807,7 +3195,7 @@ __global__ CVCUDA_PILLOW_U8_TILE_BOUNDS void pillow_fused_u8_tile(
         }
 #pragma unroll
         for (int channel = 0; channel < 3; ++channel)
-            intermediate[index * 3 + channel] = cuda::SaturateCast<unsigned char>(sums[channel]);
+            intermediate[index * 3 + channel] = PillowCast<unsigned char>(sums[channel]);
     }
     __syncthreads();
     for (int index = threadIdx.x; index < tileWidth * tileHeight; index += blockDim.x)
@@ -2818,7 +3206,7 @@ __global__ CVCUDA_PILLOW_U8_TILE_BOUNDS void pillow_fused_u8_tile(
             continue;
         const int        firstTap = verticalWindows[row * 2], taps = verticalWindows[row * 2 + 1];
         const work_type *weights = vertical + row * verticalSize[sample];
-        work_type        sums[3] = {};
+        work_type        sums[3] = {1 << (kPrecisionBits - 1), 1 << (kPrecisionBits - 1), 1 << (kPrecisionBits - 1)};
         for (int tap = 0; tap < taps; ++tap)
         {
             const int middle = ((firstTap + tap - firstRow) * tileWidth + index % tileWidth) * 3;
@@ -2828,7 +3216,7 @@ __global__ CVCUDA_PILLOW_U8_TILE_BOUNDS void pillow_fused_u8_tile(
         }
 #pragma unroll
         for (int channel = 0; channel < 3; ++channel)
-            images.store(sample, row, column, channel, cuda::SaturateCast<unsigned char>(sums[channel]));
+            images.store(sample, row, column, channel, PillowCast<unsigned char>(sums[channel]));
     }
 }
 
@@ -2838,6 +3226,7 @@ __global__ CVCUDA_PILLOW_U8_TILE_BOUNDS void pillow_fused_u8_tile(
 // match between two 18-slot pointer ladders and a byte formula.
 #undef CVCUDA_PILLOW_U8_TILE_BOUNDS
 
+template<class work_type = float>
 struct VarShapeMeta
 {
     int       *rows;
@@ -2912,10 +3301,10 @@ template<bool Planar>
 bool PillowVarShapeStorageDisjoint(const nvcv::ImageBatchVarShape &input, const nvcv::ImageBatchVarShape &output,
                                    void *scratch, size_t scratchBytes)
 {
-    using Range              = cvcuda::priv::PillowStorageRange;
-    constexpr int planes     = Planar ? 3 : 1;
-    constexpr int pixelBytes = Planar ? 1 : 3;
-    static_assert(3 * sizeof(Range) <= VarShapeMeta::kBytesPerImage);
+    using Range          = cvcuda::priv::PillowStorageRange;
+    const int planes     = input.uniqueFormat().numPlanes();
+    const int pixelBytes = input.uniqueFormat().planePixelStrideBytes(0);
+    static_assert(3 * sizeof(Range) <= VarShapeMeta<>::kBytesPerImage);
     if (scratch == nullptr || input.numImages() <= 0 || input.numImages() != output.numImages()
         || static_cast<size_t>(input.numImages()) > scratchBytes / sizeof(Range) / planes)
         return false;
@@ -2961,11 +3350,33 @@ bool PillowVarShapeStorageDisjoint(const nvcv::ImageBatchVarShape &input, const 
     return true;
 }
 
-template<typename Filter, typename elem_type, bool kPlanar>
-void pillow_resize_var_shape(const nvcv::ImageBatchVarShape &inDataBase, const nvcv::ImageBatchVarShape &outDataBase,
-                             const cvcuda::Workspace &ws, bool normalize_coeff, work_type init_buffer, bool round_up,
-                             cudaStream_t stream)
+template<class Pixel>
+nvcv::TensorDataStridedCuda PillowImagePlaneData(const nvcv::Image &image, int plane)
 {
+    const auto                          imageData  = image.exportData<nvcv::ImageDataStridedCuda>();
+    const auto                         &descriptor = imageData->plane(plane);
+    const auto                          format     = image.format();
+    const int                           channels   = format.numPlanes() == 1 ? format.numChannels() : 1;
+    nvcv::TensorDataStridedCuda::Buffer buffer{};
+    buffer.basePtr    = descriptor.basePtr;
+    buffer.strides[3] = sizeof(Pixel);
+    buffer.strides[2] = sizeof(Pixel) * channels;
+    buffer.strides[1] = descriptor.rowStride;
+    buffer.strides[0] = static_cast<int64_t>(descriptor.height) * descriptor.rowStride;
+    return nvcv::TensorDataStridedCuda(
+        {
+            {1, descriptor.height, descriptor.width, channels},
+            "NHWC"
+    },
+        format.planeDataType(plane).channelType(0), buffer);
+}
+
+template<typename Filter, typename elem_type, bool kPlanar, class work_type = typename Filter::coefficient_type>
+void pillow_resize_var_shape(const nvcv::ImageBatchVarShape &inDataBase, const nvcv::ImageBatchVarShape &outDataBase,
+                             const cvcuda::Workspace &ws, bool normalize_coeff,
+                             typename Filter::coefficient_type init_buffer, bool round_up, cudaStream_t stream)
+{
+    using math_type = typename Filter::work_type;
     if (ws.hostMem.ready != nullptr)
         NVCV_CHECK_THROW(cudaEventSynchronize(ws.hostMem.ready));
 
@@ -2999,7 +3410,7 @@ void pillow_resize_var_shape(const nvcv::ImageBatchVarShape &inDataBase, const n
         = kPlanar
        && std::is_same_v<
               elem_type,
-              unsigned char> && (std::is_same_v<Filter, BilinearFilter> || std::is_same_v<Filter, BicubicFilter>);
+              unsigned char> && (std::is_same_v<Filter, BilinearFilter<typename Filter::work_type, work_type>> || std::is_same_v<Filter, BicubicFilter<typename Filter::work_type, work_type>>);
     bool storage_disjoint = false;
     if constexpr (can_tile)
     {
@@ -3016,14 +3427,16 @@ void pillow_resize_var_shape(const nvcv::ImageBatchVarShape &inDataBase, const n
     int max_height = outMaxSize.h, max_width = outMaxSize.w;
     int max_input_height = inMaxSize.h;
 
-    const VarShapeMeta host = VarShapeMeta::Carve(cpu_workspace, batch);
+    const auto host = VarShapeMeta<math_type>::Carve(cpu_workspace, batch);
 
     int  h_kk_total = 0, v_kk_total = 0;
     int  max_h_k_size = 0, max_v_k_size = 0;
     int  h_bounds_total = 0, v_bounds_total = 0;
-    bool all_upscale      = true;
-    bool all_hcontract    = true;
-    bool all_u8_tiles_fit = true;
+    bool all_upscale         = true;
+    bool all_hcontract       = true;
+    bool all_u8_tiles_fit    = true;
+    bool tensorPasses        = false;
+    bool uniformCoefficients = batch > 1;
 
     for (int i = 0; i < batch; i++)
     {
@@ -3031,19 +3444,24 @@ void pillow_resize_var_shape(const nvcv::ImageBatchVarShape &inDataBase, const n
         // so re-reading it for every field would pay that cost six times per image.
         const nvcv::Size2D inSize  = inDataBase[i].size();
         const nvcv::Size2D outSize = outDataBase[i].size();
+        tensorPasses               = tensorPasses || inSize.w == outSize.w || inSize.h == outSize.h;
+        if constexpr (std::is_same_v<math_type, double>)
+            tensorPasses = tensorPasses || PillowVerticalFirst(inSize.w, inSize.h, outSize.h);
 
-        host.rows[i]     = inSize.h;
-        host.cols[i]     = inSize.w;
-        host.out_rows[i] = outSize.h;
-        host.out_cols[i] = outSize.w;
+        host.rows[i]        = inSize.h;
+        host.cols[i]        = inSize.w;
+        host.out_rows[i]    = outSize.h;
+        host.out_cols[i]    = outSize.w;
+        uniformCoefficients = uniformCoefficients && inSize.w == host.cols[0] && inSize.h == host.rows[0]
+                           && outSize.w == host.out_cols[0] && outSize.h == host.out_rows[0];
 
         host.roi_x[i] = 0;
         host.roi_y[i] = 0;
 
-        work_type h_scale = 0, v_scale = 0;
-        work_type h_filterscale = 0, v_filterscale = 0;
-        h_filterscale = h_scale = static_cast<work_type>(inSize.w) / host.out_cols[i];
-        v_filterscale = v_scale = static_cast<work_type>(inSize.h) / host.out_rows[i];
+        math_type h_scale = 0, v_scale = 0;
+        math_type h_filterscale = 0, v_filterscale = 0;
+        h_filterscale = h_scale = static_cast<float>(inSize.w) / math_type(host.out_cols[i]);
+        v_filterscale = v_scale = static_cast<float>(inSize.h) / math_type(host.out_rows[i]);
         all_upscale             = all_upscale && h_scale < work_type(1) && v_scale < work_type(1);
         all_hcontract           = all_hcontract && h_scale > work_type(1);
         if (h_filterscale < 1.0)
@@ -3060,15 +3478,24 @@ void pillow_resize_var_shape(const nvcv::ImageBatchVarShape &inDataBase, const n
         host.v_filterscale[i] = v_filterscale;
 
         // Determine support size (length of resampling filter).
-        work_type h_support = filterp.support() * h_filterscale;
-        work_type v_support = filterp.support() * v_filterscale;
+        math_type h_support = filterp.support() * h_filterscale;
+        math_type v_support = filterp.support() * v_filterscale;
         // Maximum number of coeffs.
         int       h_k_size = static_cast<int>(ceil(h_support)) * 2 + 1;
         int       v_k_size = static_cast<int>(ceil(v_support)) * 2 + 1;
-        host.h_support[i]  = h_support;
-        host.v_support[i]  = v_support;
-        host.h_k_size[i]   = h_k_size;
-        host.v_k_size[i]   = v_k_size;
+        if constexpr (std::is_same_v<math_type, double> && std::is_same_v<work_type, float>)
+        {
+            if (std::min(inSize.w, h_k_size) > kPillowFP32MaxTaps || std::min(inSize.h, v_k_size) > kPillowFP32MaxTaps)
+            {
+                pillow_resize_var_shape<typename Filter::template Rebind<double>, elem_type, kPlanar>(
+                    inDataBase, outDataBase, ws, normalize_coeff, init_buffer, round_up, stream);
+                return;
+            }
+        }
+        host.h_support[i] = h_support;
+        host.v_support[i] = v_support;
+        host.h_k_size[i]  = h_k_size;
+        host.v_k_size[i]  = v_k_size;
         if constexpr (can_tile)
         {
             all_u8_tiles_fit = all_u8_tiles_fit && channels == 3
@@ -3089,9 +3516,53 @@ void pillow_resize_var_shape(const nvcv::ImageBatchVarShape &inDataBase, const n
             max_v_k_size = v_k_size;
     }
 
-    const VarShapeMeta dev = VarShapeMeta::Carve(gpu_workspace, batch);
+    bool tensorStorageDisjoint = storage_disjoint;
+    if (tensorPasses && !tensorStorageDisjoint)
+    {
+        std::vector<cvcuda::priv::PillowStorageRange> ranges(size_t(batch) * inData.uniqueFormat().numPlanes());
+        tensorStorageDisjoint = PillowVarShapeStorageDisjoint<kPlanar>(inDataBase, outDataBase, ranges.data(),
+                                                                       ranges.size() * sizeof(ranges[0]));
+    }
+    if (tensorPasses && tensorStorageDisjoint)
+    {
+        std::array<int, 4> previousGeometry{};
+        for (int sample = 0; sample < batch; ++sample)
+        {
+            const auto input  = inDataBase[sample];
+            const auto output = outDataBase[sample];
+            for (int plane = 0; plane < input.format().numPlanes(); ++plane)
+            {
+                const auto               inputData    = PillowImagePlaneData<elem_type>(input, plane);
+                const auto               outputData   = PillowImagePlaneData<elem_type>(output, plane);
+                const auto               inputAccess  = nvcv::TensorDataAccessStridedImagePlanar::Create(inputData);
+                const auto               outputAccess = nvcv::TensorDataAccessStridedImagePlanar::Create(outputData);
+                const std::array<int, 4> geometry{inputAccess->numCols(), inputAccess->numRows(),
+                                                  outputAccess->numCols(), outputAccess->numRows()};
+                pillow_resize_v2<Filter, elem_type>(*inputAccess, *outputAccess, gpu_workspace, normalize_coeff,
+                                                    init_buffer, round_up, false, stream, nullptr,
+                                                    geometry != previousGeometry);
+                previousGeometry = geometry;
+            }
+        }
+        if (ws.cudaMem.ready != nullptr)
+            NVCV_CHECK_THROW(cudaEventRecord(ws.cudaMem.ready, stream));
+        return;
+    }
 
-    const size_t metadata_buffer_size = VarShapeMeta::kBytesPerImage * batch;
+    if (uniformCoefficients)
+    {
+        for (int sample = 0; sample < batch; ++sample)
+        {
+            host.h_kk_offset[sample]     = 0;
+            host.v_kk_offset[sample]     = 0;
+            host.h_bounds_offset[sample] = 0;
+            host.v_bounds_offset[sample] = 0;
+        }
+    }
+
+    const auto dev = VarShapeMeta<math_type>::Carve(gpu_workspace, batch);
+
+    const size_t metadata_buffer_size = VarShapeMeta<math_type>::kBytesPerImage * batch;
 
     work_type *h_kk_batch_gpu     = (work_type *)((char *)gpu_workspace + metadata_buffer_size);
     work_type *v_kk_batch_gpu     = (work_type *)((char *)h_kk_batch_gpu + sizeof(work_type) * h_kk_total);
@@ -3113,7 +3584,7 @@ void pillow_resize_var_shape(const nvcv::ImageBatchVarShape &inDataBase, const n
     NVCV_CHECK_THROW(cudaMemcpyAsync((void *)gpu_workspace, (void *)cpu_workspace, metadata_buffer_size,
                                      cudaMemcpyHostToDevice, stream));
 
-    if (ws.hostMem.ready != nullptr)
+    if (ws.hostMem.ready != nullptr && !tensorPasses)
         NVCV_CHECK_THROW(cudaEventRecord(ws.hostMem.ready, stream));
 
     InterleavedPtr<elem_type> ptr_h_out(batch, max_input_height, max_width, channels, (elem_type *)hori_gpu_data);
@@ -3125,17 +3596,18 @@ void pillow_resize_var_shape(const nvcv::ImageBatchVarShape &inDataBase, const n
     dim3      gridSizeH(util::DivUp(max_width, blockSize.x), util::DivUp(max_input_height, blockSize.y), pass_z);
     dim3      gridSizeV(util::DivUp(max_width, blockSize.x), util::DivUp(max_height, blockSize.y), pass_z);
 
-    dim3 coef_block(kBlock * 2, 1, 1);
-    dim3 h_coef_grid(util::DivUp(max_width, coef_block.x), 1, batch);
-    dim3 v_coef_grid(util::DivUp(max_height, coef_block.x), 1, batch);
+    dim3      coef_block(kBlock * 2, 1, 1);
+    const int coefficientBatch = uniformCoefficients ? 1 : batch;
+    dim3      h_coef_grid(util::DivUp(max_width, coef_block.x), 1, coefficientBatch);
+    dim3      v_coef_grid(util::DivUp(max_height, coef_block.x), 1, coefficientBatch);
 
-    size_t h_sm_size   = coef_block.x * (max_h_k_size * sizeof(work_type));
-    size_t v_sm_size   = coef_block.x * (max_v_k_size * sizeof(work_type));
+    size_t h_sm_size   = coef_block.x * (max_h_k_size * sizeof(math_type));
+    size_t v_sm_size   = coef_block.x * (max_v_k_size * sizeof(math_type));
     size_t hv_sm_size1 = max_h_k_size * sizeof(work_type) * blockSize.x;
     size_t hv_sm_size2 = max_v_k_size * sizeof(work_type) * blockSize.y;
 
-    bool h_use_share_mem  = FitSharedMem(h_sm_size);
-    bool v_use_share_mem  = FitSharedMem(v_sm_size);
+    bool h_use_share_mem  = FitSharedMem<math_type>(h_sm_size);
+    bool v_use_share_mem  = FitSharedMem<math_type>(v_sm_size);
     bool hv_use_share_mem = FitSharedMem(hv_sm_size1, hv_sm_size2);
 
     // compute horizontal coef
@@ -3149,6 +3621,62 @@ void pillow_resize_var_shape(const nvcv::ImageBatchVarShape &inDataBase, const n
         dev.rows, dev.roi_y, dev.v_scale, dev.v_filterscale, dev.v_support, dev.out_rows, dev.v_k_size, filterp,
         v_bounds_batch_gpu, dev.v_bounds_offset, v_kk_batch_gpu, dev.v_kk_offset, normalize_coeff, v_use_share_mem);
     NVCV_CHECK_THROW(cudaGetLastError());
+
+    if (tensorPasses)
+    {
+        size_t slot = std::max(size_t(max_input_height) * max_width, size_t(inMaxSize.w) * max_height) * channels;
+        for (int phase = 0; phase < 2; ++phase)
+            for (int sample = 0; sample < batch; ++sample)
+            {
+                bool horizontal = host.cols[sample] != host.out_cols[sample];
+                bool vertical   = host.rows[sample] != host.out_rows[sample];
+                bool verticalFirst
+                    = horizontal && vertical
+                   && std::is_same_v<
+                          math_type,
+                          double> && PillowVerticalFirst(host.cols[sample], host.rows[sample], host.out_rows[sample]);
+                int  rows    = verticalFirst || !horizontal ? host.out_rows[sample] : host.rows[sample];
+                int  columns = verticalFirst || !horizontal ? host.cols[sample] : host.out_cols[sample];
+                auto input   = inDataBase[sample];
+                auto output  = outDataBase[sample];
+                for (int plane = 0; plane < input.format().numPlanes(); ++plane)
+                {
+                    auto inputData     = PillowImagePlaneData<elem_type>(input, plane);
+                    auto outputData    = PillowImagePlaneData<elem_type>(output, plane);
+                    auto inputAccess   = nvcv::TensorDataAccessStridedImagePlanar::Create(inputData);
+                    auto outputAccess  = nvcv::TensorDataAccessStridedImagePlanar::Create(outputData);
+                    int  planeChannels = kPlanar ? 1 : channels;
+                    auto pixels
+                        = static_cast<elem_type *>(hori_gpu_data) + sample * slot + size_t(plane) * rows * columns;
+                    InterleavedPtr<elem_type> intermediate(1, rows, columns, planeChannels, pixels);
+                    auto source      = phase == 0 ? InterleavedPtr<elem_type>(*inputAccess) : intermediate;
+                    auto destination = phase == 0 ? intermediate : InterleavedPtr<elem_type>(*outputAccess);
+                    bool filterAxis  = phase == 0 ? horizontal || vertical : horizontal && vertical;
+                    if (filterAxis)
+                    {
+                        bool filterHorizontal = phase == 0 ? horizontal && !verticalFirst : verticalFirst;
+                        PillowFilterRows<elem_type, Filter>(
+                            source, destination, filterHorizontal,
+                            filterHorizontal ? host.h_k_size[sample] : host.v_k_size[sample],
+                            filterHorizontal ? h_bounds_batch_gpu + host.h_bounds_offset[sample]
+                                             : v_bounds_batch_gpu + host.v_bounds_offset[sample],
+                            filterHorizontal ? h_kk_batch_gpu + host.h_kk_offset[sample]
+                                             : v_kk_batch_gpu + host.v_kk_offset[sample],
+                            round_up, stream);
+                    }
+                    else
+                        NVCV_CHECK_THROW(cudaMemcpy2DAsync(destination.data, destination.rowStride, source.data,
+                                                           source.rowStride,
+                                                           size_t(destination.cols) * planeChannels * sizeof(elem_type),
+                                                           destination.rows, cudaMemcpyDeviceToDevice, stream));
+                }
+            }
+        if (ws.hostMem.ready != nullptr)
+            NVCV_CHECK_THROW(cudaEventRecord(ws.hostMem.ready, stream));
+        if (ws.cudaMem.ready != nullptr)
+            NVCV_CHECK_THROW(cudaEventRecord(ws.cudaMem.ready, stream));
+        return;
+    }
 
     if constexpr (can_tile)
     {
@@ -3219,18 +3747,20 @@ void pillow_resize_var_shape(const nvcv::ImageBatchVarShape &inDataBase, const n
         // the scalar path for unexpected channel counts.
         auto                                        launch_v = [&](auto nc_const)
         {
-            constexpr int  NC = decltype(nc_const)::value;
+            constexpr int NC = decltype(nc_const)::value;
             // A single channel does too little work per staged coefficient to amortize the shared-memory
             // copy and synchronization. Multi-channel paths retain staging because all channels reuse it.
-            const bool     pass_use_share_mem = NC > 1 && hv_use_share_mem;
-            const size_t   pass_h_sm_size     = pass_use_share_mem ? hv_sm_size1 : 0;
-            const size_t   pass_v_sm_size     = pass_use_share_mem ? hv_sm_size2 : 0;
+            const bool    pass_use_share_mem
+                = (NC > 1 || (std::is_same_v<math_type, double> && std::is_floating_point_v<work_type>))
+               && hv_use_share_mem;
+            const size_t   pass_h_sm_size = pass_use_share_mem ? hv_sm_size1 : 0;
+            const size_t   pass_v_sm_size = pass_use_share_mem ? hv_sm_size2 : 0;
             // The fused kernel removes the intermediate write/read, but recomputes each horizontal sum
             // for every vertical tap. Upscales win across the measured GPUs; small-kernel downscales win
             // only on the architecture families selected by PillowResizeSupportsFusedDownscale.
             // Bit-exact: for float the T-typed intermediate is work_type, so the in-register inner sum
             // reproduces it op-for-op.
-            constexpr bool can_fuse = (NC > 0 && std::is_same_v<elem_type, float>);
+            constexpr bool can_fuse = NC > 0 && std::is_same_v<elem_type, float> && std::is_same_v<work_type, float>;
             const bool     small_kernel
                 = max_h_k_size <= kPillowResizeFuseMaxKSize && max_v_k_size <= kPillowResizeFuseMaxKSize;
             const bool fuse_pass = can_fuse && filterp.support() <= work_type(1)
@@ -3260,8 +3790,9 @@ void pillow_resize_var_shape(const nvcv::ImageBatchVarShape &inDataBase, const n
                         const size_t paired_sm  = 2 * pass_h_sm_size;
                         const bool   paired_use = pass_use_share_mem && paired_sm <= kShareMemLimit;
                         const dim3   pairedBlock
-                            = std::is_same_v<elem_type,
-                                             unsigned char> && std::is_same_v<Filter, BicubicFilter> && paired_use
+                            = std::is_same_v<
+                                  elem_type,
+                                  unsigned char> && std::is_same_v<Filter, BicubicFilter<typename Filter::work_type, work_type>> && paired_use
                                    && util::DivUp<int64_t>(max_width, kBlock)
                                               * util::DivUp<int64_t>(max_input_height, kBlock / 2)
                                           < util::DivUp<int64_t>(max_width, 2 * kBlock)
@@ -3291,7 +3822,8 @@ void pillow_resize_var_shape(const nvcv::ImageBatchVarShape &inDataBase, const n
                 // Upscale batches are bound by the vertical pass's per-element load/store issue
                 // rate, where the row vectorization wins; downscale verticals sit at the DRAM
                 // ridge and keep the per-pixel kernel.
-                if (all_upscale)
+                if (all_upscale
+                    || (NC == 1 && std::is_same_v<math_type, double> && std::is_floating_point_v<work_type>))
                 {
                     constexpr int VEC = 4;
                     dim3          gridSizeVV(util::DivUp(util::DivUp(max_width * channels, VEC), blockSize.x),
@@ -3404,6 +3936,7 @@ inline ElemType ClassifyElemType(int32_t bpc, nvcv::DataKind kind)
             return ElemType::kU16;
         throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT, "Invalid bpc(%d) for unsigned cuda op type ", bpc);
 
+    case nvcv::DataKind::BFLOAT:
     case nvcv::DataKind::COMPLEX:
     case nvcv::DataKind::UNSPECIFIED:
         break;
@@ -3486,27 +4019,41 @@ inline Layout ClassifyLayout(const nvcv::ImageBatchVarShape &imgBatch)
 template<typename Filter>
 void pillow_resize_filter(const nvcv::TensorDataAccessStridedImagePlanar &inData,
                           const nvcv::TensorDataAccessStridedImagePlanar &outData, void *gpu_workspace,
-                          ElemType data_type, bool planar, cudaStream_t stream)
+                          ElemType data_type, bool planar, cudaStream_t stream, const double *box = nullptr)
 {
     switch (data_type)
     {
     case ElemType::kU8:
-        pillow_resize_v2<Filter, unsigned char>(inData, outData, gpu_workspace, false, 0., false, planar, stream);
+        pillow_resize_v2<typename Filter::template Rebind<double, int>, unsigned char>(
+            inData, outData, gpu_workspace, true, 1 << (kPrecisionBits - 1), false, planar, stream, box);
         break;
     case ElemType::kS8:
-        pillow_resize_v2<Filter, signed char>(inData, outData, gpu_workspace, false, 0., true, planar, stream);
+        pillow_resize_v2<Filter, signed char>(inData, outData, gpu_workspace, false, 0., true, planar, stream, box);
         break;
     case ElemType::kU16:
-        pillow_resize_v2<Filter, std::uint16_t>(inData, outData, gpu_workspace, false, 0., false, planar, stream);
+        if (inData.numChannels() == 1)
+            pillow_resize_v2<typename Filter::template Rebind<double, float>, std::uint16_t>(
+                inData, outData, gpu_workspace, false, 0., false, planar, stream, box);
+        else
+            pillow_resize_v2<Filter, std::uint16_t>(inData, outData, gpu_workspace, false, 0., false, planar, stream,
+                                                    box);
         break;
     case ElemType::kS16:
-        pillow_resize_v2<Filter, std::int16_t>(inData, outData, gpu_workspace, false, 0., true, planar, stream);
+        pillow_resize_v2<Filter, std::int16_t>(inData, outData, gpu_workspace, false, 0., true, planar, stream, box);
         break;
     case ElemType::kS32:
-        pillow_resize_v2<Filter, int>(inData, outData, gpu_workspace, false, 0., true, planar, stream);
+        if (inData.numChannels() == 1)
+            pillow_resize_v2<typename Filter::template Rebind<double>, int>(inData, outData, gpu_workspace, false, 0.,
+                                                                            true, planar, stream, box);
+        else
+            pillow_resize_v2<Filter, int>(inData, outData, gpu_workspace, false, 0., true, planar, stream, box);
         break;
     case ElemType::kF32:
-        pillow_resize_v2<Filter, float>(inData, outData, gpu_workspace, false, 0., false, planar, stream);
+        if (inData.numChannels() == 1)
+            pillow_resize_v2<typename Filter::template Rebind<double, float>, float>(
+                inData, outData, gpu_workspace, false, 0., false, planar, stream, box);
+        else
+            pillow_resize_v2<Filter, float>(inData, outData, gpu_workspace, false, 0., false, planar, stream, box);
         break;
     default:
         break;
@@ -3516,24 +4063,38 @@ void pillow_resize_filter(const nvcv::TensorDataAccessStridedImagePlanar &inData
 // Single dtype switch shared by the interleaved and planar paths via the kPlanar template parameter,
 // so the launch table is written once.
 template<typename Filter, bool kPlanar>
-// Only the four types RunPillowResizeVarShape admits appear here. kS8/kS32 reach the tensor
-// dispatch but are rejected before this one, so arms for them were 20 unreachable instantiations.
 void pillow_resize_dispatch_dtype(const nvcv::ImageBatchVarShape &inData, const nvcv::ImageBatchVarShape &outData,
                                   const cvcuda::Workspace &ws, ElemType data_type, cudaStream_t stream)
 {
     switch (data_type)
     {
     case ElemType::kU8:
-        pillow_resize_var_shape<Filter, unsigned char, kPlanar>(inData, outData, ws, false, 0., false, stream);
+        pillow_resize_var_shape<typename Filter::template Rebind<double, int>, unsigned char, kPlanar>(
+            inData, outData, ws, true, 1 << (kPrecisionBits - 1), false, stream);
         break;
     case ElemType::kU16:
-        pillow_resize_var_shape<Filter, std::uint16_t, kPlanar>(inData, outData, ws, false, 0., false, stream);
+        if (inData.uniqueFormat().numChannels() == 1)
+            pillow_resize_var_shape<typename Filter::template Rebind<double, float>, std::uint16_t, kPlanar>(
+                inData, outData, ws, false, 0., false, stream);
+        else
+            pillow_resize_var_shape<Filter, std::uint16_t, kPlanar>(inData, outData, ws, false, 0., false, stream);
         break;
     case ElemType::kS16:
         pillow_resize_var_shape<Filter, std::int16_t, kPlanar>(inData, outData, ws, false, 0., true, stream);
         break;
+    case ElemType::kS32:
+        if (inData.uniqueFormat().numChannels() == 1)
+            pillow_resize_var_shape<typename Filter::template Rebind<double>, int32_t, kPlanar>(
+                inData, outData, ws, false, 0., true, stream);
+        else
+            pillow_resize_var_shape<Filter, int32_t, kPlanar>(inData, outData, ws, false, 0., true, stream);
+        break;
     case ElemType::kF32:
-        pillow_resize_var_shape<Filter, float, kPlanar>(inData, outData, ws, false, 0., false, stream);
+        if (inData.uniqueFormat().numChannels() == 1)
+            pillow_resize_var_shape<typename Filter::template Rebind<double, float>, float, kPlanar>(
+                inData, outData, ws, false, 0., false, stream);
+        else
+            pillow_resize_var_shape<Filter, float, kPlanar>(inData, outData, ws, false, 0., false, stream);
         break;
     default:
         break;
@@ -3610,11 +4171,17 @@ inline void RunPillowResizeTensor(const nvcv::TensorDataStridedCuda &inData, con
     // exceeds INT32_MAX overflows the addressing. Reject those instead of corrupting memory.
     {
         constexpr int64_t kMaxByteExtent = std::numeric_limits<int32_t>::max();
-        const int64_t     interExtent
-            = static_cast<int64_t>(in_N) * in_C * in_H * outAccess->numCols() * ElemSize(data_type);
-        const int64_t maxExtent = std::max(
-            {inAccess->numSamples() * inAccess->sampleStride(), outAccess->numSamples() * outAccess->sampleStride(),
-             inAccess->numRows() * inAccess->rowStride(), outAccess->numRows() * outAccess->rowStride(), interExtent});
+        const bool        native
+            = data_type == ElemType::kU8
+           || (in_C == 1
+               && (data_type == ElemType::kU16 || data_type == ElemType::kS32 || data_type == ElemType::kF32));
+        const bool    verticalFirst = native && PillowVerticalFirst(inAccess->numCols(), in_H, outAccess->numRows());
+        const int64_t interPixels   = verticalFirst ? static_cast<int64_t>(outAccess->numRows()) * inAccess->numCols()
+                                                    : static_cast<int64_t>(in_H) * outAccess->numCols();
+        const int64_t interExtent   = static_cast<int64_t>(in_N) * in_C * interPixels * ElemSize(data_type);
+        const int64_t maxExtent     = std::max(
+                {inAccess->numSamples() * inAccess->sampleStride(), outAccess->numSamples() * outAccess->sampleStride(),
+                 inAccess->numRows() * inAccess->rowStride(), outAccess->numRows() * outAccess->rowStride(), interExtent});
         if (maxExtent > kMaxByteExtent)
         {
             throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT,
@@ -3665,9 +4232,7 @@ inline void RunPillowResizeVarShape(const nvcv::ImageBatchVarShape &inDataBase,
 
     int channels = inDataBase.uniqueFormat().numChannels();
 
-    // Planar 2-channel layout is rejected: there is no defined 2-plane planar format (matches the
-    // Resize and Normalize operators).
-    if (channels > 4 || (isPlanar && channels == 2))
+    if (channels > 4)
     {
         throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT, "Invalid channel number %d", channels);
     }
@@ -3682,19 +4247,20 @@ inline void RunPillowResizeVarShape(const nvcv::ImageBatchVarShape &inDataBase,
     ElemType data_type = ClassifyElemType(inDataBase.uniqueFormat());
 
     if (!(data_type == ElemType::kU8 || data_type == ElemType::kU16 || data_type == ElemType::kS16
-          || data_type == ElemType::kF32))
+          || data_type == ElemType::kS32 || data_type == ElemType::kF32))
     {
         throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT, "Invalid DataType");
     }
 
-    // The horizontally-resized intermediate is one dense image slot per batch entry
-    // (numImages x maxInH x maxOutW x C), and the kernels compute its per-image offsets as 32-bit
-    // products (InterleavedPtr). Reject batches whose intermediate exceeds INT32_MAX bytes instead of
-    // overflowing the addressing and corrupting memory.
+    // Each dense intermediate slot can use either pass order, and its per-image byte offsets are
+    // 32-bit products (InterleavedPtr). Reject batches whose larger intermediate exceeds INT32_MAX
+    // bytes instead of overflowing the addressing and corrupting memory.
     {
         constexpr int64_t kMaxByteExtent = std::numeric_limits<int32_t>::max();
-        const int64_t     interExtent    = static_cast<int64_t>(inDataBase.numImages()) * inDataBase.maxSize().h
-                                  * outDataBase.maxSize().w * channels * ElemSize(data_type);
+        const int64_t     interPixels = std::max(static_cast<int64_t>(inDataBase.maxSize().h) * outDataBase.maxSize().w,
+                                                 static_cast<int64_t>(inDataBase.maxSize().w) * outDataBase.maxSize().h);
+        const int64_t     interExtent
+            = static_cast<int64_t>(inDataBase.numImages()) * interPixels * channels * ElemSize(data_type);
         if (interExtent > kMaxByteExtent)
         {
             throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT,
@@ -3720,40 +4286,55 @@ inline void RunPillowResizeVarShape(const nvcv::ImageBatchVarShape &inDataBase,
 // MaxWorkspaceReq, because the public getWorkspaceRequirements entry points are shared by both.
 // ---------------------------------------------------------------------------------------------
 
-inline double CoeffRegionBytes(int max_support, int inH, int outH, int inW, int outW)
+inline double CoeffRegionBytes(int max_support, int inH, int outH, int inW, int outW,
+                               size_t coefficientSize = sizeof(work_type))
 {
-    return outH * (((1.0 * inH / outH + 1) * max_support * 2 + 1) * sizeof(work_type) + 2 * sizeof(int))
-         + outW * (((1.0 * inW / outW + 1) * max_support * 2 + 1) * sizeof(work_type) + 2 * sizeof(int));
+    return outH * (((1.0 * inH / outH + 1) * max_support * 2 + 1) * coefficientSize + 2 * sizeof(int))
+         + outW * (((1.0 * inW / outW + 1) * max_support * 2 + 1) * coefficientSize + 2 * sizeof(int));
 }
 
 inline cvcuda::WorkspaceRequirements TensorWorkspaceRequirements(int N, int C, int inH, int inW, int outH, int outW,
                                                                  ElemType data_type)
 {
-    int    max_support = 1; //3
-    size_t size        = std::ceil(CoeffRegionBytes(max_support, inH, outH, inW, outW))
-                + static_cast<size_t>(N) * C * inH * outW * ElemSize(data_type)
-                + kInterAlign; // padding to align the intermediate buffer (vector loads/stores)
+    int        max_support = 1; //3
+    const bool scalar
+        = C == 1 && (data_type == ElemType::kU16 || data_type == ElemType::kS32 || data_type == ElemType::kF32);
+    size_t size
+        = std::ceil(CoeffRegionBytes(max_support, inH, outH, inW, outW, scalar ? sizeof(double) : sizeof(work_type)))
+        + static_cast<size_t>(N) * C
+              * ((scalar || data_type == ElemType::kU8) && PillowVerticalFirst(inW, inH, outH)
+                     ? static_cast<size_t>(outH) * inW
+                     : static_cast<size_t>(inH) * outW)
+              * ElemSize(data_type)
+        + kInterAlign; // padding to align the intermediate buffer (vector loads/stores)
     cvcuda::WorkspaceRequirements req{};
     req.cudaMem = {size, 256};
     return req;
 }
 
-inline cvcuda::WorkspaceRequirements VarShapeWorkspaceRequirements(int N, int C, int inH, int inW, int outH, int outW)
+inline cvcuda::WorkspaceRequirements VarShapeWorkspaceRequirements(int N, int C, int inH, int inW, int outH, int outW,
+                                                                   ElemType data_type)
 {
     constexpr size_t kDefaultDeviceAlignment = 256;
 
     cvcuda::WorkspaceRequirements req{};
 
-    int    max_support = 3; // Needed for various filters: cubic needs 2 and Lanczos needs 3. Just use worst case.
-    size_t size        = std::ceil(CoeffRegionBytes(max_support, inH, outH, inW, outW));
+    int        max_support = 3; // Needed for various filters: cubic needs 2 and Lanczos needs 3. Just use worst case.
+    const bool scalar
+        = C == 1 && (data_type == ElemType::kU16 || data_type == ElemType::kS32 || data_type == ElemType::kF32);
+    size_t size
+        = std::ceil(CoeffRegionBytes(max_support, inH, outH, inW, outW, scalar ? sizeof(double) : sizeof(work_type)));
 
-    const size_t metadata_buffer_size = VarShapeMeta::kBytesPerImage * N;
-    size_t       buffer_size          = metadata_buffer_size + size * N;
+    const size_t metadata_buffer_size
+        = (scalar || data_type == ElemType::kU8 ? VarShapeMeta<double>::kBytesPerImage : VarShapeMeta<>::kBytesPerImage)
+        * N;
+    size_t buffer_size = metadata_buffer_size + size * N;
 
     req.hostMem.size      = metadata_buffer_size;
     req.hostMem.alignment = alignof(std::max_align_t);
 
-    buffer_size += static_cast<size_t>(N) * C * inH * outW * sizeof(float);
+    const size_t intermediatePixels = std::max(static_cast<size_t>(inH) * outW, static_cast<size_t>(inW) * outH);
+    buffer_size += static_cast<size_t>(N) * C * intermediatePixels * sizeof(float);
     buffer_size += kInterAlign; // padding to align the float intermediate buffer (vector loads/stores)
 
     req.cudaMem.size      = buffer_size;
@@ -3793,10 +4374,10 @@ WorkspaceRequirements PillowResize::getWorkspaceRequirements(int maxBatchSize, n
     auto     dkind    = static_cast<nvcv::DataKind>(dataKind);
     ElemType dataType = ClassifyElemType(bpc[0], dkind);
 
-    auto req = TensorWorkspaceRequirements(maxBatchSize, maxChannel, maxInSize.h, maxInSize.w, maxOutSize.h,
-                                           maxOutSize.w, dataType);
-    auto reqVarShape
-        = VarShapeWorkspaceRequirements(maxBatchSize, maxChannel, maxInSize.h, maxInSize.w, maxOutSize.h, maxOutSize.w);
+    auto req         = TensorWorkspaceRequirements(maxBatchSize, maxChannel, maxInSize.h, maxInSize.w, maxOutSize.h,
+                                                   maxOutSize.w, dataType);
+    auto reqVarShape = VarShapeWorkspaceRequirements(maxBatchSize, maxChannel, maxInSize.h, maxInSize.w, maxOutSize.h,
+                                                     maxOutSize.w, dataType);
 
     return MaxWorkspaceReq(req, reqVarShape);
 }
@@ -3839,9 +4420,7 @@ void PillowResize::operator()(cudaStream_t stream, const Workspace &ws, const nv
             throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT,
                                   "Input and output tensors must have the same number of channels");
         }
-        // 2-channel planar is unsupported (matches Normalize and the var-shape planar path); 1, 3 and
-        // 4 channel planes are valid.
-        if (inAccess->numChannels() < 1 || inAccess->numChannels() > 4 || inAccess->numChannels() == 2)
+        if (inAccess->numChannels() < 1 || inAccess->numChannels() > 4)
         {
             throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT, "Invalid number of channels");
         }
@@ -3864,3 +4443,5 @@ void PillowResize::operator()(cudaStream_t stream, const Workspace &ws, const nv
 }
 
 } // namespace cvcuda::priv
+
+#include "PillowResizeParams.cuh"

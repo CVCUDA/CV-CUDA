@@ -157,7 +157,6 @@ TEST(LockFreeStack, publishes_nodes_between_threads)
                     {
                         FAIL() << "consumer received only " << count << " of " << seen.size()
                                << " published nodes before the deadline";
-                        return;
                     }
                     std::this_thread::yield();
                     continue;
@@ -212,7 +211,6 @@ TEST(LockFreeStack, publishes_detached_stack_between_threads)
                 if (std::chrono::steady_clock::now() >= deadline)
                 {
                     FAIL() << "consumer received no detached stack before the deadline";
-                    return;
                 }
                 std::this_thread::yield();
                 node = stack.release();

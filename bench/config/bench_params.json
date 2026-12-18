@@ -30,6 +30,11 @@
             "cpp": "bench_advcvtcolor",
             "python": "bench_advcvtcolor.py"
         },
+        "alphacomposite": {
+            "config": "operators/alphacomposite.json",
+            "cpp": "bench_alphacomposite",
+            "python": "bench_alphacomposite.py"
+        },
         "autocontrast": {
             "config": "operators/autocontrast.json",
             "cpp": "bench_autocontrast",
@@ -115,6 +120,16 @@
             "cpp": "bench_cvtcolor",
             "python": "bench_cvtcolor.py"
         },
+        "debayer": {
+            "config": "operators/debayer.json",
+            "cpp": "bench_debayer",
+            "python": "bench_debayer.py"
+        },
+        "elastic": {
+            "config": "operators/elastic.json",
+            "cpp": "bench_elastic",
+            "python": "bench_elastic.py"
+        },
         "erase": {
             "config": "operators/erase.json",
             "cpp": "bench_erase",
@@ -190,6 +205,11 @@
             "cpp": "bench_laplacian",
             "python": "bench_laplacian.py"
         },
+        "lut": {
+            "config": "operators/lut.json",
+            "cpp": "bench_lut",
+            "python": "bench_lut.py"
+        },
         "medianblur": {
             "config": "operators/medianblur.json",
             "cpp": "bench_medianblur",
@@ -239,6 +259,11 @@
             "config": "operators/pairwisematcher.json",
             "cpp": "bench_pairwisematcher",
             "python": "bench_pairwisematcher.py"
+        },
+        "paste": {
+            "config": "operators/paste.json",
+            "cpp": "bench_paste",
+            "python": "bench_paste.py"
         },
         "pillowresize": {
             "config": "operators/pillowresize.json",

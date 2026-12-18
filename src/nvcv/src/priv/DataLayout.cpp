@@ -74,59 +74,74 @@ bool operator<(const PackingData &a, const PackingData &b)
 #define STRINGIZE(x) #x
 
 const std::map<NVCVPacking, PackingData> g_packingToData = {
-#define DEF_PACK1(x)                                                                     \
-    {                                                                                    \
-        NVCV_PACKING_X##x,                                                               \
-        {                                                                                \
-            STRINGIZE(NVCV_PACKING_X##x),                                                \
-            {                                                                            \
-                NVCV_ORDER_LSB, util::RoundUpNextPowerOfTwo(x / 8), NVCV_SWIZZLE_0000, x \
-            }                                                                            \
-        }                                                                                \
+#define DEF_PACK1(x)                                                                   \
+    {                                                                                  \
+        NVCV_PACKING_X##x,                                                             \
+        {                                                                              \
+            STRINGIZE(NVCV_PACKING_X##x),                                              \
+            {                                                                          \
+                NVCV_ORDER_LSB, util::RoundUpNextPowerOfTwo(x / 8), NVCV_SWIZZLE_0000, \
+                {                                                                      \
+                    x                                                                  \
+                }                                                                      \
+            }                                                                          \
+        }                                                                              \
     }
 
-#define DEF_PACK2(x, y)                                                                           \
-    {                                                                                             \
-        NVCV_PACKING_X##x##Y##y,                                                                  \
-        {                                                                                         \
-            STRINGIZE(NVCV_PACKING_X##x##Y##y),                                                   \
-            {                                                                                     \
-                NVCV_ORDER_LSB, util::RoundUpNextPowerOfTwo((x + y) / 8), NVCV_SWIZZLE_0000, x, y \
-            }                                                                                     \
-        }                                                                                         \
+#define DEF_PACK2(x, y)                                                                      \
+    {                                                                                        \
+        NVCV_PACKING_X##x##Y##y,                                                             \
+        {                                                                                    \
+            STRINGIZE(NVCV_PACKING_X##x##Y##y),                                              \
+            {                                                                                \
+                NVCV_ORDER_LSB, util::RoundUpNextPowerOfTwo((x + y) / 8), NVCV_SWIZZLE_0000, \
+                {                                                                            \
+                    x, y                                                                     \
+                }                                                                            \
+            }                                                                                \
+        }                                                                                    \
     }
 
-#define DEF_PACK3(x, y, z)                                                                               \
-    {                                                                                                    \
-        NVCV_PACKING_X##x##Y##y##Z##z,                                                                   \
-        {                                                                                                \
-            STRINGIZE(NVCV_PACKING_X##x##Y##y##Z##z),                                                    \
-            {                                                                                            \
-                NVCV_ORDER_LSB, util::RoundUpNextPowerOfTwo((x + y + z) / 8), NVCV_SWIZZLE_0000, x, y, z \
-            }                                                                                            \
-        }                                                                                                \
+#define DEF_PACK3(x, y, z)                                                                       \
+    {                                                                                            \
+        NVCV_PACKING_X##x##Y##y##Z##z,                                                           \
+        {                                                                                        \
+            STRINGIZE(NVCV_PACKING_X##x##Y##y##Z##z),                                            \
+            {                                                                                    \
+                NVCV_ORDER_LSB, util::RoundUpNextPowerOfTwo((x + y + z) / 8), NVCV_SWIZZLE_0000, \
+                {                                                                                \
+                    x, y, z                                                                      \
+                }                                                                                \
+            }                                                                                    \
+        }                                                                                        \
     }
 
-#define DEF_PACK4(x, y, z, w)                                                                                   \
-    {                                                                                                           \
-        NVCV_PACKING_X##x##Y##y##Z##z##W##w,                                                                    \
-        {                                                                                                       \
-            STRINGIZE(NVCV_PACKING_X##x##Y##y##Z##z##W##w),                                                     \
-            {                                                                                                   \
-                NVCV_ORDER_LSB, util::RoundUpNextPowerOfTwo((x + y + z + w) / 8), NVCV_SWIZZLE_0000, x, y, z, w \
-            }                                                                                                   \
-        }                                                                                                       \
+#define DEF_PACK4(x, y, z, w)                                                                        \
+    {                                                                                                \
+        NVCV_PACKING_X##x##Y##y##Z##z##W##w,                                                         \
+        {                                                                                            \
+            STRINGIZE(NVCV_PACKING_X##x##Y##y##Z##z##W##w),                                          \
+            {                                                                                        \
+                NVCV_ORDER_LSB, util::RoundUpNextPowerOfTwo((x + y + z + w) / 8), NVCV_SWIZZLE_0000, \
+                {                                                                                    \
+                    x, y, z, w                                                                       \
+                }                                                                                    \
+            }                                                                                        \
+        }                                                                                            \
     }
 
-#define DEF_FIX_PACK2(x, y)                                                                                            \
-    {                                                                                                                  \
-        NVCV_PACKING_X##x##_Y##y,                                                                                      \
-        {                                                                                                              \
-            STRINGIZE(NVCV_PACKING_X##x##_Y##y),                                                                       \
-            {                                                                                                          \
-                NVCV_ORDER_MSB, util::RoundUpNextPowerOfTwo((x == y) ? (x / 8) : (x + y) / 8), NVCV_SWIZZLE_0000, x, y \
-            }                                                                                                          \
-        }                                                                                                              \
+#define DEF_FIX_PACK2(x, y)                                                                                       \
+    {                                                                                                             \
+        NVCV_PACKING_X##x##_Y##y,                                                                                 \
+        {                                                                                                         \
+            STRINGIZE(NVCV_PACKING_X##x##_Y##y),                                                                  \
+            {                                                                                                     \
+                NVCV_ORDER_MSB, util::RoundUpNextPowerOfTwo((x == y) ? (x / 8) : (x + y) / 8), NVCV_SWIZZLE_0000, \
+                {                                                                                                 \
+                    x, y                                                                                          \
+                }                                                                                                 \
+            }                                                                                                     \
+        }                                                                                                         \
     }
 #define DEF_FIX_PACK3(x, y, z)                                                                               \
     {                                                                                                        \
@@ -135,7 +150,10 @@ const std::map<NVCVPacking, PackingData> g_packingToData = {
             STRINGIZE(NVCV_PACKING_X##x##_Y##y##_Z##z),                                                      \
             {                                                                                                \
                 NVCV_ORDER_MSB, util::RoundUpNextPowerOfTwo((x == y && y == z) ? (x / 8) : (x + y + z) / 8), \
-                    NVCV_SWIZZLE_0000, x, y, z                                                               \
+                    NVCV_SWIZZLE_0000,                                                                       \
+                {                                                                                            \
+                    x, y, z                                                                                  \
+                }                                                                                            \
             }                                                                                                \
         }                                                                                                    \
     }
@@ -148,31 +166,40 @@ const std::map<NVCVPacking, PackingData> g_packingToData = {
             {                                                                                                  \
                 NVCV_ORDER_MSB,                                                                                \
                     util::RoundUpNextPowerOfTwo((x == y && y == z && z == w) ? (x / 8) : (x + y + z + w) / 8), \
-                    NVCV_SWIZZLE_0000, x, y, z, w                                                              \
+                    NVCV_SWIZZLE_0000,                                                                         \
+                {                                                                                              \
+                    x, y, z, w                                                                                 \
+                }                                                                                              \
             }                                                                                                  \
         }                                                                                                      \
     }
 
-#define DEF_MSB_PACK1(x, bx)                                                                        \
-    {                                                                                               \
-        NVCV_PACKING_X##x##b##bx,                                                                   \
-        {                                                                                           \
-            STRINGIZE(NVCV_PACKING_X##x##b##bx),                                                    \
-            {                                                                                       \
-                NVCV_ORDER_MSB, util::RoundUpNextPowerOfTwo((x + bx) / 8), NVCV_SWIZZLE_X000, x, bx \
-            }                                                                                       \
-        }                                                                                           \
+#define DEF_MSB_PACK1(x, bx)                                                                  \
+    {                                                                                         \
+        NVCV_PACKING_X##x##b##bx,                                                             \
+        {                                                                                     \
+            STRINGIZE(NVCV_PACKING_X##x##b##bx),                                              \
+            {                                                                                 \
+                NVCV_ORDER_MSB, util::RoundUpNextPowerOfTwo((x + bx) / 8), NVCV_SWIZZLE_X000, \
+                {                                                                             \
+                    x, bx                                                                     \
+                }                                                                             \
+            }                                                                                 \
+        }                                                                                     \
     }
 
-#define DEF_LSB_PACK1(bx, x)                                                                        \
-    {                                                                                               \
-        NVCV_PACKING_b##bx##X##x,                                                                   \
-        {                                                                                           \
-            STRINGIZE(NVCV_PACKING_b##bx##X##x),                                                    \
-            {                                                                                       \
-                NVCV_ORDER_LSB, util::RoundUpNextPowerOfTwo((x + bx) / 8), NVCV_SWIZZLE_Y000, bx, x \
-            }                                                                                       \
-        }                                                                                           \
+#define DEF_LSB_PACK1(bx, x)                                                                  \
+    {                                                                                         \
+        NVCV_PACKING_b##bx##X##x,                                                             \
+        {                                                                                     \
+            STRINGIZE(NVCV_PACKING_b##bx##X##x),                                              \
+            {                                                                                 \
+                NVCV_ORDER_LSB, util::RoundUpNextPowerOfTwo((x + bx) / 8), NVCV_SWIZZLE_Y000, \
+                {                                                                             \
+                    bx, x                                                                     \
+                }                                                                             \
+            }                                                                                 \
+        }                                                                                     \
     }
 
 #define DEF_FIX_MSB_PACK2(x, bx, y, by)                                                                       \
@@ -183,7 +210,10 @@ const std::map<NVCVPacking, PackingData> g_packingToData = {
             {                                                                                                 \
                 NVCV_ORDER_MSB,                                                                               \
                     util::RoundUpNextPowerOfTwo((x + bx) == (y + by) ? (x + bx) / 8 : (x + bx + y + by) / 8), \
-                    NVCV_SWIZZLE_XZ00, x, bx, y, by                                                           \
+                    NVCV_SWIZZLE_XZ00,                                                                        \
+                {                                                                                             \
+                    x, bx, y, by                                                                              \
+                }                                                                                             \
             }                                                                                                 \
         }                                                                                                     \
     }
@@ -196,42 +226,54 @@ const std::map<NVCVPacking, PackingData> g_packingToData = {
             {                                                                                                 \
                 NVCV_ORDER_LSB,                                                                               \
                     util::RoundUpNextPowerOfTwo((x + bx) == (y + by) ? (x + bx) / 8 : (x + bx + y + by) / 8), \
-                    NVCV_SWIZZLE_YW00, bx, x, by, y                                                           \
+                    NVCV_SWIZZLE_YW00,                                                                        \
+                {                                                                                             \
+                    bx, x, by, y                                                                              \
+                }                                                                                             \
             }                                                                                                 \
         }                                                                                                     \
     }
 
-#define DEF_LSB_PACK3(bx, x, y, z)                                                                                \
-    {                                                                                                             \
-        NVCV_PACKING_b##bx##X##x##Y##y##Z##z,                                                                     \
-        {                                                                                                         \
-            STRINGIZE(NVCV_PACKING_b##bx##X##x##Y##y##Z##z),                                                      \
-            {                                                                                                     \
-                NVCV_ORDER_LSB, util::RoundUpNextPowerOfTwo((bx + x + y + z) / 8), NVCV_SWIZZLE_YZW0, bx, x, y, z \
-            }                                                                                                     \
-        }                                                                                                         \
+#define DEF_LSB_PACK3(bx, x, y, z)                                                                    \
+    {                                                                                                 \
+        NVCV_PACKING_b##bx##X##x##Y##y##Z##z,                                                         \
+        {                                                                                             \
+            STRINGIZE(NVCV_PACKING_b##bx##X##x##Y##y##Z##z),                                          \
+            {                                                                                         \
+                NVCV_ORDER_LSB, util::RoundUpNextPowerOfTwo((bx + x + y + z) / 8), NVCV_SWIZZLE_YZW0, \
+                {                                                                                     \
+                    bx, x, y, z                                                                       \
+                }                                                                                     \
+            }                                                                                         \
+        }                                                                                             \
     }
 
-#define DEF_MSB_PACK3(x, y, z, bz)                                                                                \
-    {                                                                                                             \
-        NVCV_PACKING_X##x##Y##y##Z##z##b##bz,                                                                     \
-        {                                                                                                         \
-            STRINGIZE(NVCV_PACKING_b##bx##X##x##Y##y##Z##z),                                                      \
-            {                                                                                                     \
-                NVCV_ORDER_MSB, util::RoundUpNextPowerOfTwo((x + y + z + bz) / 8), NVCV_SWIZZLE_XYZ0, x, y, z, bz \
-            }                                                                                                     \
-        }                                                                                                         \
+#define DEF_MSB_PACK3(x, y, z, bz)                                                                    \
+    {                                                                                                 \
+        NVCV_PACKING_X##x##Y##y##Z##z##b##bz,                                                         \
+        {                                                                                             \
+            STRINGIZE(NVCV_PACKING_b##bx##X##x##Y##y##Z##z),                                          \
+            {                                                                                         \
+                NVCV_ORDER_MSB, util::RoundUpNextPowerOfTwo((x + y + z + bz) / 8), NVCV_SWIZZLE_XYZ0, \
+                {                                                                                     \
+                    x, y, z, bz                                                                       \
+                }                                                                                     \
+            }                                                                                         \
+        }                                                                                             \
     }
 
-#define DEF_LSB_PACK4(x, y, z, w)                                                                               \
-    {                                                                                                           \
-        NVCV_PACKING_X##x##Y##y##Z##z##W##w,                                                                    \
-        {                                                                                                       \
-            STRINGIZE(NVCV_PACKING_X##x##Y##y##Z##z##W##w),                                                     \
-            {                                                                                                   \
-                NVCV_ORDER_LSB, util::RoundUpNextPowerOfTwo((x + y + z + w) / 8), NVCV_SWIZZLE_0000, x, y, z, w \
-            }                                                                                                   \
-        }                                                                                                       \
+#define DEF_LSB_PACK4(x, y, z, w)                                                                    \
+    {                                                                                                \
+        NVCV_PACKING_X##x##Y##y##Z##z##W##w,                                                         \
+        {                                                                                            \
+            STRINGIZE(NVCV_PACKING_X##x##Y##y##Z##z##W##w),                                          \
+            {                                                                                        \
+                NVCV_ORDER_LSB, util::RoundUpNextPowerOfTwo((x + y + z + w) / 8), NVCV_SWIZZLE_0000, \
+                {                                                                                    \
+                    x, y, z, w                                                                       \
+                }                                                                                    \
+            }                                                                                        \
+        }                                                                                            \
     }
 
     DEF_PACK1(1),
@@ -313,10 +355,10 @@ const std::map<NVCVPacking, PackingData> g_packingToData = {
 // clang-format off
 #define CLANGFORMAT_WAR                                                             \
     {NVCV_PACKING_0,            {"NVCV_PACKING_0",            {NVCV_ORDER_LSB, 0,NVCV_SWIZZLE_0000}}},          \
-    {NVCV_PACKING_X8_Y8__X8_Z8, {"NVCV_PACKING_X8_Y8__X8_Z8", {NVCV_ORDER_MSB, 1, NVCV_SWIZZLE_XYXZ, 8, 8, 8, 8}}}, \
-    {NVCV_PACKING_Y8_X8__Z8_X8, {"NVCV_PACKING_Y8_X8__Z8_X8", {NVCV_ORDER_MSB, 1, NVCV_SWIZZLE_YXZX, 8, 8, 8, 8}}}, \
-    {NVCV_PACKING_X5Y5b1Z5,     {"NVCV_PACKING_X5Y5b1Z5",     {NVCV_ORDER_LSB, 2,NVCV_SWIZZLE_XYW0, 5, 5, 1, 5}}}, \
-    {NVCV_PACKING_X32_Y24b8,    {"NVCV_PACKING_X32_Y24b8",     {NVCV_ORDER_MSB,4, NVCV_SWIZZLE_XY00, 32, 24, 8, 0}}}
+    {NVCV_PACKING_X8_Y8__X8_Z8, {"NVCV_PACKING_X8_Y8__X8_Z8", {NVCV_ORDER_MSB, 1, NVCV_SWIZZLE_XYXZ, {8, 8, 8, 8}}}}, \
+    {NVCV_PACKING_Y8_X8__Z8_X8, {"NVCV_PACKING_Y8_X8__Z8_X8", {NVCV_ORDER_MSB, 1, NVCV_SWIZZLE_YXZX, {8, 8, 8, 8}}}}, \
+    {NVCV_PACKING_X5Y5b1Z5,     {"NVCV_PACKING_X5Y5b1Z5",     {NVCV_ORDER_LSB, 2,NVCV_SWIZZLE_XYW0, {5, 5, 1, 5}}}}, \
+    {NVCV_PACKING_X32_Y24b8,    {"NVCV_PACKING_X32_Y24b8",     {NVCV_ORDER_MSB,4, NVCV_SWIZZLE_XY00, {32, 24, 8, 0}}}}
     CLANGFORMAT_WAR,
     // clang-format on
 };
@@ -921,6 +963,7 @@ const char *GetName(NVCVDataKind dataKind)
         ENUM_CASE(NVCV_DATA_KIND_SIGNED);
         ENUM_CASE(NVCV_DATA_KIND_FLOAT);
         ENUM_CASE(NVCV_DATA_KIND_COMPLEX);
+        ENUM_CASE(NVCV_DATA_KIND_BFLOAT);
 #undef ENUM_CASE
     }
     priv::CoreTLS &tls = priv::GetCoreTLS();

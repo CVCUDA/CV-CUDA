@@ -64,34 +64,34 @@ def test_op_gamma_contrastvarshape(
     max_gamma,
 ):
 
-    input = util.create_image_batch(
+    input_data = util.create_image_batch(
         nimages, format, max_size=max_size, max_random=max_pixel, rng=RNG
     )
 
     gamma = util.create_tensor((nimages), np.float32, "N", max_gamma, rng=RNG)
 
-    out = cvcuda.gamma_contrast(input, gamma)
+    out = cvcuda.gamma_contrast(input_data, gamma)
 
-    assert len(out) == len(input)
-    assert out.capacity == input.capacity
-    assert out.uniqueformat == input.uniqueformat
-    assert out.maxsize == input.maxsize
+    assert len(out) == len(input_data)
+    assert out.capacity == input_data.capacity
+    assert out.uniqueformat == input_data.uniqueformat
+    assert out.maxsize == input_data.maxsize
 
     stream = cvcuda.Stream()
 
-    out = util.clone_image_batch(input)
+    out = util.clone_image_batch(input_data)
 
     tmp = cvcuda.gamma_contrast_into(
-        src=input,
+        src=input_data,
         dst=out,
         gamma=gamma,
         stream=stream,
     )
     assert tmp is out
-    assert len(out) == len(input)
-    assert out.capacity == input.capacity
-    assert out.uniqueformat == input.uniqueformat
-    assert out.maxsize == input.maxsize
+    assert len(out) == len(input_data)
+    assert out.capacity == input_data.capacity
+    assert out.uniqueformat == input_data.uniqueformat
+    assert out.maxsize == input_data.maxsize
 
 
 @pytest.mark.parametrize(

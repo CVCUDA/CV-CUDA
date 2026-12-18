@@ -153,7 +153,7 @@ def test_torch_secondary_runs_on_caller_stream(torch, monkeypatch, name, call):
     expected = call(image, extras[name]()).clone()
     torch.cuda.synchronize()
 
-    native = getattr(cvcuda, "remap" if name == "elastic" else "erase")
+    native = getattr(cvcuda, name)
     seen = []
 
     def spy(*args, **kwargs):

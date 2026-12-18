@@ -178,140 +178,185 @@ class PackingTests : public t::TestWithParam<PackingTestParams>
 {
 };
 
-#define DEF_PACK1(x)                                      \
-    PackingTestParams                                     \
-    {                                                     \
-        NVCV_PACKING_X##x, {x},                           \
-        {                                                 \
-            NVCV_ORDER_LSB, (x / 8), NVCV_SWIZZLE_X000, x \
-        }                                                 \
+#define DEF_PACK1(x)                                    \
+    PackingTestParams                                   \
+    {                                                   \
+        NVCV_PACKING_X##x, {x},                         \
+        {                                               \
+            NVCV_ORDER_LSB, (x / 8), NVCV_SWIZZLE_X000, \
+            {                                           \
+                x                                       \
+            }                                           \
+        }                                               \
     }
 
-#define DEF_PACK2(x, y)                                            \
-    PackingTestParams                                              \
-    {                                                              \
-        NVCV_PACKING_X##x##Y##y, {x, y},                           \
-        {                                                          \
-            NVCV_ORDER_LSB, ((x + y) / 8), NVCV_SWIZZLE_XY00, x, y \
-        }                                                          \
+#define DEF_PACK2(x, y)                                       \
+    PackingTestParams                                         \
+    {                                                         \
+        NVCV_PACKING_X##x##Y##y, {x, y},                      \
+        {                                                     \
+            NVCV_ORDER_LSB, ((x + y) / 8), NVCV_SWIZZLE_XY00, \
+            {                                                 \
+                x, y                                          \
+            }                                                 \
+        }                                                     \
     }
 
-#define DEF_PACK3(x, y, z)                                                \
-    PackingTestParams                                                     \
-    {                                                                     \
-        NVCV_PACKING_X##x##Y##y##Z##z, {x, y, z},                         \
-        {                                                                 \
-            NVCV_ORDER_LSB, ((x + y + z) / 8), NVCV_SWIZZLE_XYZ0, x, y, z \
-        }                                                                 \
+#define DEF_PACK3(x, y, z)                                        \
+    PackingTestParams                                             \
+    {                                                             \
+        NVCV_PACKING_X##x##Y##y##Z##z, {x, y, z},                 \
+        {                                                         \
+            NVCV_ORDER_LSB, ((x + y + z) / 8), NVCV_SWIZZLE_XYZ0, \
+            {                                                     \
+                x, y, z                                           \
+            }                                                     \
+        }                                                         \
     }
 
-#define DEF_PACK4(x, y, z, w)                                                    \
-    PackingTestParams                                                            \
-    {                                                                            \
-        NVCV_PACKING_X##x##Y##y##Z##z##W##w, {x, y, z, w},                       \
-        {                                                                        \
-            NVCV_ORDER_LSB, ((x + y + z + w) / 8), NVCV_SWIZZLE_XYZW, x, y, z, w \
-        }                                                                        \
+#define DEF_PACK4(x, y, z, w)                                         \
+    PackingTestParams                                                 \
+    {                                                                 \
+        NVCV_PACKING_X##x##Y##y##Z##z##W##w, {x, y, z, w},            \
+        {                                                             \
+            NVCV_ORDER_LSB, ((x + y + z + w) / 8), NVCV_SWIZZLE_XYZW, \
+            {                                                         \
+                x, y, z, w                                            \
+            }                                                         \
+        }                                                             \
     }
 
-#define DEF_FIX_PACK1(x)                                  \
-    PackingTestParams                                     \
-    {                                                     \
-        NVCV_PACKING_X##x, {x},                           \
-        {                                                 \
-            NVCV_ORDER_MSB, (x / 8), NVCV_SWIZZLE_X000, x \
-        }                                                 \
+#define DEF_FIX_PACK1(x)                                \
+    PackingTestParams                                   \
+    {                                                   \
+        NVCV_PACKING_X##x, {x},                         \
+        {                                               \
+            NVCV_ORDER_MSB, (x / 8), NVCV_SWIZZLE_X000, \
+            {                                           \
+                x                                       \
+            }                                           \
+        }                                               \
     }
 
-#define DEF_FIX_PACK2(x, y)                                  \
-    PackingTestParams                                        \
-    {                                                        \
-        NVCV_PACKING_X##x##_Y##y, {x, y},                    \
-        {                                                    \
-            NVCV_ORDER_MSB, (x / 8), NVCV_SWIZZLE_XY00, x, y \
-        }                                                    \
+#define DEF_FIX_PACK2(x, y)                             \
+    PackingTestParams                                   \
+    {                                                   \
+        NVCV_PACKING_X##x##_Y##y, {x, y},               \
+        {                                               \
+            NVCV_ORDER_MSB, (x / 8), NVCV_SWIZZLE_XY00, \
+            {                                           \
+                x, y                                    \
+            }                                           \
+        }                                               \
     }
 
-#define DEF_FIX_PACK3(x, y, z)                                  \
-    PackingTestParams                                           \
-    {                                                           \
-        NVCV_PACKING_X##x##_Y##y##_Z##z, {x, y, z},             \
-        {                                                       \
-            NVCV_ORDER_MSB, (x / 8), NVCV_SWIZZLE_XYZ0, x, y, z \
-        }                                                       \
+#define DEF_FIX_PACK3(x, y, z)                          \
+    PackingTestParams                                   \
+    {                                                   \
+        NVCV_PACKING_X##x##_Y##y##_Z##z, {x, y, z},     \
+        {                                               \
+            NVCV_ORDER_MSB, (x / 8), NVCV_SWIZZLE_XYZ0, \
+            {                                           \
+                x, y, z                                 \
+            }                                           \
+        }                                               \
     }
 
-#define DEF_FIX_PACK4(x, y, z, w)                                  \
-    PackingTestParams                                              \
-    {                                                              \
-        NVCV_PACKING_X##x##_Y##y##_Z##z##_W##w, {x, y, z, w},      \
-        {                                                          \
-            NVCV_ORDER_MSB, (x / 8), NVCV_SWIZZLE_XYZW, x, y, z, w \
-        }                                                          \
+#define DEF_FIX_PACK4(x, y, z, w)                             \
+    PackingTestParams                                         \
+    {                                                         \
+        NVCV_PACKING_X##x##_Y##y##_Z##z##_W##w, {x, y, z, w}, \
+        {                                                     \
+            NVCV_ORDER_MSB, (x / 8), NVCV_SWIZZLE_XYZW,       \
+            {                                                 \
+                x, y, z, w                                    \
+            }                                                 \
+        }                                                     \
     }
 
-#define DEF_MSB_PACK1(x, bx)                                         \
-    {                                                                \
-        NVCV_PACKING_X##x##b##bx, {x},                               \
-        {                                                            \
-            NVCV_ORDER_MSB, ((x + bx) / 8), NVCV_SWIZZLE_X000, x, bx \
-        }                                                            \
+#define DEF_MSB_PACK1(x, bx)                                   \
+    {                                                          \
+        NVCV_PACKING_X##x##b##bx, {x},                         \
+        {                                                      \
+            NVCV_ORDER_MSB, ((x + bx) / 8), NVCV_SWIZZLE_X000, \
+            {                                                  \
+                x, bx                                          \
+            }                                                  \
+        }                                                      \
     }
 
-#define DEF_LSB_PACK1(bx, x)                                         \
-    {                                                                \
-        NVCV_PACKING_b##bx##X##x, {x},                               \
-        {                                                            \
-            NVCV_ORDER_LSB, ((bx + x) / 8), NVCV_SWIZZLE_Y000, bx, x \
-        }                                                            \
+#define DEF_LSB_PACK1(bx, x)                                   \
+    {                                                          \
+        NVCV_PACKING_b##bx##X##x, {x},                         \
+        {                                                      \
+            NVCV_ORDER_LSB, ((bx + x) / 8), NVCV_SWIZZLE_Y000, \
+            {                                                  \
+                bx, x                                          \
+            }                                                  \
+        }                                                      \
     }
 
-#define DEF_FIX_MSB_PACK2(x, bx, y, by)                                     \
-    {                                                                       \
-        NVCV_PACKING_X##x##b##bx##_Y##y##b##by, {x, y},                     \
-        {                                                                   \
-            NVCV_ORDER_MSB, ((bx + x) / 8), NVCV_SWIZZLE_XZ00, x, bx, y, by \
-        }                                                                   \
+#define DEF_FIX_MSB_PACK2(x, bx, y, by)                        \
+    {                                                          \
+        NVCV_PACKING_X##x##b##bx##_Y##y##b##by, {x, y},        \
+        {                                                      \
+            NVCV_ORDER_MSB, ((bx + x) / 8), NVCV_SWIZZLE_XZ00, \
+            {                                                  \
+                x, bx, y, by                                   \
+            }                                                  \
+        }                                                      \
     }
 
-#define DEF_FIX_LSB_PACK2(bx, x, by, y)                                     \
-    {                                                                       \
-        NVCV_PACKING_b##bx##X##x##_Y##y##b##by, {x, y},                     \
-        {                                                                   \
-            NVCV_ORDER_MSB, ((bx + x) / 8), NVCV_SWIZZLE_YW00, bx, x, by, y \
-        }                                                                   \
+#define DEF_FIX_LSB_PACK2(bx, x, by, y)                        \
+    {                                                          \
+        NVCV_PACKING_b##bx##X##x##_Y##y##b##by, {x, y},        \
+        {                                                      \
+            NVCV_ORDER_MSB, ((bx + x) / 8), NVCV_SWIZZLE_YW00, \
+            {                                                  \
+                bx, x, by, y                                   \
+            }                                                  \
+        }                                                      \
     }
 
-#define DEF_LSB_PACK3(bx, x, y, z)                                                 \
-    {                                                                              \
-        NVCV_PACKING_b##bx##X##x##Y##y##Z##z, {x, y, z},                           \
-        {                                                                          \
-            NVCV_ORDER_LSB, ((bx + x + y + z) / 8), NVCV_SWIZZLE_YZW0, bx, x, y, z \
-        }                                                                          \
+#define DEF_LSB_PACK3(bx, x, y, z)                                     \
+    {                                                                  \
+        NVCV_PACKING_b##bx##X##x##Y##y##Z##z, {x, y, z},               \
+        {                                                              \
+            NVCV_ORDER_LSB, ((bx + x + y + z) / 8), NVCV_SWIZZLE_YZW0, \
+            {                                                          \
+                bx, x, y, z                                            \
+            }                                                          \
+        }                                                              \
     }
 
-#define DEF_MSB_PACK3(x, y, z, bz)                                                 \
-    {                                                                              \
-        NVCV_PACKING_X##x##Y##y##Z##z##b##bz, {x, y, z},                           \
-        {                                                                          \
-            NVCV_ORDER_MSB, ((x + y + z + bz) / 8), NVCV_SWIZZLE_XYZ0, x, y, z, bz \
-        }                                                                          \
+#define DEF_MSB_PACK3(x, y, z, bz)                                     \
+    {                                                                  \
+        NVCV_PACKING_X##x##Y##y##Z##z##b##bz, {x, y, z},               \
+        {                                                              \
+            NVCV_ORDER_MSB, ((x + y + z + bz) / 8), NVCV_SWIZZLE_XYZ0, \
+            {                                                          \
+                x, y, z, bz                                            \
+            }                                                          \
+        }                                                              \
     }
 
-#define DEF_LSB_PACK4(x, y, z, w)                                                \
-    {                                                                            \
-        NVCV_PACKING_X##x##Y##y##Z##z##W##w, {x, y, z, w},                       \
-        {                                                                        \
-            NVCV_ORDER_LSB, ((x + y + z + w) / 8), NVCV_SWIZZLE_XYZW, x, y, z, w \
-        }                                                                        \
+#define DEF_LSB_PACK4(x, y, z, w)                                     \
+    {                                                                 \
+        NVCV_PACKING_X##x##Y##y##Z##z##W##w, {x, y, z, w},            \
+        {                                                             \
+            NVCV_ORDER_LSB, ((x + y + z + w) / 8), NVCV_SWIZZLE_XYZW, \
+            {                                                         \
+                x, y, z, w                                            \
+            }                                                         \
+        }                                                             \
     }
 
 const std::vector<PackingTestParams> g_packingParams = {
-    {           NVCV_PACKING_0,          {0},            {NVCV_ORDER_LSB, 0, NVCV_SWIZZLE_0000, 0}},
-    {NVCV_PACKING_X8_Y8__X8_Z8, {8, 8, 8, 8},   {NVCV_ORDER_MSB, 1, NVCV_SWIZZLE_XYXZ, 8, 8, 8, 8}},
-    {NVCV_PACKING_Y8_X8__Z8_X8, {8, 8, 8, 8},   {NVCV_ORDER_MSB, 1, NVCV_SWIZZLE_YXZX, 8, 8, 8, 8}},
-    {    NVCV_PACKING_X5Y5b1Z5, {5, 5, 5, 0},   {NVCV_ORDER_LSB, 2, NVCV_SWIZZLE_XYW0, 5, 5, 1, 5}},
-    {   NVCV_PACKING_X32_Y24b8,     {32, 24}, {NVCV_ORDER_MSB, 4, NVCV_SWIZZLE_XY00, 32, 24, 8, 0}},
+    {           NVCV_PACKING_0,          {0},            {NVCV_ORDER_LSB, 0, NVCV_SWIZZLE_0000, {0}}},
+    {NVCV_PACKING_X8_Y8__X8_Z8, {8, 8, 8, 8},   {NVCV_ORDER_MSB, 1, NVCV_SWIZZLE_XYXZ, {8, 8, 8, 8}}},
+    {NVCV_PACKING_Y8_X8__Z8_X8, {8, 8, 8, 8},   {NVCV_ORDER_MSB, 1, NVCV_SWIZZLE_YXZX, {8, 8, 8, 8}}},
+    {    NVCV_PACKING_X5Y5b1Z5, {5, 5, 5, 0},   {NVCV_ORDER_LSB, 2, NVCV_SWIZZLE_XYW0, {5, 5, 1, 5}}},
+    {   NVCV_PACKING_X32_Y24b8,     {32, 24}, {NVCV_ORDER_MSB, 4, NVCV_SWIZZLE_XY00, {32, 24, 8, 0}}},
 
     DEF_PACK1(1),
     DEF_FIX_PACK1(1),
@@ -515,7 +560,6 @@ TEST(PackingTests, valid_values)
 {
     std::unordered_set<PackingTestParams, HashPackingTestParams> packingList(g_packingParams.begin(),
                                                                              g_packingParams.end());
-    size_t                                                       counter = 0;
 
     PackingTestParams p;
     p.params.alignment = 0; // don't care
@@ -606,8 +650,6 @@ TEST(PackingTests, valid_values)
                 p.params.bits[2] = bitsZ;
                 swc[2]           = p.params.bits[2] != 0 ? NVCV_CHANNEL_Z : NVCV_CHANNEL_0;
                 ASSERT_NO_FATAL_FAILURE(testPackingForBitsZ(bitsX));
-
-                ++counter;
             }
         }
     }

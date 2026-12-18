@@ -59,16 +59,16 @@ RNG = np.random.default_rng(0)
     ],
 )
 def test_op_laplacian(input_args, ksize, scale, border):
-    input = cvcuda.Tensor(*input_args)
-    out = cvcuda.laplacian(input, ksize, scale, border)
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    input_tensor = cvcuda.Tensor(*input_args)
+    out = cvcuda.laplacian(input_tensor, ksize, scale, border)
+    assert out.layout == input_tensor.layout
+    assert out.shape == input_tensor.shape
+    assert out.dtype == input_tensor.dtype
 
     stream = cvcuda.Stream()
-    out = cvcuda.Tensor(input.shape, input.dtype, input.layout)
+    out = cvcuda.Tensor(input_tensor.shape, input_tensor.dtype, input_tensor.layout)
     tmp = cvcuda.laplacian_into(
-        src=input,
+        src=input_tensor,
         dst=out,
         ksize=ksize,
         scale=scale,
@@ -76,9 +76,9 @@ def test_op_laplacian(input_args, ksize, scale, border):
         stream=stream,
     )
     assert tmp is out
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    assert out.layout == input_tensor.layout
+    assert out.shape == input_tensor.shape
+    assert out.dtype == input_tensor.dtype
 
 
 @pytest.mark.parametrize(
@@ -135,7 +135,7 @@ def test_op_laplacianvarshape(
     num_images, img_format, img_size, max_pixel, max_ksize, max_scale, border
 ):
 
-    input = util.create_image_batch(
+    input_batch = util.create_image_batch(
         num_images, img_format, size=img_size, max_random=max_pixel, rng=RNG
     )
 
@@ -155,20 +155,20 @@ def test_op_laplacianvarshape(
     )
 
     out = cvcuda.laplacian(
-        input,
+        input_batch,
         ksize,
         scale,
         border,
     )
-    assert len(out) == len(input)
-    assert out.capacity == input.capacity
-    assert out.uniqueformat == input.uniqueformat
-    assert out.maxsize == input.maxsize
+    assert len(out) == len(input_batch)
+    assert out.capacity == input_batch.capacity
+    assert out.uniqueformat == input_batch.uniqueformat
+    assert out.maxsize == input_batch.maxsize
 
     stream = cvcuda.Stream()
-    out = util.clone_image_batch(input)
+    out = util.clone_image_batch(input_batch)
     tmp = cvcuda.laplacian_into(
-        src=input,
+        src=input_batch,
         dst=out,
         ksize=ksize,
         scale=scale,
@@ -176,10 +176,10 @@ def test_op_laplacianvarshape(
         stream=stream,
     )
     assert tmp is out
-    assert len(out) == len(input)
-    assert out.capacity == input.capacity
-    assert out.uniqueformat == input.uniqueformat
-    assert out.maxsize == input.maxsize
+    assert len(out) == len(input_batch)
+    assert out.capacity == input_batch.capacity
+    assert out.uniqueformat == input_batch.uniqueformat
+    assert out.maxsize == input_batch.maxsize
 
 
 def _laplacian_params(dtype, layout, channels):

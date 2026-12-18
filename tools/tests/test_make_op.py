@@ -160,11 +160,28 @@ def test_bench_dtype_canon():
     assert make_op.bench_dtype_canon("interp", exact=True) is None
 
 
+def test_bench_dtype_canon_exact_numeric_stems():
+    for name, expected in {
+        "float32": "f32",
+        "float": "f32",
+        "float3": "f32",
+        "float16": "f16",
+        "float64": "f64",
+        "int32": "s32",
+        "uint32": "u32",
+        "int64": None,
+        "uint64": None,
+    }.items():
+        assert make_op.bench_dtype_canon(name, exact=True) == expected, name
+
+
 def test_fmt_channels_inference():
     assert make_op.fmt_channels("FMT_RGB8 FMT_RGBA8 FMT_U8") == {1, 3, 4}
     assert make_op.fmt_channels("nvcv::TYPE_F32") == {1}
     assert 4 in make_op.fmt_channels("FMT_RGBAf32")
     assert 3 in make_op.fmt_channels("FMT_BGRf32")
+    assert make_op.fmt_channels("FMT_LA8") == {2}
+    assert make_op.fmt_channels("FMT_LA8p") == {2}
 
 
 def test_fmt_channels_numbered_noncolor_formats():

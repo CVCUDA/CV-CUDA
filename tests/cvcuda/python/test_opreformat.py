@@ -36,30 +36,30 @@ RNG = np.random.default_rng(0)
     ],
 )
 def test_op_reformat(input_args, out_shape, out_layout):
-    input = cvcuda.Tensor(*input_args)
-    out = cvcuda.reformat(input, out_layout)
+    input_data = cvcuda.Tensor(*input_args)
+    out = cvcuda.reformat(input_data, out_layout)
     assert out.layout == out_layout
     assert out.shape == out_shape
-    assert out.dtype == input.dtype
+    assert out.dtype == input_data.dtype
 
-    out = cvcuda.Tensor(out_shape, input.dtype, out_layout)
-    tmp = cvcuda.reformat_into(out, input)
+    out = cvcuda.Tensor(out_shape, input_data.dtype, out_layout)
+    tmp = cvcuda.reformat_into(out, input_data)
     assert tmp is out
     assert out.layout == out_layout
     assert out.shape == out_shape
-    assert out.dtype == input.dtype
+    assert out.dtype == input_data.dtype
 
     stream = cvcuda.Stream()
-    out = cvcuda.reformat(src=input, layout=out_layout, stream=stream)
+    out = cvcuda.reformat(src=input_data, layout=out_layout, stream=stream)
     assert out.layout == out_layout
     assert out.shape == out_shape
-    assert out.dtype == input.dtype
+    assert out.dtype == input_data.dtype
 
-    tmp = cvcuda.reformat_into(src=input, dst=out, stream=stream)
+    tmp = cvcuda.reformat_into(src=input_data, dst=out, stream=stream)
     assert tmp is out
     assert out.layout == out_layout
     assert out.shape == out_shape
-    assert out.dtype == input.dtype
+    assert out.dtype == input_data.dtype
 
 
 def test_op_reformat_gpuload():

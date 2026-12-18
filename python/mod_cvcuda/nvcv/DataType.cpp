@@ -449,6 +449,14 @@ std::optional<nvcv::DataType> ToNVCVDataType(char kind, int itemSize)
 
 std::optional<nvcv::DataType> NormalizeDataType(const nvcv::DataType &dtype)
 {
+    if (dtype.dataKind() == nvcv::DataKind::BFLOAT)
+    {
+        const auto bits = dtype.bitsPerChannel();
+        for (int i = 0; i < dtype.numChannels(); ++i)
+            if (bits[i] != 16)
+                return std::nullopt;
+        return nvcv::DataType(nvcv::DataKind::BFLOAT, MakeHomogeneousPacking(16, dtype.numChannels()));
+    }
     return SelectNormalizedDataType(SupportedBaseTypes(), dtype);
 }
 
@@ -578,6 +586,10 @@ handle type_caster<nvcv::DataType>::from_cpp(nvcv::DataType type, rv_policy, cle
 {
     try
     {
+        // NumPy has no built-in BF16 dtype. Keep an actual NVCV Type instead
+        // of silently returning an IEEE float16 or integer dtype.
+        if (type.dataKind() == nvcv::DataKind::BFLOAT)
+            return nanobind::cast(priv::PyDataType{type}).release();
         return priv::ToDType(type).release();
     }
     catch (...)

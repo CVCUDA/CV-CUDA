@@ -32,7 +32,7 @@
 
 namespace nvcv::priv {
 
-class ColorFormat;
+struct ColorFormat;
 class DataType;
 
 // Wrapper to NVCVImageFormat to make it properly typed.

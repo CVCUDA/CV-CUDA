@@ -59,13 +59,23 @@ string(REPLACE "." "" PYTHON_MODULE_NAME "${PYTHON_MODULE_NAME}")
 include(GNUInstallDirs)
 set(PYTHON_MODULE_FILENAME_LIST "" CACHE INTERNAL "")
 
+# Link the extension with LTO only when the toolchain supports it, reusing the libraries' decision
+# from cmake/ConfigCompiler.cmake (included above). That also covers the manylinux images, where
+# LTO needs ld.lld because their LLVM 14 has no LLVMgold.so for ld.bfd.
+if(LTO_SUPPORTED)
+    set(CVCUDA_PYTHON_NB_LTO LTO)
+else()
+    set(CVCUDA_PYTHON_NB_LTO "")
+    message(STATUS "Python extension LTO disabled: the toolchain does not support IPO")
+endif()
+
 function(cvcuda_python_add_module)
     cmake_parse_arguments(ARG "" "TARGET;OUTPUT_NAME;PACKAGE_DIR" "SOURCES" ${ARGV})
 
     # Operator submission is a host-side hot path. Keep the project's Release
     # optimization level instead of nanobind's default extension-wide -Os;
     # the latter saves some binary size but measurably slows every dispatch.
-    nanobind_add_module(${ARG_TARGET} FREE_THREADED NOMINSIZE LTO ${ARG_SOURCES})
+    nanobind_add_module(${ARG_TARGET} FREE_THREADED NOMINSIZE ${CVCUDA_PYTHON_NB_LTO} ${ARG_SOURCES})
 
     foreach(nanobind_target nanobind-static nanobind-static-ft)
     if(TARGET ${nanobind_target} AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -128,6 +138,18 @@ endfunction()
 
 add_subdirectory(common)
 add_subdirectory(mod_cvcuda)
+
+if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang"
+   AND CMAKE_CXX_COMPILER_VERSION MATCHES "^14\\."
+   AND nanobind_VERSION VERSION_EQUAL "3.1.0")
+    foreach(nanobind_target nanobind-static nanobind-static-ft)
+        if(TARGET ${nanobind_target})
+            set_property(SOURCE "${NB_DIR}/src/nb_func.cpp"
+                TARGET_DIRECTORY ${nanobind_target}
+                APPEND PROPERTY COMPILE_OPTIONS "$<$<CONFIG:Release>:-Os>")
+        endif()
+    endforeach()
+endif()
 
 # Set up debian control files
 set(SRC_PYTHON_MODULE_PATH ${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_LIBDIR}/python)

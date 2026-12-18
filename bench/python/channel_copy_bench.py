@@ -97,6 +97,64 @@ def _varshape(state, split, shape, dtype_name, channels, planar, variation):
     return run
 
 
+def _split_channel_copy(image, interleaved, bands, inter_bands, fake, stream):
+    if fake:
+        cvcuda.reformat_into(interleaved, image, stream=stream)
+    cvcuda.split_into(inter_bands, interleaved, stream=stream)
+    if fake:
+        for destination, source in zip(bands, inter_bands):
+            cvcuda.reformat_into(destination, source, stream=stream)
+
+
+def _merge_channel_copy(image, interleaved, bands, inter_bands, fake, stream):
+    if fake:
+        for destination, source in zip(inter_bands, bands):
+            cvcuda.reformat_into(destination, source, stream=stream)
+    cvcuda.merge_into(interleaved, inter_bands, stream=stream)
+    if fake:
+        cvcuda.reformat_into(image, interleaved, stream=stream)
+
+
+def _tensor_channel_copy(
+    state, split, samples, height, width, dtype_name, dtype, channels, layout
+):
+    fake = layout == "NCHW_FAKE"
+    planar = layout != "NHWC"
+    scalar_bytes = get_dtype_size(dtype_name) // get_num_channels(dtype_name)
+    size = samples * height * width * channels * scalar_bytes * (3 if fake else 1)
+    state.add_global_memory_reads(size)
+    state.add_global_memory_writes(size)
+
+    def tensor(channel_count, is_planar, fill):
+        shape = (
+            (samples, channel_count, height, width)
+            if is_planar
+            else (samples, height, width, channel_count)
+        )
+        return create_tensor(
+            shape,
+            dtype,
+            state.get_device(),
+            layout="NCHW" if is_planar else "NHWC",
+            fill_mode=fill,
+        )
+
+    image = tensor(channels, planar, "checkerboard" if split else 0)
+    interleaved = tensor(channels, False, 0) if fake else image
+    bands = [tensor(1, planar, 0 if split else "checkerboard") for _ in range(channels)]
+    inter_bands = [tensor(1, False, 0) for _ in range(channels)] if fake else bands
+    get_stream = create_stream_cache()
+
+    def run(launch):
+        stream = get_stream(launch)
+        if split:
+            _split_channel_copy(image, interleaved, bands, inter_bands, fake, stream)
+        else:
+            _merge_channel_copy(image, interleaved, bands, inter_bands, fake, stream)
+
+    return run
+
+
 def channel_copy(state, split):
     """VarShape shapes accept an @sizeVariation suffix (per-image pixel step)."""
     shape_text, separator, variation = state.get_string("shape").partition("@")
@@ -139,47 +197,6 @@ def channel_copy(state, split):
             "Reformat does not support U32; benchmark native layouts for this dtype"
         )
         return None
-    planar = layout != "NHWC"
-    scalar_bytes = get_dtype_size(dtype_name) // get_num_channels(dtype_name)
-    size = samples * height * width * channels * scalar_bytes * (3 if fake else 1)
-    state.add_global_memory_reads(size)
-    state.add_global_memory_writes(size)
-
-    def tensor(channel_count, is_planar, fill):
-        shape = (
-            (samples, channel_count, height, width)
-            if is_planar
-            else (samples, height, width, channel_count)
-        )
-        return create_tensor(
-            shape,
-            dtype,
-            state.get_device(),
-            layout="NCHW" if is_planar else "NHWC",
-            fill_mode=fill,
-        )
-
-    image = tensor(channels, planar, "checkerboard" if split else 0)
-    interleaved = tensor(channels, False, 0) if fake else image
-    bands = [tensor(1, planar, 0 if split else "checkerboard") for _ in range(channels)]
-    inter_bands = [tensor(1, False, 0) for _ in range(channels)] if fake else bands
-    get_stream = create_stream_cache()
-
-    def run(launch):
-        stream = get_stream(launch)
-        if split:
-            if fake:
-                cvcuda.reformat_into(interleaved, image, stream=stream)
-            cvcuda.split_into(inter_bands, interleaved, stream=stream)
-            if fake:
-                for destination, source in zip(bands, inter_bands):
-                    cvcuda.reformat_into(destination, source, stream=stream)
-        else:
-            if fake:
-                for destination, source in zip(inter_bands, bands):
-                    cvcuda.reformat_into(destination, source, stream=stream)
-            cvcuda.merge_into(interleaved, inter_bands, stream=stream)
-            if fake:
-                cvcuda.reformat_into(image, interleaved, stream=stream)
-
-    return run
+    return _tensor_channel_copy(
+        state, split, samples, height, width, dtype_name, dtype, channels, layout
+    )

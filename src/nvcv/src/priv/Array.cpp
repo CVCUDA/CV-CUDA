@@ -149,7 +149,6 @@ Array::Array(NVCVArrayRequirements reqs, IAllocator &alloc, NVCVResourceType tar
         break;
     default:
         throw Exception(NVCV_ERROR_INVALID_ARGUMENT) << "Unknown Resource type " << m_target;
-        break;
     }
 
     NVCV_ASSERT(m_memBuffer != nullptr);

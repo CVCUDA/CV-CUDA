@@ -47,17 +47,19 @@ REPO = Path(__file__).resolve().parent.parent
 GUIDE = ".agents/guidance/OPTIMIZATION_GUIDELINES.md"
 _SUMMARY_REF = ".agents/skills/op-tools/reference/optimize-op-summary.md"
 _PROFILING_REF = ".agents/skills/op-tools/reference/optimize-op-profiling.md"
+_COVERAGE_REF = GUIDE + "#2-establish-coverage-and-baseline"
+_RESULTS_SUMMARY_REF = _SUMMARY_REF + "#results-summary-format"
 # The one section an agent must read to resolve each gate; the full guide is never required.
 GATE_GUIDELINES = {
-    "PRE-1": GUIDE + "#2-establish-coverage-and-baseline",
-    "PRE-2": GUIDE + "#2-establish-coverage-and-baseline",
-    "PRE-3": GUIDE + "#2-establish-coverage-and-baseline",
+    "PRE-1": _COVERAGE_REF,
+    "PRE-2": _COVERAGE_REF,
+    "PRE-3": _COVERAGE_REF,
     "PRE-4": _PROFILING_REF + "#profiling",
     "PRE-5": GUIDE + "#1-survey-and-scope",
     "ODO-0": GUIDE + "#golden-rules",
     "ODO-1": GUIDE + "#golden-rules",
     "ODO-2": GUIDE + "#6-finish-the-mr",
-    "ODO-3": _SUMMARY_REF + "#results-summary-format",
+    "ODO-3": _RESULTS_SUMMARY_REF,
     "ODO-4": GUIDE + "#accept-drop-and-stop-criteria",
     "ODO-5": GUIDE + "#1-survey-and-scope",
     "ODO-6": GUIDE + "#commit-hygiene-odo-6",
@@ -65,8 +67,8 @@ GATE_GUIDELINES = {
     "ODO-8": GUIDE + "#4-run-the-optimization-loop",
     "ODO-9": _SUMMARY_REF + "#memory-footprint",
     "ODO-10": _SUMMARY_REF + "#metadata-contract",
-    "ODO-11": _SUMMARY_REF + "#results-summary-format",
-    "ODO-12": _SUMMARY_REF + "#results-summary-format",
+    "ODO-11": _RESULTS_SUMMARY_REF,
+    "ODO-12": _RESULTS_SUMMARY_REF,
 }
 
 
@@ -114,10 +116,34 @@ except ImportError:
 
 
 from binding_api import binding_api_snapshot as _binding_api_snapshot  # noqa: E402
+from finding_report import (  # noqa: E402
+    GAP,
+    MANUAL,
+    NA,
+    PASS,
+    render_finding,
+)
+from source_probe import (  # noqa: E402
+    read,
+    git as _git,
+    rel as _rel,
+)
 from operator_source_map import SHARED_KERNEL_SOURCES  # noqa: E402
 from _internal.quality import DEFAULT_BENCHMARK_QUALITY  # noqa: E402
 
-PASS, GAP, NA, MANUAL = "PASS", "GAP", "N-A", "MANUAL"
+
+SRC_CVCUDA_PRIV_TEXT = "src/cvcuda/priv/"
+A_Z_TEXT = "[^a-z0-9]"
+
+
+def rel(p: Path) -> str:
+    return _rel(p, REPO)
+
+
+def git(*args):
+    return _git(REPO, *args)
+
+
 _MALFORMED_GIT_JSON = object()
 
 
@@ -136,13 +162,6 @@ class Finding:
 
 
 # --------------------------------------------------------------------------- io / git helpers
-def read(p: Path):
-    try:
-        return p.read_text(encoding="utf-8", errors="replace")
-    except (OSError, AttributeError):
-        return None
-
-
 def read_results(path):
     """Read an MR description from a path or stdin (``-``)."""
     if not path:
@@ -150,23 +169,6 @@ def read_results(path):
     if path == "-":
         return sys.stdin.read()
     return read(Path(path))
-
-
-def rel(p: Path) -> str:
-    try:
-        return str(p.relative_to(REPO))
-    except ValueError:
-        return str(p)
-
-
-def git(*args):
-    try:
-        r = subprocess.run(
-            ["git", *args], cwd=str(REPO), capture_output=True, text=True
-        )
-        return r.stdout if r.returncode == 0 else ""
-    except OSError:
-        return ""
 
 
 def git_success(*args):
@@ -234,18 +236,11 @@ def summary_context():
     return source, candidate, target
 
 
-def grep(pattern, text, flags=0):
-    if not text:
-        return []
-    rx = re.compile(pattern, flags)
-    return [(i + 1, ln) for i, ln in enumerate(text.splitlines()) if rx.search(ln)]
-
-
 # --------------------------------------------------------------------- operator resolution
 @dataclass
 class OpPaths:
     op: str
-    Op: str
+    operator_name: str
     header: Path
     hpp: Path
     pybind: Path
@@ -256,32 +251,40 @@ def resolve_op(arg):
     stem = arg.strip()
     op = stem.lower()
     hdr_dir = REPO / "src/cvcuda/include/cvcuda"
-    header, Op = None, stem
+    header, operator_name = None, stem
     if hdr_dir.is_dir():
         for h in sorted(hdr_dir.glob("Op*.h")):
             if h.stem[2:].lower() == op:
-                header, Op = h, h.stem[2:]
+                header, operator_name = h, h.stem[2:]
                 break
     if header is None:
         header = hdr_dir / f"Op{stem}.h"
     return OpPaths(
         op=op,
-        Op=Op,
+        operator_name=operator_name,
         header=header,
-        hpp=hdr_dir / f"Op{Op}.hpp",
-        pybind=REPO / f"python/mod_cvcuda/operators/Op{Op}.cpp",
+        hpp=hdr_dir / f"Op{operator_name}.hpp",
+        pybind=REPO / f"python/mod_cvcuda/operators/Op{operator_name}.cpp",
         bench_cfg=REPO / f"bench/config/operators/{op}.json",
     )
 
 
-def review_op_findings(P, domain):
+def review_op_findings(operator_paths, domain):
     """Run tools/review_op.py for a domain and return its findings (or None if unavailable)."""
     tool = REPO / "tools" / "review_op.py"
     if not tool.exists():
         return None
     try:
         r = subprocess.run(
-            [sys.executable, str(tool), P.Op, "--domain", domain, "--format", "json"],
+            [
+                sys.executable,
+                str(tool),
+                operator_paths.operator_name,
+                "--domain",
+                domain,
+                "--format",
+                "json",
+            ],
             cwd=str(REPO),
             capture_output=True,
             text=True,
@@ -304,35 +307,35 @@ def all_operator_stems():
     return sorted((manifest.get("operators") or {}).keys())
 
 
-def _is_op_kernel(path, P, all_ops):
+def _is_op_kernel(path, operator_paths, all_ops):
     """A changed priv file belongs to <op> iff <op> is the LONGEST operator-name prefix of
     its filename body. Avoids both under-match (OpHQResizeKernel.cuh) and cross-op over-match
     (OpResizeCropConvertReformat.cu must not count as 'resize')."""
     pl = path.replace("\\", "/")
-    if not pl.startswith("src/cvcuda/priv/"):
+    if not pl.startswith(SRC_CVCUDA_PRIV_TEXT):
         return False
-    rel = pl.removeprefix("src/cvcuda/priv/")
-    if rel in SHARED_KERNEL_SOURCES.get(P.op, []):
+    rel = pl.removeprefix(SRC_CVCUDA_PRIV_TEXT)
+    if rel in SHARED_KERNEL_SOURCES.get(operator_paths.op, []):
         return True
     stem = Path(pl).stem.lower()
     body = stem[2:] if (stem.startswith("op") and "/legacy/" not in pl) else stem
-    body = re.sub(r"[^a-z0-9]", "", body)
+    body = re.sub(A_Z_TEXT, "", body)
     candidates = [o for o in all_ops if body.startswith(o)] or (
-        [P.op] if body.startswith(P.op) else []
+        [operator_paths.op] if body.startswith(operator_paths.op) else []
     )
     best = max(candidates, key=len, default=None)
-    return best == P.op
+    return best == operator_paths.op
 
 
-def _is_op_implementation(path, P, all_ops):
+def _is_op_implementation(path, operator_paths, all_ops):
     """Return whether a changed path implements this operator's timed execution path."""
     normalized = path.replace("\\", "/")
-    return normalized == rel(P.pybind).replace("\\", "/") or _is_op_kernel(
-        normalized, P, all_ops
+    return normalized == rel(operator_paths.pybind).replace("\\", "/") or _is_op_kernel(
+        normalized, operator_paths, all_ops
     )
 
 
-def check_preflight(P, base):
+def check_preflight(operator_paths):
     g = ".agents/guidance/OPTIMIZATION_GUIDELINES.md#establish-coverage-and-baseline"
     out = []
 
@@ -346,7 +349,7 @@ def check_preflight(P, base):
             "Benchmark coverage + baselines",
         ),
     ]:
-        f = review_op_findings(P, domain)
+        f = review_op_findings(operator_paths, domain)
         if f is None:
             out.append(
                 Finding(
@@ -354,7 +357,8 @@ def check_preflight(P, base):
                     "preflight",
                     MANUAL,
                     f"{label}: run review_op.py (tools/review_op.py not present here)",
-                    "reuse: python3 tools/review_op.py %s --domain %s" % (P.Op, domain),
+                    "reuse: python3 tools/review_op.py %s --domain %s"
+                    % (operator_paths.operator_name, domain),
                     g,
                 )
             )
@@ -386,7 +390,7 @@ def check_preflight(P, base):
             )
 
     # PRE-3: committed baseline available
-    cfg = read(P.bench_cfg)
+    cfg = read(operator_paths.bench_cfg)
     has_baseline = bool(cfg and re.search(r'"baselines"\s*:\s*\{[^}]*[A-Za-z]', cfg))
     out.append(
         Finding(
@@ -398,7 +402,7 @@ def check_preflight(P, base):
                 if has_baseline
                 else "No baselines in the op config"
             ),
-            rel(P.bench_cfg),
+            rel(operator_paths.bench_cfg),
             g,
             (
                 ""
@@ -439,7 +443,11 @@ def check_preflight(P, base):
             MANUAL,
             "API/ABI must stay unchanged; verified at --phase evidence (ODO-5)",
             "public headers: %s, %s; binding: %s"
-            % (rel(P.header), rel(P.hpp), rel(P.pybind)),
+            % (
+                rel(operator_paths.header),
+                rel(operator_paths.hpp),
+                rel(operator_paths.pybind),
+            ),
             ".agents/guidance/OPTIMIZATION_GUIDELINES.md#survey-and-scope",
         )
     )
@@ -448,13 +456,163 @@ def check_preflight(P, base):
 
 
 # ============================================================================ EVIDENCE
-def check_evidence(P, base, results_path, mr_iid=None):
+def _baseline_reference_exception(
+    operator_paths,
+    summary,
+    mr_iid,
+    base,
+    implementation_changed,
+    baselines_touched,
+    retention_state,
+):
+    retention, retention_error = retention_state
+    reference_exception = False
+    if (
+        not retention_error
+        and not retention
+        and implementation_changed
+        and not baselines_touched
+        and summary
+    ):
+        try:
+            source, candidate, target = summary_context()
+            reference_exception = (
+                not summary.metadata.baseline_retention
+                and tuple(summary.metadata.operators) == (operator_paths.operator_name,)
+                and summary.metadata.candidate_commit == source
+                and is_reviewed_reference_exception(
+                    summary,
+                    repo=REPO,
+                    mr_iid=mr_iid,
+                    source_commit=source,
+                    candidate_commit=candidate,
+                    diff_base_commit=target or git("merge-base", base, "HEAD").strip(),
+                )
+            )
+        except SummaryError:
+            pass
+    return reference_exception
+
+
+def _baseline_evidence_findings(
+    operator_paths, base, summary, mr_iid, implementation_changed, evidence, guidance
+):
+    out = []
+    base_diff = git(
+        "diff",
+        f"{base}...HEAD",
+        "--",
+        f"bench/config/operators/{operator_paths.op}.json",
+    )
+    baselines_touched = bool(
+        re.search(r'gpu_time_us|gpu_gap_stddev_us|"baselines"|n_runs', base_diff)
+    )
+    retention, retention_error = None, None
+    try:
+        retention = _retention_evidence(summary, mr_iid)
+    except (ValueError, OSError) as exc:
+        retention_error = str(exc)
+    reference_exception = _baseline_reference_exception(
+        operator_paths,
+        summary,
+        mr_iid,
+        base,
+        implementation_changed,
+        baselines_touched,
+        (retention, retention_error),
+    )
+    if retention_error:
+        out.append(
+            Finding(
+                "ODO-2",
+                "evidence",
+                GAP,
+                "Baseline retention proof rejected",
+                retention_error,
+                guidance,
+            )
+        )
+    elif retention:
+        out.append(
+            Finding(
+                "ODO-2",
+                "evidence",
+                PASS,
+                "Baselines verified unchanged",
+                retention,
+                guidance,
+            )
+        )
+    elif not implementation_changed:
+        out.append(
+            Finding(
+                "ODO-2",
+                "evidence",
+                NA,
+                "No implementation change -> baseline update N-A",
+                "",
+                guidance,
+            )
+        )
+    elif reference_exception:
+        out.append(
+            Finding(
+                "ODO-2",
+                "evidence",
+                NA,
+                "Baseline update N-A: pinned reference-snapshot exception validated",
+                "ci/optimization_reference_policy.py passed; no fresh reference measurements",
+                guidance,
+            )
+        )
+    elif baselines_touched and _imported_baselines(evidence).status == PASS:
+        out.append(
+            Finding(
+                "ODO-2",
+                "evidence",
+                PASS,
+                "Baselines updated for the operator",
+                _imported_baselines(evidence).detail,
+                guidance,
+            )
+        )
+    elif baselines_touched:
+        out.append(
+            Finding(
+                "ODO-2",
+                "evidence",
+                GAP,
+                "Baseline change has no matching guarded import record",
+                _imported_baselines(evidence).detail,
+                guidance,
+                "Record the guarded %s baseline import and refresh the summary."
+                % operator_paths.operator_name,
+            )
+        )
+    else:
+        out.append(
+            Finding(
+                "ODO-2",
+                "evidence",
+                GAP,
+                "Implementation changed but baselines not updated [requires CI regen]",
+                "no baseline delta in %s" % rel(operator_paths.bench_cfg),
+                guidance,
+                "Regenerate via the CI fan-out, then follow bench/README.md "
+                "'Import, Validate, and Recheck' for the guarded %s import."
+                % operator_paths.op,
+            )
+        )
+    return retention, out
+
+
+def check_evidence(operator_paths, base, results_path, mr_iid=None):
     g = ".agents/guidance/OPTIMIZATION_GUIDELINES.md"
     out = []
     all_ops = all_operator_stems()
     changed = changed_paths(base)
     implementation_changed = [
-        c for c in changed if _is_op_implementation(c, P, all_ops)
+        c for c in changed if _is_op_implementation(c, operator_paths, all_ops)
     ]
 
     if not implementation_changed:
@@ -464,7 +622,7 @@ def check_evidence(P, base, results_path, mr_iid=None):
                 "evidence",
                 NA,
                 "No optimization detected: no %s implementation change vs %s"
-                % (P.Op, base),
+                % (operator_paths.operator_name, base),
                 "changed implementation files: none",
                 g,
             )
@@ -476,7 +634,7 @@ def check_evidence(P, base, results_path, mr_iid=None):
     evidence = summary.metadata.evidence if summary else {}
 
     # ODO-1: regression test + recorded pixelwise-equality run per benchmarked category
-    test_f = review_op_findings(P, "test")
+    test_f = review_op_findings(operator_paths, "test")
     tests_ok = test_f is not None and not [
         x for x in test_f if x["id"] in {"TST-1", "TST-2"} and x["status"] == "GAP"
     ]
@@ -504,7 +662,7 @@ def check_evidence(P, base, results_path, mr_iid=None):
                 "regression tests ok=%s; recorded tests: %s" % (tests_ok, pixel.detail),
                 g,
                 "Record the %s tests run at the candidate and refresh the summary."
-                % P.Op,
+                % operator_paths.operator_name,
             )
         )
     else:
@@ -520,146 +678,41 @@ def check_evidence(P, base, results_path, mr_iid=None):
         )
 
     # ODO-2: baselines updated for changed configs
-    base_diff = git(
-        "diff", f"{base}...HEAD", "--", f"bench/config/operators/{P.op}.json"
+    retention, baseline_findings = _baseline_evidence_findings(
+        operator_paths, base, summary, mr_iid, implementation_changed, evidence, g
     )
-    baselines_touched = bool(
-        re.search(r'gpu_time_us|gpu_gap_stddev_us|"baselines"|n_runs', base_diff)
-    )
-    retention, retention_error = None, None
-    try:
-        retention = _retention_evidence(summary, mr_iid)
-    except (ValueError, OSError) as exc:
-        retention_error = str(exc)
-    reference_exception = False
-    if (
-        not retention_error
-        and not retention
-        and implementation_changed
-        and not baselines_touched
-        and summary
-    ):
-        try:
-            source, candidate, target = summary_context()
-            reference_exception = (
-                not summary.metadata.baseline_retention
-                and tuple(summary.metadata.operators) == (P.Op,)
-                and summary.metadata.candidate_commit == source
-                and is_reviewed_reference_exception(
-                    summary,
-                    repo=REPO,
-                    mr_iid=mr_iid,
-                    source_commit=source,
-                    candidate_commit=candidate,
-                    diff_base_commit=target or git("merge-base", base, "HEAD").strip(),
-                )
-            )
-        except SummaryError:
-            pass
-    if retention_error:
-        out.append(
-            Finding(
-                "ODO-2",
-                "evidence",
-                GAP,
-                "Baseline retention proof rejected",
-                retention_error,
-                g,
-            )
-        )
-    elif retention:
-        out.append(
-            Finding(
-                "ODO-2", "evidence", PASS, "Baselines verified unchanged", retention, g
-            )
-        )
-    elif not implementation_changed:
-        out.append(
-            Finding(
-                "ODO-2",
-                "evidence",
-                NA,
-                "No implementation change -> baseline update N-A",
-                "",
-                g,
-            )
-        )
-    elif reference_exception:
-        out.append(
-            Finding(
-                "ODO-2",
-                "evidence",
-                NA,
-                "Baseline update N-A: pinned reference-snapshot exception validated",
-                "ci/optimization_reference_policy.py passed; no fresh reference measurements",
-                g,
-            )
-        )
-    elif baselines_touched and _imported_baselines(evidence).status == PASS:
-        out.append(
-            Finding(
-                "ODO-2",
-                "evidence",
-                PASS,
-                "Baselines updated for the operator",
-                _imported_baselines(evidence).detail,
-                g,
-            )
-        )
-    elif baselines_touched:
-        out.append(
-            Finding(
-                "ODO-2",
-                "evidence",
-                GAP,
-                "Baseline change has no matching guarded import record",
-                _imported_baselines(evidence).detail,
-                g,
-                "Record the guarded %s baseline import and refresh the summary." % P.Op,
-            )
-        )
-    else:
-        out.append(
-            Finding(
-                "ODO-2",
-                "evidence",
-                GAP,
-                "Implementation changed but baselines not updated [requires CI regen]",
-                "no baseline delta in %s" % rel(P.bench_cfg),
-                g,
-                "Regenerate via the CI fan-out, then follow bench/README.md "
-                "'Import, Validate, and Recheck' for the guarded %s import." % P.op,
-            )
-        )
+    out.extend(baseline_findings)
 
     # ODO-4: lead exhaustion or reviewed deferrals
     out.append(_leads_exhausted(summary, g))
 
     # ODO-5: API/ABI unchanged
-    out.append(_api_abi(P, base, g))
+    out.append(_api_abi(operator_paths, base, g))
 
     # ODO-6: perf: commit hygiene
-    out.append(_perf_hygiene(P, base, all_ops, g))
+    out.append(_perf_hygiene(operator_paths, base, all_ops, g))
 
     # ODO-7: regression-surface deltas and comparable committed-baseline guard.
-    out.append(_baseline_regression_gate(P, base, g))
+    out.append(_baseline_regression_gate(base, g))
 
     # ODO-8: review/refactor lock-in gate
-    out.append(_review_refactor_gate(P, evidence, implementation_changed, g))
+    out.append(
+        _review_refactor_gate(operator_paths, evidence, implementation_changed, g)
+    )
 
     # ODO-9: memory-footprint growth gate
     out.append(_memory_footprint_gate(summary, g))
 
     touched_ops = _changed_perf_operators(changed, all_ops)
-    out.append(_operator_scope_gate(P, touched_ops, results, mr_iid, g))
+    out.append(_operator_scope_gate(operator_paths, touched_ops, results, mr_iid, g))
 
     # ODO-11: rerun the exact FakePlanar pairing contract at the final gate.
     # Benchmark coverage can drift after preflight as configs and baselines are
     # edited, so a preflight-only BEN-6 result is not durable evidence.
-    out.append(_fake_planar_coverage_gate(P, g))
+    out.append(_fake_planar_coverage_gate(operator_paths, g))
 
     # ODO-12: C++ timing alone cannot prove a Python binding improvement.
-    out.append(_binding_impact_gate(P, results, implementation_changed, g))
+    out.append(_binding_impact_gate(operator_paths, results, implementation_changed, g))
 
     odo3 = _results_format(results, g, retention)
     insert_at = next((i for i, item in enumerate(out) if item.id == "ODO-4"), len(out))
@@ -712,15 +765,15 @@ def _retention_evidence(summary, mr_iid):
     )
 
 
-def _fake_planar_coverage_gate(P, g):
-    findings = review_op_findings(P, "bench")
+def _fake_planar_coverage_gate(operator_paths, g):
+    findings = review_op_findings(operator_paths, "bench")
     if findings is None:
         return Finding(
             "ODO-11",
             "evidence",
             MANUAL,
             "Final FakePlanar coverage could not be rerun",
-            f"python3 tools/review_op.py {P.Op} --domain bench",
+            f"python3 tools/review_op.py {operator_paths.operator_name} --domain bench",
             g,
         )
     ben6 = next((item for item in findings if item["id"] == "BEN-6"), None)
@@ -773,9 +826,96 @@ def _fake_planar_coverage_gate(P, g):
     )
 
 
-def _binding_impact_gate(P, results, implementation_changed, g):
+def _binding_case_payload(config, case_key, sku):
+    config_key = case_key.split("[", 1)[0]
+    try:
+        value = config["configs"][config_key]["baselines"][case_key][sku]
+    except (KeyError, TypeError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _binding_case_metrics(value, *, reference=False):
+    fields = ("gpu_time_us_cpp", "gpu_time_us_python", "n_runs")
+    try:
+        result = tuple(float(value[field]) for field in fields)
+    except (KeyError, TypeError, ValueError):
+        return None
+    cpp, python, runs = result
+    if (
+        not all(math.isfinite(item) for item in result)
+        or cpp <= 0
+        or python <= 0
+        or runs < 1
+        or not runs.is_integer()
+    ):
+        return None
+    if reference and "gpu_gap_stddev_us" not in value:
+        return cpp, python, None, runs
+    try:
+        gap_stddev = float(value["gpu_gap_stddev_us"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not math.isfinite(gap_stddev) or gap_stddev < 0 or runs < 2:
+        return None
+    return cpp, python, gap_stddev, runs
+
+
+def _binding_reference_skus(sku_map):
+    entries = sku_map.get("entries") if isinstance(sku_map, dict) else None
+    references = [
+        item.get("stem")
+        for item in (entries or [])
+        if isinstance(item, dict) and isinstance(item.get("stem"), str)
+    ]
+    return references
+
+
+def _binding_case_impact(case_key, references, baseline, candidate, evidence, failures):
+    short = case_key.split("[", 1)[0]
+    for sku in references:
+        before = _binding_case_metrics(
+            _binding_case_payload(baseline, case_key, sku), reference=True
+        )
+        after = _binding_case_metrics(_binding_case_payload(candidate, case_key, sku))
+        if before is None or after is None:
+            failures.append(
+                f"{sku} {short}: missing timing/paired-gap-dispersion/run metrics"
+            )
+            continue
+        b_cpp, b_python, b_gap_stddev, b_runs = before
+        a_cpp, a_python, a_gap_stddev, a_runs = after
+        before_gap = b_python - b_cpp
+        after_gap = a_python - a_cpp
+        reduction = before_gap - after_gap
+        variance = a_gap_stddev**2 / a_runs
+        error_label = "paired-gap combined SE"
+        if b_gap_stddev is None:
+            error_label = "candidate SE vs fixed committed reference"
+        else:
+            variance += b_gap_stddev**2 / b_runs
+        standard_error = math.sqrt(variance)
+        reasons = []
+        if reduction <= standard_error:
+            reasons.append("reduction does not clear standard error")
+        if DEFAULT_BENCHMARK_QUALITY.absolute_parity_exceeds_limit(after_gap):
+            reasons.append(
+                "candidate gap exceeds "
+                f"{DEFAULT_BENCHMARK_QUALITY.max_perf_diff_us:.0f} us"
+            )
+        line = (
+            f"{sku} {short}: gap {before_gap:.2f}->{after_gap:.2f} us; "
+            f"reduction {reduction:.2f} us; {error_label} "
+            f"{standard_error:.2f} us"
+        )
+        evidence.append(line)
+        if reasons:
+            failures.append(line + " (" + "; ".join(reasons) + ")")
+
+
+def _binding_impact_gate(operator_paths, results, implementation_changed, g):
     gid = "ODO-12"
-    binding = rel(P.pybind).replace("\\", "/")
+    binding = rel(operator_paths.pybind).replace("\\", "/")
     changed = {path.replace("\\", "/") for path in implementation_changed}
     if changed != {binding}:
         return Finding(
@@ -801,8 +941,8 @@ def _binding_impact_gate(P, results, implementation_changed, g):
         )
 
     metadata = summary.metadata
-    baseline = git_json(metadata.baseline_commit, rel(P.bench_cfg))
-    candidate = _load_json(P.bench_cfg)
+    baseline = git_json(metadata.baseline_commit, rel(operator_paths.bench_cfg))
+    candidate = _load_json(operator_paths.bench_cfg)
     sku_map = _load_json(REPO / "bench/config/sku_map.json")
     if not isinstance(baseline, dict) or not isinstance(candidate, dict):
         return Finding(
@@ -810,16 +950,11 @@ def _binding_impact_gate(P, results, implementation_changed, g):
             "evidence",
             GAP,
             "Binding-only impact benchmark data is unavailable",
-            f"baseline={metadata.baseline_commit}; candidate={rel(P.bench_cfg)}",
+            f"baseline={metadata.baseline_commit}; candidate={rel(operator_paths.bench_cfg)}",
             g,
             "Restore the declared baseline/candidate benchmark artifacts and rerun.",
         )
-    entries = sku_map.get("entries") if isinstance(sku_map, dict) else None
-    references = [
-        item.get("stem")
-        for item in (entries or [])
-        if isinstance(item, dict) and isinstance(item.get("stem"), str)
-    ]
+    references = _binding_reference_skus(sku_map)
     if not references:
         return Finding(
             gid,
@@ -829,39 +964,6 @@ def _binding_impact_gate(P, results, implementation_changed, g):
             "bench/config/sku_map.json contains no valid stems",
             g,
         )
-
-    def payload(config, case_key, sku):
-        config_key = case_key.split("[", 1)[0]
-        try:
-            value = config["configs"][config_key]["baselines"][case_key][sku]
-        except (KeyError, TypeError):
-            return None
-        return value if isinstance(value, dict) else None
-
-    def metrics(value, *, reference=False):
-        fields = ("gpu_time_us_cpp", "gpu_time_us_python", "n_runs")
-        try:
-            result = tuple(float(value[field]) for field in fields)
-        except (KeyError, TypeError, ValueError):
-            return None
-        cpp, python, runs = result
-        if (
-            not all(math.isfinite(item) for item in result)
-            or cpp <= 0
-            or python <= 0
-            or runs < 1
-            or not runs.is_integer()
-        ):
-            return None
-        if reference and "gpu_gap_stddev_us" not in value:
-            return cpp, python, None, runs
-        try:
-            gap_stddev = float(value["gpu_gap_stddev_us"])
-        except (KeyError, TypeError, ValueError):
-            return None
-        if not math.isfinite(gap_stddev) or gap_stddev < 0 or runs < 2:
-            return None
-        return cpp, python, gap_stddev, runs
 
     evidence = []
     failures = []
@@ -873,43 +975,9 @@ def _binding_impact_gate(P, results, implementation_changed, g):
             for key in (entry.get("baselines") or {})
         }
     ):
-        short = case_key.split("[", 1)[0]
-        for sku in references:
-            before = metrics(payload(baseline, case_key, sku), reference=True)
-            after = metrics(payload(candidate, case_key, sku))
-            if before is None or after is None:
-                failures.append(
-                    f"{sku} {short}: missing timing/paired-gap-dispersion/run metrics"
-                )
-                continue
-            b_cpp, b_python, b_gap_stddev, b_runs = before
-            a_cpp, a_python, a_gap_stddev, a_runs = after
-            before_gap = b_python - b_cpp
-            after_gap = a_python - a_cpp
-            reduction = before_gap - after_gap
-            variance = a_gap_stddev**2 / a_runs
-            error_label = "paired-gap combined SE"
-            if b_gap_stddev is None:
-                error_label = "candidate SE vs fixed committed reference"
-            else:
-                variance += b_gap_stddev**2 / b_runs
-            standard_error = math.sqrt(variance)
-            reasons = []
-            if reduction <= standard_error:
-                reasons.append("reduction does not clear standard error")
-            if DEFAULT_BENCHMARK_QUALITY.absolute_parity_exceeds_limit(after_gap):
-                reasons.append(
-                    "candidate gap exceeds "
-                    f"{DEFAULT_BENCHMARK_QUALITY.max_perf_diff_us:.0f} us"
-                )
-            line = (
-                f"{sku} {short}: gap {before_gap:.2f}->{after_gap:.2f} us; "
-                f"reduction {reduction:.2f} us; {error_label} "
-                f"{standard_error:.2f} us"
-            )
-            evidence.append(line)
-            if reasons:
-                failures.append(line + " (" + "; ".join(reasons) + ")")
+        _binding_case_impact(
+            case_key, references, baseline, candidate, evidence, failures
+        )
     if not evidence and not failures:
         failures.append("No benchmark cases provide binding-overhead measurements")
 
@@ -1050,7 +1118,7 @@ def _leads_exhausted(summary, g):
     )
 
 
-def _review_refactor_gate(P, evidence, implementation_changed, g):
+def _review_refactor_gate(operator_paths, evidence, implementation_changed, g):
     gid = "ODO-8"
     if not implementation_changed:
         return Finding(
@@ -1071,7 +1139,7 @@ def _review_refactor_gate(P, evidence, implementation_changed, g):
             result.detail,
             g,
             "Record the %s refactor review (and its verify run after a refactor) "
-            "and refresh the summary." % P.Op,
+            "and refresh the summary." % operator_paths.operator_name,
         )
     return Finding(
         gid, "evidence", PASS, "Review/refactor record passes", result.detail, g
@@ -1138,31 +1206,27 @@ def _changed_perf_operators(paths, all_ops):
             r"python/mod_cvcuda/operators/Op([A-Za-z0-9]+)\.cpp", normalized
         )
         if match:
-            body = re.sub(r"[^a-z0-9]", "", match.group(1).lower())
+            body = re.sub(A_Z_TEXT, "", match.group(1).lower())
             if body in known:
                 touched.add(body)
             continue
         if not normalized.startswith("src/cvcuda/priv/Op"):
             continue
-        body = re.sub(r"[^a-z0-9]", "", Path(normalized).stem[2:].lower())
+        body = re.sub(A_Z_TEXT, "", Path(normalized).stem[2:].lower())
         candidates = [op for op in all_ops if body.startswith(op)]
         if candidates:
             touched.add(max(candidates, key=len))
     return touched
 
 
-def _operator_scope_gate(P, touched_ops, results, mr_iid, guide):
-    """Enforce one operator unless one exact secondary scope was reviewed."""
-
-    primary = P.op.casefold()
-    actual = {operator.casefold() for operator in touched_ops}
+def _operator_summary_scope(results, mr_iid, metadata_operator):
+    scope_operator = metadata_operator
     declared = ()
-    metadata_operator = P.Op
     documented = False
     retained = False
     try:
         summary = parse_summary(results or "")
-        metadata_operator = summary.metadata.primary
+        scope_operator = summary.metadata.primary
         declared = tuple(summary.metadata.operators[1:])
         if getattr(summary.metadata, "baseline_retention", None):
             try:
@@ -1179,37 +1243,67 @@ def _operator_scope_gate(P, touched_ops, results, mr_iid, guide):
         ]
     except SummaryError:
         pass
+    return scope_operator, declared, documented, retained
 
-    if not declared:
-        foreign = sorted(actual - {primary})
-        mismatched = metadata_operator.casefold() != primary
-        if mismatched:
-            return Finding(
-                "ODO-10",
-                "evidence",
-                GAP,
-                "Summary declares a different operator than the one being gated",
-                f"summary operator={metadata_operator}; gating={P.Op}",
-                guide,
-                "Run the gate against the operator the summary declares, or "
-                "regenerate the summary for this operator.",
-            )
+
+def _single_operator_scope_gate(
+    primary, actual, metadata_operator, documented, guide, operator_paths
+):
+    foreign = sorted(actual - {primary})
+    mismatched = metadata_operator.casefold() != primary
+    if mismatched:
         return Finding(
             "ODO-10",
             "evidence",
-            GAP if foreign else PASS,
-            (
-                "Optimization MR spans multiple operators"
-                if foreign
-                else "Optimization MR is scoped to one operator"
-            ),
-            "attributed operators=" + ", ".join(sorted(actual or {primary})),
+            GAP,
+            "Summary declares a different operator than the one being gated",
+            f"summary operator={metadata_operator}; gating={operator_paths.operator_name}",
             guide,
-            (
-                "Split the work into one perf MR and one summary per operator."
-                if foreign
-                else ""
-            ),
+            "Run the gate against the operator the summary declares, or "
+            "regenerate the summary for this operator.",
+        )
+    if not documented:
+        return Finding(
+            "ODO-10",
+            "evidence",
+            GAP,
+            "Optimization summary lacks exact Impact coverage for the primary operator",
+            f"summary operator={metadata_operator}; gating={operator_paths.operator_name}",
+            guide,
+            "Regenerate the summary so only the primary operator carries its measured impact rows.",
+        )
+    return Finding(
+        "ODO-10",
+        "evidence",
+        GAP if foreign else PASS,
+        (
+            "Optimization MR spans multiple operators"
+            if foreign
+            else "Optimization MR is scoped to one operator"
+        ),
+        "attributed operators=" + ", ".join(sorted(actual or {primary})),
+        guide,
+        (
+            "Split the work into one perf MR and one summary per operator."
+            if foreign
+            else ""
+        ),
+    )
+
+
+def _operator_scope_gate(operator_paths, touched_ops, results, mr_iid, guide):
+    """Enforce one operator unless one exact secondary scope was reviewed."""
+
+    primary = operator_paths.op.casefold()
+    actual = {operator.casefold() for operator in touched_ops}
+    metadata_operator = operator_paths.operator_name
+    metadata_operator, declared, documented, retained = _operator_summary_scope(
+        results, mr_iid, metadata_operator
+    )
+
+    if not declared:
+        return _single_operator_scope_gate(
+            primary, actual, metadata_operator, documented, guide, operator_paths
         )
 
     normalized_declared = {operator.casefold() for operator in declared}
@@ -1262,12 +1356,52 @@ def _operator_scope_gate(P, touched_ops, results, mr_iid, guide):
     )
 
 
-def _api_abi(P, base, g):
+def _binding_api_change(operator_paths, base, paths, gid, guidance):
+    merge_base = git("merge-base", base, "HEAD").strip()
+    baseline_source = git("show", f"{merge_base}:{paths[2]}") if merge_base else ""
+    candidate_source = git("show", f"HEAD:{paths[2]}")
+    baseline_surface = _binding_api_snapshot(
+        baseline_source, operator_paths.operator_name
+    )
+    candidate_surface = _binding_api_snapshot(
+        candidate_source, operator_paths.operator_name
+    )
+    if baseline_surface is None or candidate_surface is None:
+        return Finding(
+            gid,
+            "evidence",
+            MANUAL,
+            "Python binding surface could not be parsed safely",
+            "unable to compare ExportOp%s registrations and bound callable signatures"
+            % operator_paths.operator_name,
+            guidance,
+        )
+    if baseline_surface != candidate_surface:
+        changed_parts = []
+        if baseline_surface[0] != candidate_surface[0]:
+            changed_parts.append("m.def registration/arguments/defaults")
+        if baseline_surface[1] != candidate_surface[1]:
+            changed_parts.append("bound callable signature(s)")
+        if baseline_surface[2] != candidate_surface[2]:
+            changed_parts.append("bound callable type alias(es)")
+        return Finding(
+            gid,
+            "evidence",
+            GAP,
+            "Public Python API signature(s) changed — that is feature work, not optimization",
+            "; ".join(changed_parts),
+            guidance,
+            "Revert the signature change or split it into a separate feature MR.",
+        )
+    return None
+
+
+def _api_abi(operator_paths, base, g):
     gid = "ODO-5"
     paths = [
-        f"src/cvcuda/include/cvcuda/Op{P.Op}.h",
-        f"src/cvcuda/include/cvcuda/Op{P.Op}.hpp",
-        f"python/mod_cvcuda/operators/Op{P.Op}.cpp",
+        f"src/cvcuda/include/cvcuda/Op{operator_paths.operator_name}.h",
+        f"src/cvcuda/include/cvcuda/Op{operator_paths.operator_name}.hpp",
+        f"python/mod_cvcuda/operators/Op{operator_paths.operator_name}.cpp",
     ]
     public_diff = git("diff", f"{base}...HEAD", "--", *paths[:2])
     binding_diff = git("diff", f"{base}...HEAD", "--", paths[2])
@@ -1299,38 +1433,9 @@ def _api_abi(P, base, g):
         )
 
     if binding_diff.strip():
-        merge_base = git("merge-base", base, "HEAD").strip()
-        baseline_source = git("show", f"{merge_base}:{paths[2]}") if merge_base else ""
-        candidate_source = git("show", f"HEAD:{paths[2]}")
-        baseline_surface = _binding_api_snapshot(baseline_source, P.Op)
-        candidate_surface = _binding_api_snapshot(candidate_source, P.Op)
-        if baseline_surface is None or candidate_surface is None:
-            return Finding(
-                gid,
-                "evidence",
-                MANUAL,
-                "Python binding surface could not be parsed safely",
-                "unable to compare ExportOp%s registrations and bound callable signatures"
-                % P.Op,
-                g,
-            )
-        if baseline_surface != candidate_surface:
-            changed_parts = []
-            if baseline_surface[0] != candidate_surface[0]:
-                changed_parts.append("m.def registration/arguments/defaults")
-            if baseline_surface[1] != candidate_surface[1]:
-                changed_parts.append("bound callable signature(s)")
-            if baseline_surface[2] != candidate_surface[2]:
-                changed_parts.append("bound callable type alias(es)")
-            return Finding(
-                gid,
-                "evidence",
-                GAP,
-                "Public Python API signature(s) changed — that is feature work, not optimization",
-                "; ".join(changed_parts),
-                g,
-                "Revert the signature change or split it into a separate feature MR.",
-            )
+        binding_finding = _binding_api_change(operator_paths, base, paths, gid, g)
+        if binding_finding is not None:
+            return binding_finding
 
     if not public_diff.strip() and binding_diff.strip():
         return Finding(
@@ -1339,7 +1444,7 @@ def _api_abi(P, base, g):
             PASS,
             "API/ABI surface unchanged (binding implementation only)",
             "Op%s.cpp changed with identical m.def registrations and bound callable signatures"
-            % P.Op,
+            % operator_paths.operator_name,
             g,
         )
     return Finding(
@@ -1352,7 +1457,7 @@ def _api_abi(P, base, g):
     )
 
 
-def _baseline_regression_gate(P, base, g):
+def _baseline_regression_gate(base, g):
     gid = "ODO-7"
     tool = REPO / "bench" / "_internal" / "validate_baselines.py"
     if not tool.exists():
@@ -1431,17 +1536,62 @@ def _baseline_regression_gate(P, base, g):
     )
 
 
+def _cpp_invocation_end(tokens, arguments_start):
+    depth = 0
+    for value, _, end in tokens[arguments_start:]:
+        depth += (value == "(") - (value == ")")
+        if depth == 0:
+            return end
+    return None
+
+
+def _cpp_opaque_invocations(source, tokens):
+    # A macro may stringify its arguments: identical tokens alone are insufficient.
+    keywords = {
+        "if",
+        "constexpr",
+        "for",
+        "while",
+        "switch",
+        "catch",
+        "sizeof",
+        "alignof",
+        "decltype",
+        "noexcept",
+        "typeid",
+        "requires",
+        "static_assert",
+    }
+    opaque = []
+    for index, (value, start, _) in enumerate(tokens[:-1]):
+        if value in keywords or not re.fullmatch("[a-zA-Z_](?a:\\w)*", value):
+            continue
+        # Preprocessing replaces comments with whitespace before invoking macros.
+        arguments_start = index + 1
+        while arguments_start < len(tokens) and tokens[arguments_start][0].startswith(
+            ("/*", "//")
+        ):
+            arguments_start += 1
+        if arguments_start == len(tokens) or tokens[arguments_start][0] != "(":
+            continue
+        end = _cpp_invocation_end(tokens, arguments_start)
+        if end is None:
+            return None
+        opaque.append(source[start:end])
+    return opaque
+
+
 def _cpp_formatting_tokens(source):
     """Conservative lexical evidence, not a preprocessor or device-code proof.
 
     Keep literals, comments, directives and possible macro invocations verbatim.
     Unknown syntax fails closed instead of guessing whether whitespace matters.
     """
-    if "\\\n" in source or "\\\r\n" in source or "__LINE__" in source or "??" in source:
+    if "__LINE__" in source or "??" in source:
         return None
     # Separate newlines so whitespace cannot swallow the next directive's indentation.
     token = re.compile(
-        r"(?P<directive>^[ \t]*(?:#|%:)[^\n]*)"
+        r"(?P<directive>^[ \t]*(?:#|%:)(?:[^\r\n]*\\\r?\n)*[^\r\n]*)"
         r"|(?P<space>[^\S\n]+|\n)"
         r"|(?P<comment>//[^\n]*|/\*[\s\S]*?\*/)"
         r'|(?P<raw>(?:u8|u|U|L)?R"(?P<delimiter>[^ ()\\\t\r\n]{0,16})'
@@ -1466,48 +1616,47 @@ def _cpp_formatting_tokens(source):
         if match.lastgroup != "space":
             tokens.append((match.group(), match.start(), match.end()))
         pos = match.end()
-    # A macro may stringify its arguments: identical tokens alone are insufficient.
-    keywords = {
-        "if",
-        "constexpr",
-        "for",
-        "while",
-        "switch",
-        "catch",
-        "sizeof",
-        "alignof",
-        "decltype",
-        "noexcept",
-        "typeid",
-        "requires",
-        "static_assert",
-    }
-    opaque = []
-    for i, (value, start, _) in enumerate(tokens[:-1]):
-        if value in keywords or not re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*", value):
-            continue
-        # Preprocessing replaces comments with whitespace before invoking macros.
-        arguments_start = i + 1
-        while arguments_start < len(tokens) and tokens[arguments_start][0].startswith(
-            ("/*", "//")
-        ):
-            arguments_start += 1
-        if arguments_start == len(tokens) or tokens[arguments_start][0] != "(":
-            continue
-        depth = 0
-        for value, _, end in tokens[arguments_start:]:
-            depth += (value == "(") - (value == ")")
-            if depth == 0:
-                opaque.append(source[start:end])
-                break
-        else:
-            return None
+    opaque = _cpp_opaque_invocations(source, tokens)
+    if opaque is None:
+        return None
     return [value for value, _, _ in tokens], opaque
 
 
 def _cpp_formatting_only(before, after):
     before_tokens = _cpp_formatting_tokens(before)
     return before_tokens is not None and before_tokens == _cpp_formatting_tokens(after)
+
+
+def _formatting_only_file(sha, path):
+    raw = subprocess.run(
+        ["git", "diff-tree", "--no-commit-id", "--raw", "-r", sha, "--", path],
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+    )
+    fields = raw.stdout.split()
+    if (
+        raw.returncode
+        or len(fields) != 6
+        or fields[0] != ":100644"
+        or fields[1] != "100644"
+        or fields[4] != "M"
+    ):
+        return False
+    sources = []
+    for revision in (sha + "^", sha):
+        blob = subprocess.run(
+            ["git", "show", revision + ":" + path],
+            cwd=REPO,
+            capture_output=True,
+        )
+        if blob.returncode:
+            return False
+        try:
+            sources.append(blob.stdout.decode("utf-8"))
+        except UnicodeDecodeError:
+            return False
+    return _cpp_formatting_only(*sources)
 
 
 def _formatting_only_implementation(sha, files):
@@ -1518,40 +1667,56 @@ def _formatting_only_implementation(sha, files):
     ):
         return False
     for path in files:
-        raw = subprocess.run(
-            ["git", "diff-tree", "--no-commit-id", "--raw", "-r", sha, "--", path],
-            cwd=REPO,
-            capture_output=True,
-            text=True,
-        )
-        fields = raw.stdout.split()
-        if (
-            raw.returncode
-            or len(fields) != 6
-            or fields[0] != ":100644"
-            or fields[1] != "100644"
-            or fields[4] != "M"
-        ):
-            return False
-        sources = []
-        for revision in (sha + "^", sha):
-            blob = subprocess.run(
-                ["git", "show", revision + ":" + path],
-                cwd=REPO,
-                capture_output=True,
-            )
-            if blob.returncode:
-                return False
-            try:
-                sources.append(blob.stdout.decode("utf-8"))
-            except UnicodeDecodeError:
-                return False
-        if not _cpp_formatting_only(*sources):
+        if not _formatting_only_file(sha, path):
             return False
     return True
 
 
-def _perf_hygiene(P, base, all_ops, g):
+def _restores_mainline_implementation(sha, base, files, operator, all_ops):
+    if not files or any(not _is_op_kernel(path, operator, all_ops) for path in files):
+        return False
+    ancestry = git("rev-list", "--parents", "-n", "1", sha).split()
+    if len(ancestry) != 2:
+        return False
+    mainline = git("merge-base", ancestry[1], base).strip()
+    if not mainline:
+        return False
+    return all(
+        bool(restored := git("rev-parse", f"{sha}:{path}").strip())
+        and restored == git("rev-parse", f"{mainline}:{path}").strip()
+        for path in files
+    )
+
+
+def _classify_perf_commit(operator, base, all_ops, sha, subject):
+    files = git("show", "--name-only", "--format=", sha).splitlines()
+    implementation_files = [
+        path.strip()
+        for path in files
+        if path.strip() and _is_op_implementation(path.strip(), operator, all_ops)
+    ]
+    if not implementation_files or re.match(r"^perf(?:\([^)]+\))?:\s+\S", subject):
+        return None
+    if _formatting_only_implementation(sha, implementation_files):
+        return "formatting_only", sha[:8]
+    if _restores_mainline_implementation(
+        sha, base, implementation_files, operator, all_ops
+    ):
+        return "mainline_restorations", sha[:8]
+    if re.match(r"^build(?:\([^)]*\))?:", subject):
+        accepted, detail = _compiler_compatibility_build(
+            operator, all_ops, sha, subject
+        )
+        if accepted:
+            return "compiler_builds", "%s: %s" % (sha[:8], detail)
+    else:
+        accepted, detail = _regression_backed_fix(operator, all_ops, sha, subject)
+        if accepted:
+            return "regression_fixes", "%s -> %s" % (detail[:8], sha[:8])
+    return "bad", "%s %s (%s)" % (sha[:8], subject[:60], detail)
+
+
+def _perf_hygiene(operator_paths, base, all_ops, g):
     gid = "ODO-6"
     merge_base = git("merge-base", base, "HEAD").strip()
     if not merge_base:
@@ -1567,34 +1732,23 @@ def _perf_hygiene(P, base, all_ops, g):
     commits = [ln.split("\x1f") for ln in log.splitlines() if "\x1f" in ln]
     if not commits:
         return Finding(gid, "evidence", MANUAL, "No commits vs base to check", "", g)
-    bad = []
-    regression_fixes = []
-    formatting_only = []
-    compiler_builds = []
+    classified = {
+        "bad": [],
+        "regression_fixes": [],
+        "formatting_only": [],
+        "mainline_restorations": [],
+        "compiler_builds": [],
+    }
     for sha, subj in commits:
-        files = git("show", "--name-only", "--format=", sha).splitlines()
-        implementation_files = [
-            f.strip()
-            for f in files
-            if f.strip() and _is_op_implementation(f.strip(), P, all_ops)
-        ]
-        if not implementation_files or re.match(r"^perf(?:\([^)]+\))?:\s+\S", subj):
-            continue
-        if _formatting_only_implementation(sha, implementation_files):
-            formatting_only.append(sha[:8])
-            continue
-        if re.match(r"^build(?:\([^)]*\))?:", subj):
-            accepted, detail = _compiler_compatibility_build(P, all_ops, sha, subj)
-            if accepted:
-                compiler_builds.append("%s: %s" % (sha[:8], detail))
-            else:
-                bad.append("%s %s (%s)" % (sha[:8], subj[:60], detail))
-            continue
-        accepted, detail = _regression_backed_fix(P, all_ops, sha, subj)
-        if accepted:
-            regression_fixes.append("%s -> %s" % (detail[:8], sha[:8]))
-        else:
-            bad.append("%s %s (%s)" % (sha[:8], subj[:60], detail))
+        outcome = _classify_perf_commit(operator_paths, base, all_ops, sha, subj)
+        if outcome is not None:
+            category, detail = outcome
+            classified[category].append(detail)
+    bad = classified["bad"]
+    regression_fixes = classified["regression_fixes"]
+    formatting_only = classified["formatting_only"]
+    mainline_restorations = classified["mainline_restorations"]
+    compiler_builds = classified["compiler_builds"]
     if bad:
         return Finding(
             gid,
@@ -1614,6 +1768,8 @@ def _perf_hygiene(P, base, all_ops, g):
         detail += "; formatting-only implementation changes: " + ", ".join(
             formatting_only
         )
+    if mainline_restorations:
+        detail += "; exact mainline restoration(s): " + ", ".join(mainline_restorations)
     if compiler_builds:
         return Finding(
             gid,
@@ -1636,10 +1792,10 @@ def _perf_hygiene(P, base, all_ops, g):
     )
 
 
-def _compiler_compatibility_build(P, all_ops, sha, subject):
+def _compiler_compatibility_build(operator_paths, all_ops, sha, subject):
     """Route narrowly scoped compiler evidence to human review, never automatic PASS."""
     build = re.fullmatch(r"build\(([^()]+)\):\s+\S.*", subject)
-    if not build or build.group(1).casefold() != P.op.casefold():
+    if not build or build.group(1).casefold() != operator_paths.op.casefold():
         return False, "compiler compatibility requires build(<exact operator>):"
     parents = git("show", "-s", "--format=%P", sha).split()
     if len(parents) != 1:
@@ -1661,9 +1817,9 @@ def _compiler_compatibility_build(P, all_ops, sha, subject):
             or modes[0:2] != [":100644", "100644"]
             or modes[-1] != "M"
             or Path(path).suffix not in {".cu", ".cpp", ".cc", ".cxx"}
-            or not _is_op_kernel(path, P, all_ops)
-            or path.removeprefix("src/cvcuda/priv/")
-            in SHARED_KERNEL_SOURCES.get(P.op, ())
+            or not _is_op_kernel(path, operator_paths, all_ops)
+            or path.removeprefix(SRC_CVCUDA_PRIV_TEXT)
+            in SHARED_KERNEL_SOURCES.get(operator_paths.op, ())
         ):
             return (
                 False,
@@ -1679,7 +1835,7 @@ def _compiler_compatibility_build(P, all_ops, sha, subject):
             "exactly one Compiler-Failure and Compiler-Verification trailer required",
         )
     failure = re.fullmatch(
-        r"([0-9a-f]{40}) (https://\S+/-/jobs/[1-9][0-9]*)", failures[0]
+        "([0-9a-f]{40}) (https://\\S+/-/jobs/[1-9](?a:\\d)*)", failures[0]
     )
     if not failure or failure.group(1) != parents[0]:
         return (
@@ -1702,14 +1858,14 @@ def _compiler_compatibility_build(P, all_ops, sha, subject):
     )
 
 
-def _regression_backed_fix(P, all_ops, sha, subject):
+def _regression_backed_fix(operator_paths, all_ops, sha, subject):
     """Accept a kernel fix only when its immediate parent is its tests-only repro."""
     fix = re.match(r"^fix\(([^()]+)\):\s+\S", subject)
     if not fix:
         return False, "not a scoped fix(<operator>): subject"
     scope = fix.group(1).casefold()
-    if scope != P.op.casefold():
-        return False, "fix scope does not match %s" % P.op
+    if scope != operator_paths.op.casefold():
+        return False, "fix scope does not match %s" % operator_paths.op
 
     parents = git("show", "-s", "--format=%P", sha).split()
     if len(parents) != 1:
@@ -1732,25 +1888,25 @@ def _regression_backed_fix(P, all_ops, sha, subject):
         not f.replace("\\", "/").startswith("tests/") for f in test_files
     ):
         return False, "immediate parent is not tests-only"
-    if not any(_is_op_test(f, P, all_ops) for f in test_files):
+    if not any(_is_op_test(f, operator_paths, all_ops) for f in test_files):
         return False, "immediate parent has no operator-specific regression test"
     return True, parent
 
 
-def _is_op_test(path, P, all_ops):
+def _is_op_test(path, operator_paths, all_ops):
     """Return whether a tests/ filename belongs to the requested operator."""
     pl = path.replace("\\", "/")
     if not pl.startswith("tests/"):
         return False
-    body = re.sub(r"[^a-z0-9]", "", Path(pl).stem.lower())
+    body = re.sub(A_Z_TEXT, "", Path(pl).stem.lower())
     for prefix in ("testop", "test"):
         if body.startswith(prefix):
             body = body.removeprefix(prefix)
             break
     candidates = [op for op in all_ops if body.startswith(op)] or (
-        [P.op] if body.startswith(P.op) else []
+        [operator_paths.op] if body.startswith(operator_paths.op) else []
     )
-    return max(candidates, key=len, default=None) == P.op
+    return max(candidates, key=len, default=None) == operator_paths.op
 
 
 # ----------------------------------------------------------------------------- small utils
@@ -1772,23 +1928,19 @@ def _clip_output(text, limit=1200):
 
 
 # ================================================================================ driver
-def render_md(P, phase, findings):
-    icon = {PASS: "✅", GAP: "❌", NA: "➖", MANUAL: "🔍"}
-    lines = [f"# optimize-op: {P.Op} — phase={phase}", ""]
+def render_md(operator_paths, phase, findings):
+    lines = [f"# optimize-op: {operator_paths.operator_name} — phase={phase}", ""]
     counts = {}
     for f in findings:
         counts[f.status] = counts.get(f.status, 0) + 1
-        lines.append(
-            f"- {icon.get(f.status, '?')} **{f.status}** `{f.id}` — {f.summary}"
-        )
-        if f.evidence:
-            lines.append(f"    - evidence: {f.evidence}")
-        if f.status == GAP and f.fix:
-            lines.append(f"    - fix: {f.fix}")
-        if f.guideline:
-            lines.append(f"    - ref: {f.guideline}")
+        lines.extend(render_finding(f, (GAP,)))
     gaps, man = counts.get(GAP, 0), counts.get(MANUAL, 0)
-    verdict = "PASS" if gaps == 0 and man == 0 else ("GAPS" if gaps else "NEEDS-REVIEW")
+    if gaps == 0 and man == 0:
+        verdict = "PASS"
+    elif gaps:
+        verdict = "GAPS"
+    else:
+        verdict = "NEEDS-REVIEW"
     lines += [
         "",
         f"**{phase} verdict: {verdict}** — "
@@ -1799,14 +1951,14 @@ def render_md(P, phase, findings):
     return "\n".join(lines)
 
 
-def render_json(P, phase, findings):
+def render_json(operator_paths, phase, findings):
     counts = {}
     for f in findings:
         counts[f.status] = counts.get(f.status, 0) + 1
     return json.dumps(
         {
-            "operator": P.Op,
-            "op": P.op,
+            "operator": operator_paths.operator_name,
+            "op": operator_paths.op,
             "phase": phase,
             "findings": [vars(f) for f in findings],
             "counts": counts,
@@ -1847,7 +1999,7 @@ def main(argv=None):
 
     P = resolve_op(args.operator)
     if args.phase == "preflight":
-        findings = check_preflight(P, args.base)
+        findings = check_preflight(P)
     else:
         findings = check_evidence(P, args.base, args.results, args.mr_iid)
 

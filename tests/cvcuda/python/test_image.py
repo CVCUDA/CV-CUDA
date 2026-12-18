@@ -24,15 +24,17 @@ import cvcuda_types as cv_types
 
 
 def test_image_is_cached():
+    rng = np.random.default_rng(0)
+
     created_ids = set()
 
-    pt_img = cupy.asarray(np.random.rand(1, 1).astype(np.float32))
+    pt_img = cupy.asarray(rng.random((1, 1)).astype(np.float32))
     img = cvcuda.as_image(pt_img)
     created_ids.add(img.id)
     del img  # delete img such that only cache has a reference to it
 
     for i in range(50):
-        pt_img = cupy.asarray(np.random.rand(1 + i, i + 2).astype(np.float32))
+        pt_img = cupy.asarray(rng.random((1 + i, i + 2)).astype(np.float32))
         img = cvcuda.as_image(pt_img)
         assert img.id in created_ids
         del img
@@ -526,7 +528,7 @@ def test_image_export_cuda_buffer(
 
     rng = np.random.default_rng(0)
 
-    gold_buffer = list()
+    gold_buffer = []
     for buf in cuda_buffer:
         gold_data = (rng.random(size=buf.shape) * 255).astype(buf.dtype)
         gold_buffer.append(gold_data)
@@ -606,8 +608,10 @@ def test_image_wrapper_nodeletion():
     Check if image wrappers deletes memory that's not ours.
     """
     # run twice, first run is without cache re-usage, second is with cache re-usage
+    rng = np.random.default_rng(0)
+
     for i in range(2):
-        np_img = np.random.rand(1 + i, 2 + i).astype(np.float32)
+        np_img = rng.random((1 + i, 2 + i)).astype(np.float32)
         pt_img = cupy.asarray(np_img)
 
         nv_img = cvcuda.as_image(pt_img)
@@ -623,14 +627,16 @@ def test_image_size_in_bytes():
     """
     Checks if the computation of the image size in bytes is correct
     """
+    rng = np.random.default_rng(0)
+
     img_create = cvcuda.Image.zeros((1, 1), cvcuda.Format.F32)
     assert cvcuda.internal.nbytes_in_cache(img_create) > 0
 
-    np_img = np.random.rand(1, 1).astype(np.float32)
+    np_img = rng.random((1, 1)).astype(np.float32)
     img_create_host = cvcuda.Image(np_img)
     assert cvcuda.internal.nbytes_in_cache(img_create_host) > 0
 
-    np_img = np.random.rand(1, 1).astype(np.float32)
+    np_img = rng.random((1, 1)).astype(np.float32)
     img_create_host_vector = cvcuda.Image([np_img, np_img])
     assert cvcuda.internal.nbytes_in_cache(img_create_host_vector) > 0
 
@@ -676,7 +682,7 @@ def test_as_image_list_rejects_without_crash(arg, expected):
 def test_as_image_vector_overload_works():
     """The vector overload still wraps a real buffer list — negatives above must
     not come at the cost of the positive path."""
-    pt_img = cupy.asarray(np.random.rand(4, 4).astype(np.float32))
+    pt_img = cupy.asarray(np.random.default_rng(0).random((4, 4), dtype=np.float32))
     img = cvcuda.as_image([pt_img, pt_img])
     assert isinstance(img, cvcuda.Image)
     assert img.size == (4, 4)

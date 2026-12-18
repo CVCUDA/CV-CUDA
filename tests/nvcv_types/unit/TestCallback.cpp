@@ -90,8 +90,10 @@ struct ComplexCallable : InstanceCounter<ComplexCallable>
     ComplexCallable(const ComplexCallable &)     = default;
     ComplexCallable(ComplexCallable &&) noexcept = default;
 
-    ComplexCallable &operator=(const ComplexCallable &)     = default;
-    ComplexCallable &operator=(ComplexCallable &&) noexcept = default;
+    // InstanceCounter declares a move constructor, which deletes its assignment operators, so
+    // defaulted ones here would be deleted as well; say so explicitly.
+    ComplexCallable &operator=(const ComplexCallable &) = delete;
+    ComplexCallable &operator=(ComplexCallable &&)      = delete;
 
     std::string prefix;
 

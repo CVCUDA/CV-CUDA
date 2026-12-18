@@ -45,6 +45,8 @@ from typing import (
 if TYPE_CHECKING:
     import pandas as pd
 
+from config.workload_axes import DEFAULT_WORKLOAD_SKU, resolve_workload, workload_skus
+
 from .quality import (
     BASELINE_REFRESH_INCOMPLETE_FIELD,
     BenchmarkQualityCriteria,
@@ -201,6 +203,7 @@ class ConfigRef:
     benchmark: str
     path: Path
     entry: Dict[str, Any]
+    sku_map_path: Optional[Path] = None
 
     @property
     def tier(self) -> Optional[str]:
@@ -213,7 +216,7 @@ class ConfigRef:
 
     @property
     def case_axis_specs(self) -> Tuple[AxisSpec, ...]:
-        return case_axis_specs(self.entry)
+        return case_axis_specs(self.entry, sku_map_path=self.sku_map_path)
 
 
 @dataclass
@@ -221,6 +224,7 @@ class ConfigIndex:
     refs_by_key: Dict[str, ConfigRef]
     refs_by_operator: Dict[str, List[ConfigRef]]
     docs_by_path: Dict[Path, OperatorConfigFile]
+    sku_map_path: Optional[Path] = None
 
     def require(self, config_key: str) -> ConfigRef:
         ref = self.refs_by_key.get(config_key)
@@ -341,9 +345,8 @@ def _is_missing(value: Any) -> bool:
         missing = pd.isna(value)
     except (ImportError, TypeError, ValueError):
         missing = False
-    if isinstance(missing, bool):
-        if missing:
-            return True
+    if isinstance(missing, bool) and missing:
+        return True
     if isinstance(value, str):
         return value.strip() == ""
     return False
@@ -419,7 +422,17 @@ def canonical_axis_value(spec: AxisSpec, value: Any) -> str:
     return candidate
 
 
-def case_axis_specs(entry: Dict[str, Any]) -> Tuple[AxisSpec, ...]:
+def case_axis_specs(
+    entry: Dict[str, Any], *, sku: Optional[str] = None, sku_map_path=None
+) -> Tuple[AxisSpec, ...]:
+    try:
+        entry = resolve_workload(
+            entry,
+            DEFAULT_WORKLOAD_SKU if is_unmapped_sku(str(sku)) else sku,
+            sku_map_path=sku_map_path,
+        )
+    except ValueError as exc:
+        raise BaselineError(str(exc)) from exc
     specs: List[AxisSpec] = [
         AxisSpec("InOutDataType", "dtype", tuple(entry.get("dtypes", [])))
     ]
@@ -446,8 +459,14 @@ def case_key_from_axis_values(
     )
 
 
-def expected_case_keys_for_entry(config_key: str, entry: Dict[str, Any]) -> List[str]:
-    specs = case_axis_specs(entry)
+def expected_case_keys_for_entry(
+    config_key: str,
+    entry: Dict[str, Any],
+    *,
+    sku: Optional[str] = None,
+    sku_map_path=None,
+) -> List[str]:
+    specs = case_axis_specs(entry, sku=sku, sku_map_path=sku_map_path)
     return [
         case_key_from_axis_values(
             config_key,
@@ -457,17 +476,26 @@ def expected_case_keys_for_entry(config_key: str, entry: Dict[str, Any]) -> List
     ]
 
 
-def fake_planar_pairing_issues(
-    configs: Mapping[str, Mapping[str, Any]],
-) -> Tuple[str, ...]:
-    """Return deterministic violations of the FakePlanar comparison contract.
+def declared_case_keys_for_entry(
+    config_key: str, entry: Dict[str, Any], *, sku_map_path=None
+) -> List[str]:
+    """Union for coverage accounting only; measurements must select their SKU."""
+    try:
+        skus = workload_skus(entry, sku_map_path=sku_map_path)
+    except ValueError as exc:
+        raise BaselineError(str(exc)) from exc
+    return list(
+        dict.fromkeys(
+            case
+            for sku in (None, *skus)
+            for case in expected_case_keys_for_entry(
+                config_key, entry, sku=sku, sku_map_path=sku_map_path
+            )
+        )
+    )
 
-    Every FakePlanar case is an advanced-tier, Tensor-only reference row.  Its
-    signature must have exactly one same-tier native-planar case after removing
-    only the layout axis.  Native-only signatures are allowed because a benchmark
-    may select a representative subset for layout-conversion comparisons.
-    """
 
+def _planar_pairing_groups(configs, sku=None, *, sku_map_path=None):
     native_layouts = {"NCHW", "CHW"}
     fake_layouts = {"NCHW_FAKE", "CHW_FAKE"}
     groups: Dict[Tuple[str, Tuple[Tuple[str, str], ...]], Dict[str, List[str]]] = {}
@@ -477,7 +505,9 @@ def fake_planar_pairing_issues(
         if not isinstance(entry, Mapping):
             raise BaselineError(f"config {config_key!r} must be an object")
         tier = str(entry.get("tier", ""))
-        for case_key in expected_case_keys_for_entry(config_key, dict(entry)):
+        for case_key in expected_case_keys_for_entry(
+            config_key, dict(entry), sku=sku, sku_map_path=sku_map_path
+        ):
             _, axes = parse_case_key(case_key)
             axis_map = dict(axes)
             layout = axis_map.get("layout")
@@ -493,6 +523,30 @@ def fake_planar_pairing_issues(
             groups.setdefault(signature, {"fake": [], "native": []})[kind].append(
                 case_key
             )
+    return groups
+
+
+def _validate_declared_case_key(case_key, ref):
+    if not workload_skus(ref.entry, sku_map_path=ref.sku_map_path):
+        validate_case_key_for_config(case_key, ref)
+    else:
+        parse_case_key(case_key)
+        if case_key not in declared_case_keys_for_entry(
+            ref.key, ref.entry, sku_map_path=ref.sku_map_path
+        ):
+            raise BaselineError("case is not in any declared workload surface")
+
+
+def _fake_planar_pairing_issues(configs, sku=None, *, sku_map_path=None):
+    """Return deterministic violations of the FakePlanar comparison contract.
+
+    Every FakePlanar case is an advanced-tier, Tensor-only reference row.  Its
+    signature must have exactly one same-tier native-planar case after removing
+    only the layout axis.  Native-only signatures are allowed because a benchmark
+    may select a representative subset for layout-conversion comparisons.
+    """
+
+    groups = _planar_pairing_groups(configs, sku, sku_map_path=sku_map_path)
 
     issues = []
     for (tier, identity), cases in sorted(groups.items(), key=lambda item: item[0]):
@@ -518,6 +572,27 @@ def fake_planar_pairing_issues(
     return tuple(issues)
 
 
+def fake_planar_pairing_issues(configs, *, sku_map_path=None):
+    """Preserve exact native/FakePlanar pairing for each declared workload SKU."""
+    issues = list(_fake_planar_pairing_issues(configs, sku_map_path=sku_map_path))
+    try:
+        skus = {
+            sku
+            for entry in configs.values()
+            for sku in workload_skus(entry, sku_map_path=sku_map_path)
+        }
+    except ValueError as exc:
+        raise BaselineError(str(exc)) from exc
+    for sku in sorted(skus):
+        issues.extend(
+            f"{sku}: {issue}"
+            for issue in _fake_planar_pairing_issues(
+                configs, sku, sku_map_path=sku_map_path
+            )
+        )
+    return tuple(issues)
+
+
 def parse_case_key(case_key: str) -> Tuple[str, Tuple[Tuple[str, str], ...]]:
     match = _CASE_KEY_RE.fullmatch(case_key)
     if not match:
@@ -533,7 +608,7 @@ def parse_case_key(case_key: str) -> Tuple[str, Tuple[Tuple[str, str], ...]]:
 
 
 def validate_case_key_for_config(
-    case_key: str, ref: ConfigRef
+    case_key: str, ref: ConfigRef, *, sku: Optional[str] = None
 ) -> Tuple[Tuple[str, str], ...]:
     parsed_config_key, axes = parse_case_key(case_key)
     if parsed_config_key != ref.key:
@@ -542,7 +617,7 @@ def validate_case_key_for_config(
             f"config {ref.key!r}"
         )
 
-    specs = ref.case_axis_specs
+    specs = case_axis_specs(ref.entry, sku=sku, sku_map_path=ref.sku_map_path)
     expected_names = tuple(spec.name for spec in specs)
     actual_names = tuple(name for name, _ in axes)
     if actual_names != expected_names:
@@ -575,24 +650,24 @@ def _entry_without_benchmark(entry: Dict[str, Any]) -> Dict[str, Any]:
     return {k: v for k, v in entry.items() if k != "benchmark"}
 
 
-def _entry_without_baselines(entry: Dict[str, Any]) -> Dict[str, Any]:
-    return {k: v for k, v in entry.items() if k != "baselines"}
+def _split_nested_operator_payload(path, raw):
+    benchmark = raw.get("benchmark")
+    configs = raw.get("configs")
+    if not isinstance(benchmark, str) or not benchmark:
+        raise BaselineError(f"{path}: top-level 'benchmark' must be a string")
+    if not isinstance(configs, dict):
+        raise BaselineError(f"{path}: top-level 'configs' must be an object")
+    for key, entry in configs.items():
+        if not isinstance(key, str) or not key:
+            raise BaselineError(f"{path}: config keys must be non-empty strings")
+        if not isinstance(entry, dict):
+            raise BaselineError(f"{path}: config {key!r} must be an object")
+    return OperatorConfigFile(path, benchmark, configs, raw, True)
 
 
 def split_operator_payload(path: Path, raw: Dict[str, Any]) -> OperatorConfigFile:
     if "configs" in raw or "benchmark" in raw:
-        benchmark = raw.get("benchmark")
-        configs = raw.get("configs")
-        if not isinstance(benchmark, str) or not benchmark:
-            raise BaselineError(f"{path}: top-level 'benchmark' must be a string")
-        if not isinstance(configs, dict):
-            raise BaselineError(f"{path}: top-level 'configs' must be an object")
-        for key, entry in configs.items():
-            if not isinstance(key, str) or not key:
-                raise BaselineError(f"{path}: config keys must be non-empty strings")
-            if not isinstance(entry, dict):
-                raise BaselineError(f"{path}: config {key!r} must be an object")
-        return OperatorConfigFile(path, benchmark, configs, raw, True)
+        return _split_nested_operator_payload(path, raw)
 
     benchmark_values = {
         entry.get("benchmark")
@@ -625,6 +700,8 @@ def operator_config_paths(operators_dir: Path = DEFAULT_OPERATORS_DIR) -> List[P
 def load_config_index(
     operators_dir: Path = DEFAULT_OPERATORS_DIR,
     paths: Optional[Sequence[Path]] = None,
+    *,
+    sku_map_path: Optional[Path] = None,
 ) -> ConfigIndex:
     docs: Dict[Path, OperatorConfigFile] = {}
     refs_by_key: Dict[str, ConfigRef] = {}
@@ -639,12 +716,16 @@ def load_config_index(
         doc = split_operator_document(path)
         docs[path] = doc
         for config_key, entry in doc.configs.items():
+            try:
+                workload_skus(entry, sku_map_path=sku_map_path)
+            except ValueError as exc:
+                raise BaselineError(f"{path}: {config_key}: {exc}") from exc
             if config_key in refs_by_key:
                 duplicates.setdefault(
                     config_key, [refs_by_key[config_key].path]
                 ).append(path)
                 continue
-            ref = ConfigRef(config_key, doc.benchmark, path, entry)
+            ref = ConfigRef(config_key, doc.benchmark, path, entry, sku_map_path)
             refs_by_key[config_key] = ref
             refs_by_operator.setdefault(doc.benchmark, []).append(ref)
 
@@ -654,7 +735,7 @@ def load_config_index(
         )
         raise BaselineError(f"duplicate config key(s): {details}")
 
-    return ConfigIndex(refs_by_key, refs_by_operator, docs)
+    return ConfigIndex(refs_by_key, refs_by_operator, docs, sku_map_path)
 
 
 def operator_document_to_new_shape(doc: OperatorConfigFile) -> Dict[str, Any]:
@@ -671,20 +752,20 @@ def write_json(path: Path, payload: Dict[str, Any]) -> None:
     path.write_text(json.dumps(payload, indent=4) + "\n")
 
 
-def row_axis_values(row: pd.Series, ref: ConfigRef) -> Tuple[Tuple[str, str], ...]:
-    expected_specs = ref.case_axis_specs
+def row_axis_values(
+    row: pd.Series, ref: ConfigRef, *, sku: Optional[str] = None
+) -> Tuple[Tuple[str, str], ...]:
+    expected_specs = case_axis_specs(ref.entry, sku=sku, sku_map_path=ref.sku_map_path)
     expected_names = {spec.name for spec in expected_specs}
 
-    extra_axes: List[str] = []
-    for column in row.index:
-        if column in RUN_METADATA_COLUMNS:
-            continue
-        if column.startswith("Unnamed:"):
-            continue
-        if column in expected_names:
-            continue
-        if not _is_missing(row[column]):
-            extra_axes.append(column)
+    extra_axes = [
+        column
+        for column in row.index
+        if column not in RUN_METADATA_COLUMNS
+        and not column.startswith("Unnamed:")
+        and column not in expected_names
+        and not _is_missing(row[column])
+    ]
     if extra_axes:
         raise BaselineError(
             f"unknown non-metadata axis column(s) for config {ref.key!r}: "
@@ -706,8 +787,10 @@ def row_axis_values(row: pd.Series, ref: ConfigRef) -> Tuple[Tuple[str, str], ..
     return tuple(axis_values)
 
 
-def case_key_from_row(row: pd.Series, ref: ConfigRef) -> str:
-    return case_key_from_axis_values(ref.key, row_axis_values(row, ref))
+def case_key_from_row(
+    row: pd.Series, ref: ConfigRef, *, sku: Optional[str] = None
+) -> str:
+    return case_key_from_axis_values(ref.key, row_axis_values(row, ref, sku=sku))
 
 
 def sku_key_from_metadata(
@@ -732,9 +815,25 @@ def sku_key_from_metadata(
 
 
 def resolve_sku_from_metadata(
-    metadata: Mapping[str, Any], sku_map: Mapping[SkuKey, str]
+    metadata: Mapping[str, Any],
+    sku_map: Mapping[SkuKey, str],
+    *,
+    sku_map_path: Optional[Path] = DEFAULT_SKU_MAP_PATH,
 ) -> Optional[str]:
     """Route measured metadata, including explicitly power-independent profiles."""
+    if "jetson" in metadata:
+        platform = metadata["jetson"]
+        if not isinstance(platform, dict) or not platform:
+            return None
+        raw = _load_sku_map_document(sku_map_path, strict=True)
+        matches = {
+            entry["stem"]
+            for entry in raw.get("entries", [])
+            if entry.get("routing") == "explicit"
+            and entry.get("measured_platform") == platform
+            and entry.get("cuda_major") == metadata.get("cuda_major")
+        }
+        return next(iter(matches)) if len(matches) == 1 else None
     key = sku_key_from_metadata(metadata)
     if key is None:
         return None
@@ -764,6 +863,69 @@ def _load_sku_map_document(
     return raw
 
 
+def _sku_map_identity(idx, entry, strict):
+    if entry.get("routing") == "explicit":
+        return
+    key = sku_key_from_metadata(entry, allow_any_power=True)
+    if key is None:
+        if strict:
+            raise BaselineError(f"invalid sku_map.json entry #{idx}: {entry!r}")
+        return
+    if key[3] not in SUPPORTED_CUDA_MAJORS:
+        if strict:
+            raise BaselineError(
+                f"unsupported CUDA major {key[3]} in sku_map.json entry #{idx}"
+            )
+        return
+    try:
+        stem = str(entry["stem"])
+    except (KeyError, TypeError, ValueError) as exc:
+        if strict:
+            raise BaselineError(
+                f"invalid sku_map.json entry #{idx}: {entry!r}"
+            ) from exc
+        return
+    return key, stem
+
+
+def _add_sku_mapping(idx, entry, strict, out, ambiguous_keys, profile_clocks):
+    identity = _sku_map_identity(idx, entry, strict)
+    if identity is None:
+        return
+    key, stem = identity
+    if key in ambiguous_keys:
+        return
+    if strict and any(
+        name == key[0]
+        and cuda == key[3]
+        and power != key[1]
+        and (power is None or key[1] is None)
+        for name, power, _clock, cuda in out
+    ):
+        raise BaselineError(f"overlapping power profiles for {key[0]} / CUDA {key[3]}")
+    profile = (key[0], key[1], key[3])
+    previous_clock = profile_clocks.get(profile)
+    if strict and previous_clock is not None and previous_clock != key[2]:
+        raise BaselineError(
+            "multiple SM clock targets match hardware profile "
+            f"{profile[0]} @ {profile[1]}W / CUDA {profile[2]}: "
+            f"{sorted({previous_clock, key[2]}, reverse=True)}"
+        )
+    profile_clocks[profile] = key[2]
+    if key in out and out[key] != stem:
+        message = (
+            "multiple SKU stems match hardware "
+            f"{key[0]} @ {key[1]}W / {key[2]}MHz / CUDA {key[3]}: "
+            f"{sorted({out[key], stem})}"
+        )
+        if strict:
+            raise BaselineError(message)
+        del out[key]
+        ambiguous_keys.add(key)
+        return
+    out[key] = stem
+
+
 def load_sku_map(
     sku_map_path: Optional[Path] = DEFAULT_SKU_MAP_PATH, *, strict: bool = False
 ) -> Dict[SkuKey, str]:
@@ -773,60 +935,7 @@ def load_sku_map(
     ambiguous_keys: Set[SkuKey] = set()
     profile_clocks: Dict[Tuple[str, Optional[int], int], int] = {}
     for idx, entry in enumerate(raw.get("entries", [])):
-        if entry.get("routing") == "explicit":
-            continue
-        key = sku_key_from_metadata(entry, allow_any_power=True)
-        if key is None:
-            if strict:
-                raise BaselineError(f"invalid sku_map.json entry #{idx}: {entry!r}")
-            continue
-        if key[3] not in SUPPORTED_CUDA_MAJORS:
-            if strict:
-                raise BaselineError(
-                    f"unsupported CUDA major {key[3]} in sku_map.json entry #{idx}"
-                )
-            continue
-        try:
-            stem = str(entry["stem"])
-        except (KeyError, TypeError, ValueError) as exc:
-            if strict:
-                raise BaselineError(
-                    f"invalid sku_map.json entry #{idx}: {entry!r}"
-                ) from exc
-            continue
-        if key in ambiguous_keys:
-            continue
-        if strict and any(
-            name == key[0]
-            and cuda == key[3]
-            and power != key[1]
-            and (power is None or key[1] is None)
-            for name, power, _clock, cuda in out
-        ):
-            raise BaselineError(
-                f"overlapping power profiles for {key[0]} / CUDA {key[3]}"
-            )
-        profile = (key[0], key[1], key[3])
-        previous_clock = profile_clocks.get(profile)
-        if strict and previous_clock is not None and previous_clock != key[2]:
-            raise BaselineError(
-                "multiple SM clock targets match hardware profile "
-                f"{profile[0]} @ {profile[1]}W / CUDA {profile[2]}: "
-                f"{sorted({previous_clock, key[2]}, reverse=True)}"
-            )
-        profile_clocks[profile] = key[2]
-        if key in out and out[key] != stem:
-            message = (
-                "multiple SKU stems match hardware "
-                f"{key[0]} @ {key[1]}W / {key[2]}MHz / CUDA {key[3]}: "
-                f"{sorted({out[key], stem})}"
-            )
-            if strict:
-                raise BaselineError(message)
-            del out[key]
-            ambiguous_keys.add(key)
-            continue
-        out[key] = stem
+        _add_sku_mapping(idx, entry, strict, out, ambiguous_keys, profile_clocks)
     return out
 
 
@@ -904,6 +1013,60 @@ def required_clock_for_profile(
     return next(iter(targets))
 
 
+def _sku_policy_values(entry):
+    stem = str(entry["stem"])
+    baseline = entry.get("baseline", {})
+    if not isinstance(baseline, dict):
+        raise TypeError("baseline must be an object")
+    languages = frozenset(baseline.get("languages", LANGUAGES))
+    if not languages or (languages <= LANGUAGES) is False:
+        raise ValueError(f"invalid languages {sorted(languages)}")
+    n_runs = baseline.get("n_runs")
+    if n_runs is not None and (
+        isinstance(n_runs, bool) or not isinstance(n_runs, int) or n_runs <= 0
+    ):
+        raise ValueError(f"invalid n_runs {n_runs!r}")
+    required = baseline.get("required", True)
+    if not isinstance(required, bool):
+        raise TypeError("required must be boolean")
+    tiers = frozenset(baseline.get("tiers", TIERS))
+    if not tiers or (tiers <= TIERS) is False:
+        raise ValueError(f"invalid tiers {sorted(tiers)}")
+    max_perf_diff_us = baseline.get("max_perf_diff_us")
+    if max_perf_diff_us is not None and (
+        isinstance(max_perf_diff_us, bool)
+        or not isinstance(max_perf_diff_us, (int, float))
+        or max_perf_diff_us <= 0
+    ):
+        raise ValueError(f"invalid max_perf_diff_us {max_perf_diff_us!r}")
+    return stem, languages, n_runs, required, tiers, max_perf_diff_us
+
+
+def _add_sku_policy(idx, entry, strict, out):
+    try:
+        stem, languages, n_runs, required, tiers, max_perf_diff_us = _sku_policy_values(
+            entry
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        if strict:
+            raise BaselineError(
+                f"invalid sku_map.json baseline policy entry #{idx}: {entry!r}"
+            ) from exc
+        return
+    policy = SkuBaselinePolicy(
+        languages=languages,
+        n_runs=n_runs,
+        required=required,
+        tiers=tiers,
+        max_perf_diff_us=max_perf_diff_us,
+    )
+    if stem in out and out[stem] != policy:
+        if strict:
+            raise BaselineError(f"conflicting sku_map.json policies for stem {stem!r}")
+        return
+    out[stem] = policy
+
+
 def load_sku_policies(
     sku_map_path: Optional[Path] = DEFAULT_SKU_MAP_PATH, *, strict: bool = False
 ) -> Dict[str, SkuBaselinePolicy]:
@@ -911,52 +1074,7 @@ def load_sku_policies(
 
     out: Dict[str, SkuBaselinePolicy] = {}
     for idx, entry in enumerate(raw.get("entries", [])):
-        try:
-            stem = str(entry["stem"])
-            baseline = entry.get("baseline", {})
-            if not isinstance(baseline, dict):
-                raise TypeError("baseline must be an object")
-            languages = frozenset(baseline.get("languages", LANGUAGES))
-            if not languages or not languages <= LANGUAGES:
-                raise ValueError(f"invalid languages {sorted(languages)}")
-            n_runs = baseline.get("n_runs")
-            if n_runs is not None and (
-                isinstance(n_runs, bool) or not isinstance(n_runs, int) or n_runs <= 0
-            ):
-                raise ValueError(f"invalid n_runs {n_runs!r}")
-            required = baseline.get("required", True)
-            if not isinstance(required, bool):
-                raise TypeError("required must be boolean")
-            tiers = frozenset(baseline.get("tiers", TIERS))
-            if not tiers or not tiers <= TIERS:
-                raise ValueError(f"invalid tiers {sorted(tiers)}")
-            max_perf_diff_us = baseline.get("max_perf_diff_us")
-            if max_perf_diff_us is not None and (
-                isinstance(max_perf_diff_us, bool)
-                or not isinstance(max_perf_diff_us, (int, float))
-                or max_perf_diff_us <= 0
-            ):
-                raise ValueError(f"invalid max_perf_diff_us {max_perf_diff_us!r}")
-        except (KeyError, TypeError, ValueError) as exc:
-            if strict:
-                raise BaselineError(
-                    f"invalid sku_map.json baseline policy entry #{idx}: {entry!r}"
-                ) from exc
-            continue
-        policy = SkuBaselinePolicy(
-            languages=languages,
-            n_runs=n_runs,
-            required=required,
-            tiers=tiers,
-            max_perf_diff_us=max_perf_diff_us,
-        )
-        if stem in out and out[stem] != policy:
-            if strict:
-                raise BaselineError(
-                    f"conflicting sku_map.json policies for stem {stem!r}"
-                )
-            continue
-        out[stem] = policy
+        _add_sku_policy(idx, entry, strict, out)
     return out
 
 
@@ -965,8 +1083,8 @@ def explicit_routing_stems(
 ) -> Set[str]:
     """Stems selected by BASELINE_SKU rather than discovered by nvidia-smi.
 
-    These carry no device metadata to match on, so a consumer cannot confirm their
-    identity the way it does for a hardware-routed SKU -- the run declares it.
+    Launch selection is explicit; measured_platform profiles independently
+    establish the physical identity when the board exposes those observations.
     """
     raw = _load_sku_map_document(sku_map_path, strict=strict)
     out: Set[str] = set()
@@ -1090,7 +1208,7 @@ def measurement_from_row(
     if gpu_bwutil < 0:
         raise BaselineError(f"{BWUTIL_COLUMN} must be >= 0, got {gpu_bwutil}")
 
-    case_key = case_key_from_row(row, ref)
+    case_key = case_key_from_row(row, ref, sku=sku)
     return RunMeasurement(
         config_key=config_key,
         benchmark=benchmark,
@@ -1415,11 +1533,11 @@ def collect_artifact_jsons(paths: Sequence[Path]) -> List[Path]:
             if path.suffix.lower() != ".json":
                 raise BaselineError(f"--from file is not a .json file: {path}")
             jsons.append(path)
-        else:
-            found = sorted(path.glob("*.json"))
-            if not found:
-                raise BaselineError(f"--from directory has no *.json files: {path}")
-            jsons.extend(found)
+            continue
+        found = sorted(path.glob("*.json"))
+        if not found:
+            raise BaselineError(f"--from directory has no *.json files: {path}")
+        jsons.extend(found)
     if not jsons:
         raise BaselineError("no input files collected from --from arguments")
 
@@ -1495,19 +1613,134 @@ def load_artifacts(paths: Sequence[Path]) -> List[BenchmarkArtifact]:
     return artifacts
 
 
+def _payload_language_metrics(metric_payload, sku):
+    language_metrics: Dict[str, LanguageMetric] = {}
+    for (
+        language,
+        (time_field, noise_field, bwutil_field),
+    ) in METRIC_FIELDS_BY_LANGUAGE.items():
+        has_time = time_field in metric_payload
+        has_noise = noise_field in metric_payload
+        has_bwutil = bwutil_field in metric_payload
+        if len({has_time, has_noise, has_bwutil}) != 1:
+            raise BaselineError(
+                f"{sku}: fields {time_field!r}, {noise_field!r}, "
+                f"and {bwutil_field!r} "
+                "must be provided together"
+            )
+        if not has_time:
+            continue
+        time_us = _finite_float(
+            metric_payload[time_field], label=f"{sku}: {time_field}"
+        )
+        noise_us = _finite_float(
+            metric_payload[noise_field], label=f"{sku}: {noise_field}"
+        )
+        bwutil = _finite_float(
+            metric_payload[bwutil_field], label=f"{sku}: {bwutil_field}"
+        )
+        if time_us <= 0:
+            raise BaselineError(f"{sku}: {time_field} must be > 0, got {time_us}")
+        if noise_us < 0:
+            raise BaselineError(f"{sku}: {noise_field} must be >= 0, got {noise_us}")
+        if bwutil < 0:
+            raise BaselineError(f"{sku}: {bwutil_field} must be >= 0, got {bwutil}")
+        language_metrics[language] = LanguageMetric(
+            gpu_time_us=time_us,
+            gpu_noise_us=noise_us,
+            gpu_bwutil=bwutil,
+        )
+
+    if not language_metrics:
+        raise BaselineError(
+            f"{sku}: expected at least one complete language metric pair"
+        )
+    return language_metrics
+
+
+def _payload_gap_dispersion(metric_payload, sku, n_runs, language_metrics):
+    gpu_gap_stddev_us = None
+    if GPU_GAP_STDDEV_FIELD in metric_payload:
+        gpu_gap_stddev_us = _finite_float(
+            metric_payload[GPU_GAP_STDDEV_FIELD],
+            label=f"{sku}: {GPU_GAP_STDDEV_FIELD}",
+        )
+        if gpu_gap_stddev_us < 0:
+            raise BaselineError(
+                f"{sku}: {GPU_GAP_STDDEV_FIELD} must be >= 0, "
+                f"got {gpu_gap_stddev_us}"
+            )
+        if n_runs < 2:
+            raise BaselineError(f"{sku}: {GPU_GAP_STDDEV_FIELD} requires n_runs >= 2")
+        missing_gap_languages = sorted(LANGUAGES - set(language_metrics))
+        if missing_gap_languages:
+            raise BaselineError(
+                f"{sku}: {GPU_GAP_STDDEV_FIELD} requires paired "
+                f"C++/Python metrics; missing {missing_gap_languages}"
+            )
+    return gpu_gap_stddev_us
+
+
+def _collect_payload_case_updates(
+    case_key, case_payload, index, sku_stem_set, source, validated_case_keys, output
+):
+    updates, errors = output
+    try:
+        config_key, _ = parse_case_key(case_key)
+        ref = index.require(config_key)
+        if not case_payload:
+            _validate_declared_case_key(case_key, ref)
+        if not isinstance(case_payload, dict):
+            raise BaselineError("SKU map must be an object")
+
+        for sku, metric_payload in case_payload.items():
+            identity = (case_key, sku)
+            if validated_case_keys is None or identity not in validated_case_keys:
+                validate_case_key_for_config(case_key, ref, sku=sku)
+                if validated_case_keys is not None:
+                    validated_case_keys.add(identity)
+            # unmapped_* is an informative measurement, not a baseline SKU.
+            # Committed files are checked separately and still reject it.
+            if sku not in sku_stem_set and not is_unmapped_sku(str(sku)):
+                raise BaselineError(f"unknown SKU {sku!r}")
+            if not isinstance(metric_payload, dict):
+                raise BaselineError(f"{sku}: metrics must be an object")
+
+            n_runs = _positive_int(metric_payload.get("n_runs"), label=f"{sku}: n_runs")
+            language_metrics = _payload_language_metrics(metric_payload, sku)
+
+            gpu_gap_stddev_us = _payload_gap_dispersion(
+                metric_payload, sku, n_runs, language_metrics
+            )
+
+            updates.append(
+                BaselineUpdate(
+                    config_key=config_key,
+                    benchmark=ref.benchmark,
+                    case_key=case_key,
+                    sku=sku,
+                    n_runs=n_runs,
+                    language_metrics=language_metrics,
+                    gpu_gap_stddev_us=gpu_gap_stddev_us,
+                )
+            )
+    except Exception as exc:
+        errors.append(f"{source}: {case_key}: {exc}")
+
+
 def baseline_updates_from_payload(
     payload: Dict[str, Any],
     *,
     index: ConfigIndex,
     sku_stem_set: Set[str],
     source: Path = Path("<baseline-json>"),
-    validated_case_keys: Optional[Set[str]] = None,
+    validated_case_keys: Optional[Set[Tuple[str, str]]] = None,
     errors_out: Optional[List[str]] = None,
 ) -> List[BaselineUpdate]:
     """Turn one payload into updates.
 
     ``validated_case_keys`` lets a caller reading a wave of artifacts share the
-    case-key validation across them. Every artifact in a wave carries the same
+    case/SKU validation across them. Every artifact in a wave carries the same
     couple of thousand case keys, and validating a key against its config is
     pure, so repeating it per artifact is the dominant cost of loading a wave.
 
@@ -1521,111 +1754,15 @@ def baseline_updates_from_payload(
     updates: List[BaselineUpdate] = []
     errors: List[str] = []
     for case_key, case_payload in payload.items():
-        try:
-            config_key, _ = parse_case_key(case_key)
-            ref = index.require(config_key)
-            if validated_case_keys is None:
-                validate_case_key_for_config(case_key, ref)
-            elif case_key not in validated_case_keys:
-                validate_case_key_for_config(case_key, ref)
-                validated_case_keys.add(case_key)
-            if not isinstance(case_payload, dict):
-                raise BaselineError("SKU map must be an object")
-
-            for sku, metric_payload in case_payload.items():
-                # unmapped_* is an informative measurement, not a baseline SKU.
-                # Committed files are checked separately and still reject it.
-                if sku not in sku_stem_set and not is_unmapped_sku(str(sku)):
-                    raise BaselineError(f"unknown SKU {sku!r}")
-                if not isinstance(metric_payload, dict):
-                    raise BaselineError(f"{sku}: metrics must be an object")
-
-                n_runs = _positive_int(
-                    metric_payload.get("n_runs"), label=f"{sku}: n_runs"
-                )
-                language_metrics: Dict[str, LanguageMetric] = {}
-                for (
-                    language,
-                    (time_field, noise_field, bwutil_field),
-                ) in METRIC_FIELDS_BY_LANGUAGE.items():
-                    has_time = time_field in metric_payload
-                    has_noise = noise_field in metric_payload
-                    has_bwutil = bwutil_field in metric_payload
-                    if len({has_time, has_noise, has_bwutil}) != 1:
-                        raise BaselineError(
-                            f"{sku}: fields {time_field!r}, {noise_field!r}, "
-                            f"and {bwutil_field!r} "
-                            "must be provided together"
-                        )
-                    if not has_time:
-                        continue
-                    time_us = _finite_float(
-                        metric_payload[time_field], label=f"{sku}: {time_field}"
-                    )
-                    noise_us = _finite_float(
-                        metric_payload[noise_field], label=f"{sku}: {noise_field}"
-                    )
-                    bwutil = _finite_float(
-                        metric_payload[bwutil_field], label=f"{sku}: {bwutil_field}"
-                    )
-                    if time_us <= 0:
-                        raise BaselineError(
-                            f"{sku}: {time_field} must be > 0, got {time_us}"
-                        )
-                    if noise_us < 0:
-                        raise BaselineError(
-                            f"{sku}: {noise_field} must be >= 0, got {noise_us}"
-                        )
-                    if bwutil < 0:
-                        raise BaselineError(
-                            f"{sku}: {bwutil_field} must be >= 0, got {bwutil}"
-                        )
-                    language_metrics[language] = LanguageMetric(
-                        gpu_time_us=time_us,
-                        gpu_noise_us=noise_us,
-                        gpu_bwutil=bwutil,
-                    )
-
-                if not language_metrics:
-                    raise BaselineError(
-                        f"{sku}: expected at least one complete language metric pair"
-                    )
-
-                gpu_gap_stddev_us = None
-                if GPU_GAP_STDDEV_FIELD in metric_payload:
-                    gpu_gap_stddev_us = _finite_float(
-                        metric_payload[GPU_GAP_STDDEV_FIELD],
-                        label=f"{sku}: {GPU_GAP_STDDEV_FIELD}",
-                    )
-                    if gpu_gap_stddev_us < 0:
-                        raise BaselineError(
-                            f"{sku}: {GPU_GAP_STDDEV_FIELD} must be >= 0, "
-                            f"got {gpu_gap_stddev_us}"
-                        )
-                    if n_runs < 2:
-                        raise BaselineError(
-                            f"{sku}: {GPU_GAP_STDDEV_FIELD} requires n_runs >= 2"
-                        )
-                    missing_gap_languages = sorted(LANGUAGES - set(language_metrics))
-                    if missing_gap_languages:
-                        raise BaselineError(
-                            f"{sku}: {GPU_GAP_STDDEV_FIELD} requires paired "
-                            f"C++/Python metrics; missing {missing_gap_languages}"
-                        )
-
-                updates.append(
-                    BaselineUpdate(
-                        config_key=config_key,
-                        benchmark=ref.benchmark,
-                        case_key=case_key,
-                        sku=sku,
-                        n_runs=n_runs,
-                        language_metrics=language_metrics,
-                        gpu_gap_stddev_us=gpu_gap_stddev_us,
-                    )
-                )
-        except Exception as exc:
-            errors.append(f"{source}: {case_key}: {exc}")
+        _collect_payload_case_updates(
+            case_key,
+            case_payload,
+            index,
+            sku_stem_set,
+            source,
+            validated_case_keys,
+            (updates, errors),
+        )
 
     if errors:
         if errors_out is None:
@@ -1646,7 +1783,7 @@ def _updates_from_artifacts(
     errors: List[str] = []
     # Scoped to this call, so a caller that reloads a different config tree
     # never sees another tree's validation results.
-    validated_case_keys: Set[str] = set()
+    validated_case_keys: Set[Tuple[str, str]] = set()
     for artifact in artifacts:
         try:
             updates.extend(
@@ -1853,6 +1990,228 @@ def validate_baseline_updates_quality(
     return errors
 
 
+def _stored_gap_dispersion_errors(
+    prefix, case_key, sku, metric_payload, policy, n_runs
+):
+    metric_errors = []
+    gpu_gap_stddev_us = None
+    if GPU_GAP_STDDEV_FIELD in metric_payload:
+        if policy.languages != LANGUAGES:
+            metric_errors.append(
+                f"{prefix}: {case_key}: {sku}: "
+                f"{GPU_GAP_STDDEV_FIELD} requires paired C++/Python metrics"
+            )
+        value = metric_payload[GPU_GAP_STDDEV_FIELD]
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            metric_errors.append(
+                f"{prefix}: {case_key}: {sku}: "
+                f"{GPU_GAP_STDDEV_FIELD} must be numeric, got {value!r}"
+            )
+        elif not math.isfinite(float(value)) or float(value) < 0:
+            metric_errors.append(
+                f"{prefix}: {case_key}: {sku}: "
+                f"{GPU_GAP_STDDEV_FIELD} must be finite and >= 0, "
+                f"got {value!r}"
+            )
+        elif isinstance(n_runs, int) and not isinstance(n_runs, bool):
+            if n_runs < 2:
+                metric_errors.append(
+                    f"{prefix}: {case_key}: {sku}: "
+                    f"{GPU_GAP_STDDEV_FIELD} requires n_runs >= 2"
+                )
+            else:
+                gpu_gap_stddev_us = float(value)
+    return metric_errors, gpu_gap_stddev_us
+
+
+def _stored_metric_number_errors(
+    prefix, case_key, sku, metric_payload, policy, required_fields
+):
+    metric_errors: List[str] = []
+    n_runs = metric_payload["n_runs"]
+    if isinstance(n_runs, bool) or not isinstance(n_runs, int) or n_runs <= 0:
+        metric_errors.append(
+            f"{prefix}: {case_key}: {sku}: "
+            f"n_runs must be a positive integer, got {n_runs!r}"
+        )
+    for field_name in required_fields[1:]:
+        value = metric_payload[field_name]
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            metric_errors.append(
+                f"{prefix}: {case_key}: {sku}: "
+                f"{field_name} must be numeric, got {value!r}"
+            )
+            continue
+        if not math.isfinite(float(value)) or float(value) < 0:
+            metric_errors.append(
+                f"{prefix}: {case_key}: {sku}: "
+                f"{field_name} must be finite and >= 0, got {value!r}"
+            )
+    gap_errors, gpu_gap_stddev_us = _stored_gap_dispersion_errors(
+        prefix, case_key, sku, metric_payload, policy, n_runs
+    )
+    metric_errors.extend(gap_errors)
+    return metric_errors, n_runs, gpu_gap_stddev_us
+
+
+def _stored_sku_metric_errors(
+    prefix, config_identity, case_key, sku, metric_payload, policies, criteria
+):
+    errors = []
+    config_key, benchmark = config_identity
+    if not isinstance(metric_payload, dict):
+        errors.append(f"{prefix}: {case_key}: {sku}: " "metrics must be an object")
+        return errors
+    policy = policies.get(sku, SkuBaselinePolicy())
+    required_fields = ["n_runs"] + [
+        field
+        for language in sorted(policy.languages)
+        for field in METRIC_FIELDS_BY_LANGUAGE[language]
+    ]
+    unexpected_fields = sorted(
+        set(metric_payload) - set(required_fields) - {GPU_GAP_STDDEV_FIELD}
+    )
+    if unexpected_fields:
+        errors.append(
+            f"{prefix}: {case_key}: {sku}: "
+            f"unexpected metric field(s) {unexpected_fields}"
+        )
+        return errors
+    missing = [field for field in required_fields if field not in metric_payload]
+    if missing:
+        errors.append(f"{prefix}: {case_key}: {sku}: missing metric field(s) {missing}")
+        return errors
+    metric_errors, n_runs, gpu_gap_stddev_us = _stored_metric_number_errors(
+        prefix, case_key, sku, metric_payload, policy, required_fields
+    )
+    if metric_errors:
+        errors.extend(metric_errors)
+        return errors
+    language_metrics: Dict[str, LanguageMetric] = {}
+    for language in sorted(policy.languages):
+        fields = METRIC_FIELDS_BY_LANGUAGE[language]
+        time_field, noise_field, bwutil_field = fields
+        language_metrics[language] = LanguageMetric(
+            gpu_time_us=float(metric_payload[time_field]),
+            gpu_noise_us=float(metric_payload[noise_field]),
+            gpu_bwutil=float(metric_payload[bwutil_field]),
+        )
+    update = BaselineUpdate(
+        config_key=config_key,
+        benchmark=benchmark,
+        case_key=case_key,
+        sku=sku,
+        n_runs=n_runs,
+        language_metrics=language_metrics,
+        gpu_gap_stddev_us=gpu_gap_stddev_us,
+    )
+    for quality_error in validate_baseline_update_quality(
+        update, policy=policy, criteria=criteria
+    ):
+        errors.append(f"{prefix}: {quality_error}")
+    return errors
+
+
+def _stored_expected_case_error(
+    prefix, ref, entry, baselines, case_key, requirements, prepare_first_seed
+):
+    errors = []
+    if prepare_first_seed:
+        try:
+            _validate_declared_case_key(case_key, ref)
+        except BaselineError as exc:
+            errors.append(f"{prefix}: {case_key}: {exc}")
+            return errors
+    case_payload = baselines.get(case_key)
+    if case_payload is None:
+        if not prepare_first_seed or case_key in baselines:
+            errors.append(f"{prefix}: missing baseline case {case_key}")
+        return errors
+    if isinstance(case_payload, dict):
+        required_skus = requirements.get(case_key, set())
+        missing_skus = sorted(required_skus - set(case_payload))
+        if missing_skus:
+            errors.append(
+                f"{prefix}: {case_key}: missing SKU baseline(s) {missing_skus}"
+            )
+    return errors
+
+
+def _stored_expected_case_errors(
+    prefix, ref, entry, baselines, expected_case_keys, requirements, prepare_first_seed
+):
+    errors = []
+    for case_key in expected_case_keys:
+        errors.extend(
+            _stored_expected_case_error(
+                prefix,
+                ref,
+                entry,
+                baselines,
+                case_key,
+                requirements,
+                prepare_first_seed,
+            )
+        )
+    return errors
+
+
+def _stored_case_errors(
+    prefix, config_identity, case_key, case_payload, sku_stem_set, policies, criteria
+):
+    errors = []
+    config_key, ref = config_identity
+    try:
+        _validate_declared_case_key(case_key, ref)
+    except BaselineError as exc:
+        errors.append(f"{prefix}: {case_key}: {exc}")
+        return errors
+    if not isinstance(case_payload, dict):
+        errors.append(f"{prefix}: {case_key}: SKU map must be an object")
+        return errors
+    for sku, metric_payload in case_payload.items():
+        try:
+            validate_case_key_for_config(case_key, ref, sku=sku)
+        except BaselineError as exc:
+            errors.append(f"{prefix}: {case_key}: {sku}: {exc}")
+            continue
+        if sku not in sku_stem_set:
+            errors.append(f"{prefix}: {case_key}: unknown SKU {sku!r}")
+        errors.extend(
+            _stored_sku_metric_errors(
+                f"{prefix}",
+                (config_key, ref.benchmark),
+                case_key,
+                sku,
+                metric_payload,
+                policies,
+                criteria,
+            )
+        )
+    return errors
+
+
+def _stored_config_entry(prefix, config_key, entry, index, prepare_first_seed, errors):
+    ref = index.refs_by_key.get(config_key)
+    if ref is None:
+        errors.append(f"{prefix}: config {config_key!r} is not indexed")
+        return
+    baselines = entry.get("baselines", {})
+    if baselines is None and not prepare_first_seed:
+        baselines = {}
+    if not isinstance(baselines, dict):
+        errors.append(f"{prefix}: {config_key}: baselines must be an object")
+        return
+    try:
+        expected_case_keys = declared_case_keys_for_entry(
+            config_key, entry, sku_map_path=ref.sku_map_path
+        )
+    except BaselineError as exc:
+        errors.append(f"{prefix}: {config_key}: {exc}")
+        return
+    return ref, baselines, expected_case_keys
+
+
 def validate_baselines_in_document(
     doc: OperatorConfigFile,
     index: ConfigIndex,
@@ -1862,6 +2221,7 @@ def validate_baselines_in_document(
     config_key_filter: Optional[Set[str]] = None,
     criteria: BenchmarkQualityCriteria = DEFAULT_BENCHMARK_QUALITY,
     prepare_first_seed: bool = False,
+    prepare_config_keys: Optional[Set[str]] = None,
 ) -> List[str]:
     errors: List[str] = []
     if (
@@ -1890,169 +2250,43 @@ def validate_baselines_in_document(
     for config_key, entry in doc.configs.items():
         if config_key_filter is not None and config_key not in config_key_filter:
             continue
-        ref = index.refs_by_key.get(config_key)
-        if ref is None:
-            errors.append(f"{doc.path}: config {config_key!r} is not indexed")
+        prepare = prepare_first_seed or config_key in (prepare_config_keys or set())
+        validated = _stored_config_entry(
+            str(doc.path), config_key, entry, index, prepare, errors
+        )
+        if validated is None:
             continue
-        baselines = entry.get("baselines", {})
-        if baselines is None and not prepare_first_seed:
-            baselines = {}
-        if not isinstance(baselines, dict):
-            errors.append(f"{doc.path}: {config_key}: baselines must be an object")
-            continue
-        try:
-            expected_case_keys = expected_case_keys_for_entry(config_key, entry)
-        except BaselineError as exc:
-            errors.append(f"{doc.path}: {config_key}: {exc}")
-            continue
-        for case_key in expected_case_keys:
-            if prepare_first_seed:
-                try:
-                    validate_case_key_for_config(case_key, ref)
-                except BaselineError as exc:
-                    errors.append(f"{doc.path}: {config_key}: {case_key}: {exc}")
-                    continue
-            case_payload = baselines.get(case_key)
-            if case_payload is None:
-                if not prepare_first_seed or case_key in baselines:
-                    errors.append(
-                        f"{doc.path}: {config_key}: missing baseline case {case_key}"
-                    )
-                continue
-            if isinstance(case_payload, dict):
-                entry_tier = entry.get("tier")
-                required_skus = required_by_tier.get(
-                    entry_tier if isinstance(entry_tier, str) else "", all_required
-                )
-                missing_skus = sorted(required_skus - set(case_payload))
-                if missing_skus:
-                    errors.append(
-                        f"{doc.path}: {config_key}: {case_key}: "
-                        f"missing SKU baseline(s) {missing_skus}"
-                    )
+        ref, baselines, expected_case_keys = validated
+        requirements = {}
+        required_skus = required_by_tier.get(entry.get("tier"), all_required)
+        for sku in required_skus:
+            for case_key in expected_case_keys_for_entry(
+                config_key, entry, sku=sku, sku_map_path=ref.sku_map_path
+            ):
+                requirements.setdefault(case_key, set()).add(sku)
+        if workload_skus(entry, sku_map_path=ref.sku_map_path):
+            expected_case_keys = sorted(requirements)
+        errors.extend(
+            _stored_expected_case_errors(
+                f"{doc.path}: {config_key}",
+                ref,
+                entry,
+                baselines,
+                expected_case_keys,
+                requirements,
+                prepare,
+            )
+        )
         for case_key, case_payload in baselines.items():
-            try:
-                validate_case_key_for_config(case_key, ref)
-            except BaselineError as exc:
-                errors.append(f"{doc.path}: {config_key}: {case_key}: {exc}")
-                continue
-            if not isinstance(case_payload, dict):
-                errors.append(
-                    f"{doc.path}: {config_key}: {case_key}: SKU map must be an object"
+            errors.extend(
+                _stored_case_errors(
+                    f"{doc.path}: {config_key}",
+                    (config_key, ref),
+                    case_key,
+                    case_payload,
+                    sku_stem_set,
+                    policies,
+                    criteria,
                 )
-                continue
-            for sku, metric_payload in case_payload.items():
-                if sku not in sku_stem_set:
-                    errors.append(
-                        f"{doc.path}: {config_key}: {case_key}: unknown SKU {sku!r}"
-                    )
-                if not isinstance(metric_payload, dict):
-                    errors.append(
-                        f"{doc.path}: {config_key}: {case_key}: {sku}: "
-                        "metrics must be an object"
-                    )
-                    continue
-                policy = policies.get(sku, SkuBaselinePolicy())
-                unexpected_fields = sorted(
-                    field
-                    for language in LANGUAGES - policy.languages
-                    for field in METRIC_FIELDS_BY_LANGUAGE[language]
-                    if field in metric_payload
-                )
-                if unexpected_fields:
-                    errors.append(
-                        f"{doc.path}: {config_key}: {case_key}: {sku}: "
-                        f"unexpected metric field(s) {unexpected_fields}"
-                    )
-                    continue
-                required_fields = ["n_runs"] + [
-                    field
-                    for language in sorted(policy.languages)
-                    for field in METRIC_FIELDS_BY_LANGUAGE[language]
-                ]
-                missing = [
-                    field for field in required_fields if field not in metric_payload
-                ]
-                if missing:
-                    errors.append(
-                        f"{doc.path}: {config_key}: {case_key}: {sku}: "
-                        f"missing metric field(s) {missing}"
-                    )
-                    continue
-                metric_errors: List[str] = []
-                n_runs = metric_payload["n_runs"]
-                if (
-                    isinstance(n_runs, bool)
-                    or not isinstance(n_runs, int)
-                    or n_runs <= 0
-                ):
-                    metric_errors.append(
-                        f"{doc.path}: {config_key}: {case_key}: {sku}: "
-                        f"n_runs must be a positive integer, got {n_runs!r}"
-                    )
-                language_metrics: Dict[str, LanguageMetric] = {}
-                for field_name in required_fields[1:]:
-                    value = metric_payload[field_name]
-                    if isinstance(value, bool) or not isinstance(value, (int, float)):
-                        metric_errors.append(
-                            f"{doc.path}: {config_key}: {case_key}: {sku}: "
-                            f"{field_name} must be numeric, got {value!r}"
-                        )
-                        continue
-                    if not math.isfinite(float(value)) or float(value) < 0:
-                        metric_errors.append(
-                            f"{doc.path}: {config_key}: {case_key}: {sku}: "
-                            f"{field_name} must be finite and >= 0, got {value!r}"
-                        )
-                gpu_gap_stddev_us = None
-                if GPU_GAP_STDDEV_FIELD in metric_payload:
-                    if policy.languages != LANGUAGES:
-                        metric_errors.append(
-                            f"{doc.path}: {config_key}: {case_key}: {sku}: "
-                            f"{GPU_GAP_STDDEV_FIELD} requires paired C++/Python metrics"
-                        )
-                    value = metric_payload[GPU_GAP_STDDEV_FIELD]
-                    if isinstance(value, bool) or not isinstance(value, (int, float)):
-                        metric_errors.append(
-                            f"{doc.path}: {config_key}: {case_key}: {sku}: "
-                            f"{GPU_GAP_STDDEV_FIELD} must be numeric, got {value!r}"
-                        )
-                    elif not math.isfinite(float(value)) or float(value) < 0:
-                        metric_errors.append(
-                            f"{doc.path}: {config_key}: {case_key}: {sku}: "
-                            f"{GPU_GAP_STDDEV_FIELD} must be finite and >= 0, "
-                            f"got {value!r}"
-                        )
-                    elif isinstance(n_runs, int) and not isinstance(n_runs, bool):
-                        if n_runs < 2:
-                            metric_errors.append(
-                                f"{doc.path}: {config_key}: {case_key}: {sku}: "
-                                f"{GPU_GAP_STDDEV_FIELD} requires n_runs >= 2"
-                            )
-                        else:
-                            gpu_gap_stddev_us = float(value)
-                if metric_errors:
-                    errors.extend(metric_errors)
-                    continue
-                for language in sorted(policy.languages):
-                    fields = METRIC_FIELDS_BY_LANGUAGE[language]
-                    time_field, noise_field, bwutil_field = fields
-                    language_metrics[language] = LanguageMetric(
-                        gpu_time_us=float(metric_payload[time_field]),
-                        gpu_noise_us=float(metric_payload[noise_field]),
-                        gpu_bwutil=float(metric_payload[bwutil_field]),
-                    )
-                update = BaselineUpdate(
-                    config_key=config_key,
-                    benchmark=ref.benchmark,
-                    case_key=case_key,
-                    sku=sku,
-                    n_runs=n_runs,
-                    language_metrics=language_metrics,
-                    gpu_gap_stddev_us=gpu_gap_stddev_us,
-                )
-                for quality_error in validate_baseline_update_quality(
-                    update, policy=policy, criteria=criteria
-                ):
-                    errors.append(f"{doc.path}: {config_key}: {quality_error}")
+            )
     return errors

@@ -22,6 +22,7 @@ by the baseline comparison and update commands.
 """
 
 import os
+import re
 import sys
 import time
 import argparse
@@ -42,7 +43,6 @@ from _internal.warmup import WARMUP_CAP_ENV, parse_warmup_cap
 from _internal.axes import format_axis_name, format_axis_value
 from _internal.baselines import (
     DEFAULT_CONFIG_DIR,
-    DEFAULT_SKU_MAP_PATH,
     BaselineError,
     DEVICE_NAME_COLUMN,
     MissingClockProfileError,
@@ -52,6 +52,7 @@ from _internal.baselines import (
     load_config_index,
     load_sku_map,
     required_clock_for_profile,
+    resolve_sku_from_metadata,
     sku_map_gpu_names,
 )
 from _internal.quality import (
@@ -59,6 +60,22 @@ from _internal.quality import (
     DEFAULT_BENCHMARK_QUALITY,
     exceeds_limit,
 )
+
+FORMAT_CSV_NOHEADER_TEXT = "--format=csv,noheader"
+FORMAT_CSV_NOHEADER_NOUNITS_TEXT = "--format=csv,noheader,nounits"
+NOISE_TEXT = "Noise.1"
+DEVICE_NAME_TEXT = "Device Name"
+POWER_CAP_W_TEXT = "Power Cap (W)"
+LOCKED_SM_CLOCK_MHZ_TEXT = "Locked SM Clock (MHz)"
+VBIOS_VERSION_TEXT = "vBIOS Version"
+GPU_NOISE_TEXT = "GPU Noise (%)"
+GPU_NOISE_TIME_TEXT = "GPU Noise (µs)"
+GPU_TIME_TEXT = "GPU Time (µs)"
+CPU_NOISE_TEXT = "CPU Noise (%)"
+CPU_NOISE_TIME_TEXT = "CPU Noise (µs)"
+CPU_TIME_TEXT = "CPU Time (µs)"
+PY_OVERHEAD_PERCENT_TEXT = "Py overhead (%)"
+PY_OVERHEAD_TIME_TEXT = "Py overhead (µs)"
 
 # =============================================================================
 # GPU CLOCK CONTROL — lock SM clocks during the run + log live clocks
@@ -192,7 +209,7 @@ def _query_supported_sm_clocks_mhz() -> Optional[List[int]]:
                 clocks.append(int(val))
             except (IndexError, ValueError):
                 pass
-        elif s.startswith("Memory") or s.startswith("SM"):
+        elif s.startswith(("Memory", "SM")):
             in_graphics = False
         elif in_graphics and s.endswith("MHz"):
             try:
@@ -206,7 +223,7 @@ def _query_current_sm_clock_mhz() -> Optional[int]:
     """Sample `clocks.current.sm` once.  Returns None on failure."""
     out = _nvidia_smi(
         "--query-gpu=clocks.current.sm",
-        "--format=csv,noheader,nounits",
+        FORMAT_CSV_NOHEADER_NOUNITS_TEXT,
         "-i",
         "0",
         timeout=5.0,
@@ -231,9 +248,12 @@ def _pick_lock_target(
     """
     supported = _query_supported_sm_clocks_mhz()
     if supported is None:
-        fallback = (
-            None if require_supported_clocks else (preferred[0] if preferred else None)
-        )
+        if require_supported_clocks:
+            fallback = None
+        elif preferred:
+            fallback = preferred[0]
+        else:
+            fallback = None
         return fallback, False
     supported_set = set(supported)
     for target in preferred:
@@ -371,7 +391,7 @@ def _clock_sampler_loop(out_path: str, interval_s: float) -> None:
             while not _clock_sampler_stop.is_set():
                 out = _nvidia_smi(
                     f"--query-gpu={query_cols}",
-                    "--format=csv,noheader,nounits",
+                    FORMAT_CSV_NOHEADER_NOUNITS_TEXT,
                     "-i",
                     "0",
                     timeout=2.0,
@@ -516,23 +536,23 @@ SCHEMA = [
     ColumnDef("maxCapacity", "config"),
     ColumnDef("blockSize", "config"),
     # Metric columns (raw measurements)
-    ColumnDef("GPU Time (µs)", "metric"),
-    ColumnDef("GPU Noise (%)", "metric"),
-    ColumnDef("GPU Noise (µs)", "metric"),
-    ColumnDef("CPU Time (µs)", "metric"),
-    ColumnDef("CPU Noise (%)", "metric"),
-    ColumnDef("CPU Noise (µs)", "metric"),
+    ColumnDef(GPU_TIME_TEXT, "metric"),
+    ColumnDef(GPU_NOISE_TEXT, "metric"),
+    ColumnDef(GPU_NOISE_TIME_TEXT, "metric"),
+    ColumnDef(CPU_TIME_TEXT, "metric"),
+    ColumnDef(CPU_NOISE_TEXT, "metric"),
+    ColumnDef(CPU_NOISE_TIME_TEXT, "metric"),
     ColumnDef("GlobalMem BW (bytes/sec)", "metric"),
     ColumnDef("BWUtil", "metric"),
     # Derived columns (computed from metrics)
-    ColumnDef("Py overhead (%)", "derived"),
-    ColumnDef("Py overhead (µs)", "derived"),
+    ColumnDef(PY_OVERHEAD_PERCENT_TEXT, "derived"),
+    ColumnDef(PY_OVERHEAD_TIME_TEXT, "derived"),
     ColumnDef("Status", "derived"),
     # Metadata columns (informational only)
-    ColumnDef("Device Name", "metadata"),
-    ColumnDef("Power Cap (W)", "metadata"),
-    ColumnDef("Locked SM Clock (MHz)", "metadata"),
-    ColumnDef("vBIOS Version", "metadata"),
+    ColumnDef(DEVICE_NAME_TEXT, "metadata"),
+    ColumnDef(POWER_CAP_W_TEXT, "metadata"),
+    ColumnDef(LOCKED_SM_CLOCK_MHZ_TEXT, "metadata"),
+    ColumnDef(VBIOS_VERSION_TEXT, "metadata"),
     ColumnDef("Samples", "metadata"),
     ColumnDef("tier", "metadata"),
 ]
@@ -540,7 +560,7 @@ SCHEMA = [
 # Columns that are NOT config columns (used for grouping/matching)
 NON_CONFIG_COLS = frozenset(c.name for c in SCHEMA if c.category != "config") | {
     "Device",
-    "Device Name",
+    DEVICE_NAME_TEXT,
     "Skipped",
     "Samples",
     "Samples.1",
@@ -587,14 +607,14 @@ PRIORITY_COLUMNS = [
     "tier",
     "config_key",
     "Language",
-    "GPU Time (µs)",
-    "GPU Noise (%)",
-    "GPU Noise (µs)",
-    "CPU Time (µs)",
-    "CPU Noise (%)",
-    "CPU Noise (µs)",
-    "Py overhead (%)",
-    "Py overhead (µs)",
+    GPU_TIME_TEXT,
+    GPU_NOISE_TEXT,
+    GPU_NOISE_TIME_TEXT,
+    CPU_TIME_TEXT,
+    CPU_NOISE_TEXT,
+    CPU_NOISE_TIME_TEXT,
+    PY_OVERHEAD_PERCENT_TEXT,
+    PY_OVERHEAD_TIME_TEXT,
     "Status",
     "GlobalMem BW (bytes/sec)",
     "BWUtil",
@@ -646,7 +666,7 @@ def query_vbios_version() -> Optional[str]:
     _VBIOS_QUERIED = True
     out = _nvidia_smi(
         "--query-gpu=vbios_version",
-        "--format=csv,noheader",
+        FORMAT_CSV_NOHEADER_TEXT,
         "-i",
         "0",
         timeout=5.0,
@@ -682,7 +702,7 @@ def _write_gpu_fingerprint(out_dir: str) -> None:
     try:
         with open(path, "w") as f:
             for label, q in queries:
-                out = _nvidia_smi(q, "--format=csv,noheader", "-i", "0", timeout=5.0)
+                out = _nvidia_smi(q, FORMAT_CSV_NOHEADER_TEXT, "-i", "0", timeout=5.0)
                 f.write(f"{label}: {(out or '').strip()}\n")
             supported = _query_supported_sm_clocks_mhz() or []
             f.write(f"clocks.gr.supported: {supported}\n")
@@ -717,7 +737,7 @@ def query_power_cap_w() -> Optional[int]:
             [
                 "nvidia-smi",
                 "--query-gpu=power.max_limit",
-                "--format=csv,noheader,nounits",
+                FORMAT_CSV_NOHEADER_NOUNITS_TEXT,
             ],
             text=True,
             stderr=subprocess.DEVNULL,
@@ -836,6 +856,99 @@ class ValidationResult:
 # =============================================================================
 
 
+def _set_pair_parity(processor, df, processed_indices, indices, measurements):
+    cpp_idx, py_idx = indices
+    cpp_time, py_time, cpp_noise, py_noise = measurements
+    overhead_pct = (py_time / cpp_time - 1.0) * 100
+    overhead_us = py_time - cpp_time
+
+    # Set overhead on both rows
+    for idx in [cpp_idx, py_idx]:
+        df.at[idx, PY_OVERHEAD_PERCENT_TEXT] = overhead_pct
+        df.at[idx, PY_OVERHEAD_TIME_TEXT] = overhead_us
+
+    # Compute combined status for paired rows
+    fail_reasons = []
+    if processor.quality.noise_exceeds_limit(cpp_noise):
+        fail_reasons.append(f"C++ noise {cpp_noise:.1f}%")
+    if processor.quality.noise_exceeds_limit(py_noise):
+        fail_reasons.append(f"Py noise {py_noise:.1f}%")
+    if processor.quality.relative_parity_exceeds_limit(overhead_pct):
+        fail_reasons.append(f"parity {overhead_pct:+.1f}%")
+    # Absolute parity floor — catches large path
+    # divergences on long kernels that the relative
+    # gate would miss.
+    if processor.quality.absolute_parity_exceeds_limit(overhead_us):
+        fail_reasons.append(f"parity {overhead_us:+.0f}us")
+
+    status = f"FAIL ({', '.join(fail_reasons)})" if fail_reasons else "PASS"
+    df.at[cpp_idx, "Status"] = status
+    df.at[py_idx, "Status"] = status
+    processed_indices.update([cpp_idx, py_idx])
+
+
+def _compute_group_parity(processor, df, group, processed_indices):
+    cpp_rows = group[group["Language"] == "cpp"]
+    py_rows = group[group["Language"] == "python"]
+
+    if len(cpp_rows) == 0 or len(py_rows) == 0:
+        return
+    cpp_idx, py_idx = cpp_rows.index[0], py_rows.index[0]
+    cpp_time = df.at[cpp_idx, GPU_TIME_TEXT]
+    py_time = df.at[py_idx, GPU_TIME_TEXT]
+    cpp_noise = df.at[cpp_idx, GPU_NOISE_TEXT]
+    py_noise = df.at[py_idx, GPU_NOISE_TEXT]
+
+    # Check for missing/invalid timing data
+    cpp_time_valid = pd.notna(cpp_time) and cpp_time > 0
+    py_time_valid = pd.notna(py_time) and py_time > 0
+
+    if not cpp_time_valid or not py_time_valid:
+        # Mark as FAIL if timing data is missing
+        fail_msg = "FAIL (missing timing data:"
+        if not cpp_time_valid:
+            fail_msg += " C++"
+        if not py_time_valid:
+            fail_msg += " Python"
+        fail_msg += ")"
+        df.at[cpp_idx, "Status"] = fail_msg
+        df.at[py_idx, "Status"] = fail_msg
+        processed_indices.update([cpp_idx, py_idx])
+    elif cpp_time_valid and py_time_valid:
+        _set_pair_parity(
+            processor,
+            df,
+            processed_indices,
+            (cpp_idx, py_idx),
+            (cpp_time, py_time, cpp_noise, py_noise),
+        )
+
+
+def _compute_paired_status(processor, df, processed_indices):
+    config_cols = get_config_cols(df)
+    if config_cols:
+        for _, group in df.groupby(config_cols, dropna=False):
+            _compute_group_parity(processor, df, group, processed_indices)
+
+
+def _compute_unpaired_status(processor, df, processed_indices, compute_parity):
+    for idx in df.index:
+        if idx not in processed_indices:
+            gpu_time = df.at[idx, GPU_TIME_TEXT]
+            noise = df.at[idx, GPU_NOISE_TEXT]
+            lang = df.at[idx, "Language"]
+
+            # Check for missing timing data in THIS row
+            if pd.isna(gpu_time) or gpu_time <= 0:
+                df.at[idx, "Status"] = f"FAIL (missing {lang} timing)"
+            # In parity mode, unpaired rows mean the counterpart is missing
+            elif compute_parity:
+                other = "C++" if lang == "python" else "Python"
+                df.at[idx, "Status"] = f"FAIL (missing {other})"
+            elif pd.notna(noise) and processor.quality.noise_exceeds_limit(noise):
+                df.at[idx, "Status"] = f"FAIL (noise {noise:.1f}%)"
+
+
 class ResultsProcessor:
     """Processes benchmark results through a clean transform pipeline."""
 
@@ -884,13 +997,13 @@ class ResultsProcessor:
 
     def _compute_noise_absolute(self, df: pd.DataFrame) -> pd.DataFrame:
         """Compute absolute noise values in microseconds."""
-        if "GPU Noise (%)" in df.columns and "GPU Time (µs)" in df.columns:
-            df["GPU Noise (µs)"] = (
-                df["GPU Time (µs)"] * df["GPU Noise (%)"] / 100
+        if GPU_NOISE_TEXT in df.columns and GPU_TIME_TEXT in df.columns:
+            df[GPU_NOISE_TIME_TEXT] = (
+                df[GPU_TIME_TEXT] * df[GPU_NOISE_TEXT] / 100
             ).round(2)
-        if "CPU Noise (%)" in df.columns and "CPU Time (µs)" in df.columns:
-            df["CPU Noise (µs)"] = (
-                df["CPU Time (µs)"] * df["CPU Noise (%)"] / 100
+        if CPU_NOISE_TEXT in df.columns and CPU_TIME_TEXT in df.columns:
+            df[CPU_NOISE_TIME_TEXT] = (
+                df[CPU_TIME_TEXT] * df[CPU_NOISE_TEXT] / 100
             ).round(2)
         return df
 
@@ -904,89 +1017,17 @@ class ResultsProcessor:
         """
         # Initialize status and parity columns
         df["Status"] = "PASS"
-        df["Py overhead (%)"] = pd.NA
-        df["Py overhead (µs)"] = pd.NA
+        df[PY_OVERHEAD_PERCENT_TEXT] = pd.NA
+        df[PY_OVERHEAD_TIME_TEXT] = pd.NA
 
         # Track which rows have been processed (for paired configs)
         processed_indices = set()
 
         if compute_parity:
-            config_cols = get_config_cols(df)
-            if config_cols:
-                for _, group in df.groupby(config_cols, dropna=False):
-                    cpp_rows = group[group["Language"] == "cpp"]
-                    py_rows = group[group["Language"] == "python"]
-
-                    if len(cpp_rows) > 0 and len(py_rows) > 0:
-                        cpp_idx, py_idx = cpp_rows.index[0], py_rows.index[0]
-                        cpp_time = df.at[cpp_idx, "GPU Time (µs)"]
-                        py_time = df.at[py_idx, "GPU Time (µs)"]
-                        cpp_noise = df.at[cpp_idx, "GPU Noise (%)"]
-                        py_noise = df.at[py_idx, "GPU Noise (%)"]
-
-                        # Check for missing/invalid timing data
-                        cpp_time_valid = pd.notna(cpp_time) and cpp_time > 0
-                        py_time_valid = pd.notna(py_time) and py_time > 0
-
-                        if not cpp_time_valid or not py_time_valid:
-                            # Mark as FAIL if timing data is missing
-                            fail_msg = "FAIL (missing timing data:"
-                            if not cpp_time_valid:
-                                fail_msg += " C++"
-                            if not py_time_valid:
-                                fail_msg += " Python"
-                            fail_msg += ")"
-                            df.at[cpp_idx, "Status"] = fail_msg
-                            df.at[py_idx, "Status"] = fail_msg
-                            processed_indices.update([cpp_idx, py_idx])
-                        elif cpp_time_valid and py_time_valid:
-                            overhead_pct = (py_time / cpp_time - 1.0) * 100
-                            overhead_us = py_time - cpp_time
-
-                            # Set overhead on both rows
-                            for idx in [cpp_idx, py_idx]:
-                                df.at[idx, "Py overhead (%)"] = overhead_pct
-                                df.at[idx, "Py overhead (µs)"] = overhead_us
-
-                            # Compute combined status for paired rows
-                            fail_reasons = []
-                            if self.quality.noise_exceeds_limit(cpp_noise):
-                                fail_reasons.append(f"C++ noise {cpp_noise:.1f}%")
-                            if self.quality.noise_exceeds_limit(py_noise):
-                                fail_reasons.append(f"Py noise {py_noise:.1f}%")
-                            if self.quality.relative_parity_exceeds_limit(overhead_pct):
-                                fail_reasons.append(f"parity {overhead_pct:+.1f}%")
-                            # Absolute parity floor — catches large path
-                            # divergences on long kernels that the relative
-                            # gate would miss.
-                            if self.quality.absolute_parity_exceeds_limit(overhead_us):
-                                fail_reasons.append(f"parity {overhead_us:+.0f}us")
-
-                            status = (
-                                f"FAIL ({', '.join(fail_reasons)})"
-                                if fail_reasons
-                                else "PASS"
-                            )
-                            df.at[cpp_idx, "Status"] = status
-                            df.at[py_idx, "Status"] = status
-                            processed_indices.update([cpp_idx, py_idx])
+            _compute_paired_status(self, df, processed_indices)
 
         # Set status for unpaired rows based on noise and missing data
-        for idx in df.index:
-            if idx not in processed_indices:
-                gpu_time = df.at[idx, "GPU Time (µs)"]
-                noise = df.at[idx, "GPU Noise (%)"]
-                lang = df.at[idx, "Language"]
-
-                # Check for missing timing data in THIS row
-                if pd.isna(gpu_time) or gpu_time <= 0:
-                    df.at[idx, "Status"] = f"FAIL (missing {lang} timing)"
-                # In parity mode, unpaired rows mean the counterpart is missing
-                elif compute_parity:
-                    other = "C++" if lang == "python" else "Python"
-                    df.at[idx, "Status"] = f"FAIL (missing {other})"
-                elif pd.notna(noise) and self.quality.noise_exceeds_limit(noise):
-                    df.at[idx, "Status"] = f"FAIL (noise {noise:.1f}%)"
+        _compute_unpaired_status(self, df, processed_indices, compute_parity)
 
         return df
 
@@ -1011,14 +1052,14 @@ class ResultsProcessor:
 
         # Round numeric columns
         round_2 = [
-            "GPU Time (µs)",
-            "CPU Time (µs)",
-            "GPU Noise (%)",
-            "CPU Noise (%)",
-            "GPU Noise (µs)",
-            "CPU Noise (µs)",
-            "Py overhead (%)",
-            "Py overhead (µs)",
+            GPU_TIME_TEXT,
+            CPU_TIME_TEXT,
+            GPU_NOISE_TEXT,
+            CPU_NOISE_TEXT,
+            GPU_NOISE_TIME_TEXT,
+            CPU_NOISE_TIME_TEXT,
+            PY_OVERHEAD_PERCENT_TEXT,
+            PY_OVERHEAD_TIME_TEXT,
         ]
         for col in round_2:
             if col in df.columns:
@@ -1066,7 +1107,7 @@ class ResultsProcessor:
         errors: List[ValidationError] = []
         warnings: List[ValidationError] = []
         for _, row in df.iterrows():
-            noise = row.get("GPU Noise (%)", 0.0)
+            noise = row.get(GPU_NOISE_TEXT, 0.0)
             if not self.quality.noise_exceeds_limit(noise):
                 continue
             lang = row.get("Language", "unknown")
@@ -1115,8 +1156,8 @@ class ResultsProcessor:
             if len(cpp_rows) == 0 or len(py_rows) == 0:
                 continue
 
-            cpp_time = cpp_rows.iloc[0].get("GPU Time (µs)", 0)
-            py_time = py_rows.iloc[0].get("GPU Time (µs)", 0)
+            cpp_time = cpp_rows.iloc[0].get(GPU_TIME_TEXT, 0)
+            py_time = py_rows.iloc[0].get(GPU_TIME_TEXT, 0)
             if cpp_time == 0:
                 continue
 
@@ -1162,11 +1203,7 @@ class ResultsProcessor:
 
         if result.config_errors:
             print(f"{Colors.RED}{Colors.BOLD}Configuration Mismatches:{Colors.RESET}")
-            for err in result.config_errors:
-                if err.error_type == "missing_cpp":
-                    print(f"  - {err.config}: Missing C++ benchmark")
-                elif err.error_type == "missing_python":
-                    print(f"  - {err.config}: Missing Python benchmark")
+            self._print_configuration_mismatches(result.config_errors)
             print()
 
         if result.noise_errors:
@@ -1197,10 +1234,75 @@ class ResultsProcessor:
 
         print(f"{Colors.RED}Total errors: {result.total_errors}{Colors.RESET}")
 
+    def _print_configuration_mismatches(self, errors):
+        for err in errors:
+            if err.error_type == "missing_cpp":
+                print(f"  - {err.config}: Missing C++ benchmark")
+            elif err.error_type == "missing_python":
+                print(f"  - {err.config}: Missing Python benchmark")
+
 
 # =============================================================================
 # DISPLAY FORMATTERS
 # =============================================================================
+
+
+def _parity_time(time_us):
+    return "N/A" if time_us is None or pd.isna(time_us) else f"{time_us:,.1f}"
+
+
+def _parity_noise(noise, time):
+    if noise is None or time is None or pd.isna(noise) or pd.isna(time):
+        return "N/A"
+    return f"±{noise:.2f}% (±{time * noise / 100:.0f}µs)"
+
+
+def _parity_overhead(pct, us):
+    if pct is None or pd.isna(pct):
+        return "N/A"
+    return f"{pct:+.1f}% ({us:+.0f}µs)"
+
+
+def _parity_bandwidth(bw):
+    if bw is None or pd.isna(bw):
+        return "N/A"
+    return f"{bw:.1%}"
+
+
+def _parity_language_metrics(rows):
+    if len(rows) == 0:
+        return None, None, None
+    row = rows.iloc[0]
+    return row.get(GPU_TIME_TEXT), row.get(GPU_NOISE_TEXT), row.get("BWUtil")
+
+
+def _parity_summary_row(cpp_rows, py_rows, config_cols):
+    ref_row = cpp_rows.iloc[0] if len(cpp_rows) > 0 else py_rows.iloc[0]
+    cpp_time, cpp_noise, cpp_bwutil = _parity_language_metrics(cpp_rows)
+    py_time, py_noise, py_bwutil = _parity_language_metrics(py_rows)
+
+    # Use pre-computed values from ResultsProcessor
+    overhead_pct = ref_row.get(PY_OVERHEAD_PERCENT_TEXT)
+    overhead_us = ref_row.get(PY_OVERHEAD_TIME_TEXT)
+    status = ref_row.get("Status", "PASS")
+    is_pass = status == "PASS"
+
+    return [
+        format_axis_value(column, ref_row.get(column)) for column in config_cols
+    ] + [
+        _parity_time(cpp_time),
+        _parity_time(py_time),
+        _parity_overhead(overhead_pct, 0 if pd.isna(overhead_us) else overhead_us),
+        _parity_noise(cpp_noise, cpp_time),
+        _parity_noise(py_noise, py_time),
+        _parity_bandwidth(cpp_bwutil),
+        _parity_bandwidth(py_bwutil),
+        (
+            f"{Colors.GREEN}PASS{Colors.RESET}"
+            if is_pass
+            else f"{Colors.RED}FAIL{Colors.RESET}"
+        ),
+    ]
 
 
 def print_parity_summary_table(df: pd.DataFrame):
@@ -1213,27 +1315,6 @@ def print_parity_summary_table(df: pd.DataFrame):
     if not config_cols:
         return
 
-    def fmt(val):
-        return "" if pd.isna(val) else str(val)
-
-    def fmt_time(t):
-        return "N/A" if t is None or pd.isna(t) else f"{t:,.1f}"
-
-    def fmt_noise(noise, time):
-        if noise is None or time is None or pd.isna(noise) or pd.isna(time):
-            return "N/A"
-        return f"±{noise:.2f}% (±{time * noise / 100:.0f}µs)"
-
-    def fmt_overhead(pct, us):
-        if pct is None or pd.isna(pct):
-            return "N/A"
-        return f"{pct:+.1f}% ({us:+.0f}µs)"
-
-    def fmt_bwutil(bw):
-        if bw is None or pd.isna(bw):
-            return "N/A"
-        return f"{bw:.1%}"
-
     table_rows = []
     for _, group in df.groupby(config_cols, dropna=False):
         cpp_rows = group[group["Language"] == "cpp"]
@@ -1241,37 +1322,7 @@ def print_parity_summary_table(df: pd.DataFrame):
         if len(cpp_rows) == 0 and len(py_rows) == 0:
             continue
 
-        ref_row = cpp_rows.iloc[0] if len(cpp_rows) > 0 else py_rows.iloc[0]
-        cpp_time = cpp_rows.iloc[0].get("GPU Time (µs)") if len(cpp_rows) > 0 else None
-        py_time = py_rows.iloc[0].get("GPU Time (µs)") if len(py_rows) > 0 else None
-        cpp_noise = cpp_rows.iloc[0].get("GPU Noise (%)") if len(cpp_rows) > 0 else None
-        py_noise = py_rows.iloc[0].get("GPU Noise (%)") if len(py_rows) > 0 else None
-        cpp_bwutil = cpp_rows.iloc[0].get("BWUtil") if len(cpp_rows) > 0 else None
-        py_bwutil = py_rows.iloc[0].get("BWUtil") if len(py_rows) > 0 else None
-
-        # Use pre-computed values from ResultsProcessor
-        overhead_pct = ref_row.get("Py overhead (%)")
-        overhead_us = ref_row.get("Py overhead (µs)")
-        status = ref_row.get("Status", "PASS")
-        is_pass = status == "PASS"
-
-        table_rows.append(
-            [format_axis_value(c, ref_row.get(c)) for c in config_cols]
-            + [
-                fmt_time(cpp_time),
-                fmt_time(py_time),
-                fmt_overhead(overhead_pct, 0 if pd.isna(overhead_us) else overhead_us),
-                fmt_noise(cpp_noise, cpp_time),
-                fmt_noise(py_noise, py_time),
-                fmt_bwutil(cpp_bwutil),
-                fmt_bwutil(py_bwutil),
-                (
-                    f"{Colors.GREEN}PASS{Colors.RESET}"
-                    if is_pass
-                    else f"{Colors.RED}FAIL{Colors.RESET}"
-                ),
-            ]
-        )
+        table_rows.append(_parity_summary_row(cpp_rows, py_rows, config_cols))
 
     if table_rows:
         headers = [format_axis_name(c) for c in config_cols] + [
@@ -1309,6 +1360,91 @@ class BenchmarkSummary:
     failed: int = 0
 
 
+def _valid_collected_gpu_identity(df_filtered, config_key):
+    if _clock_lock_required_mhz is not None:
+        measured_names = {
+            str(name).strip()
+            for name in df_filtered[DEVICE_NAME_COLUMN].dropna().unique()
+            if str(name).strip()
+        }
+        if not measured_names:
+            log_error(f"{config_key} did not report a device name")
+            return False
+        if measured_names != {_clock_policy_gpu_name}:
+            log_error(
+                f"{config_key} ran on {sorted(measured_names)}, but clock "
+                f"control targeted {_clock_policy_gpu_name!r}"
+            )
+            return False
+    return True
+
+
+def _coerce_benchmark_integer_axes(entry, df_filtered):
+    int_axes = set(INT_COLUMNS).union(entry.get("int64_axes", {}))
+    int_axes.difference_update(
+        entry.get("string_axes", {}), entry.get("float64_axes", {})
+    )
+    for axis in int_axes:
+        if axis in df_filtered.columns:
+            df_filtered[axis] = pd.to_numeric(
+                df_filtered[axis], errors="coerce"
+            ).astype("Int64")
+
+
+def _legacy_benchmark_axis_defaults(benchmark_name, entry, df_filtered):
+    if (
+        benchmark_name == "tvresize"
+        and "outDataType" not in entry.get("string_axes", {})
+        and "outDataType" in df_filtered.columns
+        and df_filtered["outDataType"].isin(["same"]).all()
+    ):
+        df_filtered = df_filtered.drop(columns=["outDataType"])
+    if benchmark_name == "invert" and "inputRange" not in entry.get("string_axes", {}):
+        df_filtered = df_filtered.drop(columns=["inputRange"], errors="ignore")
+    if benchmark_name == "convertto":
+        for axis, default in (("storage", "Native"), ("execution", "Sync")):
+            if (
+                axis not in entry.get("string_axes", {})
+                and axis in df_filtered.columns
+                and df_filtered[axis].isin([default]).all()
+            ):
+                df_filtered = df_filtered.drop(columns=[axis])
+    if benchmark_name == "normalize":
+        implicit_axes = [
+            axis
+            for axis in ("paramKind", "scaleMode", "storage")
+            if axis not in entry.get("string_axes", {})
+        ]
+        df_filtered = df_filtered.drop(columns=implicit_axes, errors="ignore")
+        for axis, default in (("globalMode", "affine"), ("execution", "Sync")):
+            if (
+                axis not in entry.get("string_axes", {})
+                and axis in df_filtered.columns
+                and df_filtered[axis].isin([default]).all()
+            ):
+                df_filtered = df_filtered.drop(columns=[axis])
+    if benchmark_name == "pillowresize":
+        implicit_axes = [
+            axis
+            for axis in ("mode", "box", "reducingGap", "storage", "sizeVariation")
+            if axis not in entry.get("string_axes", {})
+        ]
+        df_filtered = df_filtered.drop(columns=implicit_axes, errors="ignore")
+    if benchmark_name == "histogrameq" and "method" not in entry.get("string_axes", {}):
+        df_filtered = df_filtered.drop(columns=["method"], errors="ignore")
+    if (
+        benchmark_name == "clahe"
+        and "colorMode" not in entry.get("string_axes", {})
+        and entry.get("dtypes") == ["uint8"]
+        and "InOutDataType" in df_filtered.columns
+        and df_filtered["InOutDataType"].isin(["uint8", "U8"]).all()
+        and "colorMode" in df_filtered.columns
+        and df_filtered["colorMode"].isin(["LUMA"]).all()
+    ):
+        df_filtered = df_filtered.drop(columns=["colorMode"])
+    return df_filtered
+
+
 class BenchmarkRunner(ABC):
     """Base class for benchmark runners."""
 
@@ -1324,6 +1460,7 @@ class BenchmarkRunner(ABC):
         tiers: Optional[set] = None,
         config_keys: Optional[List[str]] = None,
         warmup_cap: Optional[int] = None,
+        workload_sku: Optional[str] = None,
     ):
         self.bench_prefix = bench_prefix
         self.bench_folder = bench_folder
@@ -1335,6 +1472,10 @@ class BenchmarkRunner(ABC):
         self.tiers = tiers  # None = no tier filter
         self.config_keys = config_keys
         self.warmup_cap = warmup_cap
+        self.workload_sku = workload_sku
+        from config.workload_axes import sku_map_for_config
+
+        self.sku_map_path = sku_map_for_config(config_file)
         self.operator_manifest = {}
         self.results: List[pd.DataFrame] = []
         self.output_files: List[str] = []
@@ -1697,11 +1838,11 @@ class BenchmarkRunner(ABC):
         rows = rows[rows["Skipped"] == "No"]
         if rows.empty:
             return False
-        if "Noise.1" in rows.columns:  # GPU noise in nvbench scratch output.
+        if NOISE_TEXT in rows.columns:  # GPU noise in nvbench scratch output.
             try:
                 return not any(
                     exceeds_limit(float(noise) * 100.0, self.max_noise_pct)
-                    for noise in rows["Noise.1"].dropna()
+                    for noise in rows[NOISE_TEXT].dropna()
                 )
             except (TypeError, ValueError):
                 return False
@@ -1720,7 +1861,7 @@ class BenchmarkRunner(ABC):
         entry = self.config.get(config_key, {}) if self.config else {}
         try:
             df = pd.read_csv(
-                filepath, dtype={axis: str for axis in entry.get("string_axes", {})}
+                filepath, dtype=dict.fromkeys(entry.get("string_axes", {}), str)
             )
         except Exception as e:
             VERBOSE and log_warning(f"Error reading '{output_file}': {e}")
@@ -1740,30 +1881,10 @@ class BenchmarkRunner(ABC):
             return False
 
         df_filtered = df[df["Skipped"] == "No"].copy()
-        if benchmark_name == "invert" and "inputRange" not in entry.get(
-            "string_axes", {}
-        ):
-            df_filtered = df_filtered.drop(columns=["inputRange"], errors="ignore")
-        if benchmark_name == "normalize":
-            implicit_axes = [
-                axis
-                for axis in ("paramKind", "scaleMode", "storage")
-                if axis not in entry.get("string_axes", {})
-            ]
-            df_filtered = df_filtered.drop(columns=implicit_axes, errors="ignore")
-        if benchmark_name == "histogrameq" and "method" not in entry.get(
-            "string_axes", {}
-        ):
-            df_filtered = df_filtered.drop(columns=["method"], errors="ignore")
-        int_axes = set(INT_COLUMNS).union(entry.get("int64_axes", {}))
-        int_axes.difference_update(
-            entry.get("string_axes", {}), entry.get("float64_axes", {})
+        df_filtered = _legacy_benchmark_axis_defaults(
+            benchmark_name, entry, df_filtered
         )
-        for axis in int_axes:
-            if axis in df_filtered.columns:
-                df_filtered[axis] = pd.to_numeric(
-                    df_filtered[axis], errors="coerce"
-                ).astype("Int64")
+        _coerce_benchmark_integer_axes(entry, df_filtered)
         if len(df_filtered) == 0:
             VERBOSE and log_warning(f"No valid results found in {config_key}")
             return False
@@ -1775,27 +1896,14 @@ class BenchmarkRunner(ABC):
         # rows by tier.
         df_filtered["tier"] = entry.get("tier")
         df_filtered = self._transform_scratch_columns(df_filtered)
-        if _clock_lock_required_mhz is not None:
-            measured_names = {
-                str(name).strip()
-                for name in df_filtered[DEVICE_NAME_COLUMN].dropna().unique()
-                if str(name).strip()
-            }
-            if not measured_names:
-                log_error(f"{config_key} did not report a device name")
-                return False
-            if measured_names != {_clock_policy_gpu_name}:
-                log_error(
-                    f"{config_key} ran on {sorted(measured_names)}, but clock "
-                    f"control targeted {_clock_policy_gpu_name!r}"
-                )
-                return False
+        if not _valid_collected_gpu_identity(df_filtered, config_key):
+            return False
 
         has_noise_failures = False
-        if "GPU Noise (%)" in df_filtered.columns:
+        if GPU_NOISE_TEXT in df_filtered.columns:
             has_noise_failures = any(
                 exceeds_limit(float(noise), self.max_noise_pct)
-                for noise in df_filtered["GPU Noise (%)"].dropna()
+                for noise in df_filtered[GPU_NOISE_TEXT].dropna()
             )
 
         self.results.append(df_filtered)
@@ -1812,7 +1920,7 @@ class BenchmarkRunner(ABC):
                 df.drop(columns=[col], inplace=True)
 
         # Noise: fractions → percentages
-        rename_map = {"Noise": "CPU Noise (%)", "Noise.1": "GPU Noise (%)"}
+        rename_map = {"Noise": CPU_NOISE_TEXT, NOISE_TEXT: GPU_NOISE_TEXT}
         for old_col, new_col in rename_map.items():
             if old_col in df.columns:
                 df[new_col] = df[old_col] * 100
@@ -1821,12 +1929,12 @@ class BenchmarkRunner(ABC):
         # Stamp the GPU power cap (W) so baselines can split per configuration.
         # nvbench's Device Name alone is ambiguous: e.g. H100 PCIe boxes ship at
         # both 350W and 310W TDP and perform ~26% apart on identical kernels.
-        df["Power Cap (W)"] = query_power_cap_w()
+        df[POWER_CAP_W_TEXT] = query_power_cap_w()
 
         # H100 PCIe variants expose different supported clock bins. Recording
         # the configured, device-verified target keeps the routing axis explicit
         # and prevents measurements from a different bin entering its baseline.
-        df["Locked SM Clock (MHz)"] = query_locked_sm_clock_mhz()
+        df[LOCKED_SM_CLOCK_MHZ_TEXT] = query_locked_sm_clock_mhz()
 
         # Stamp the vBIOS version.  Even within a single (SKU, Power Cap,
         # Locked SM Clock) bucket, H100 PCIe silicon revisions perform
@@ -1834,7 +1942,7 @@ class BenchmarkRunner(ABC):
         # 12% spread on histogrameq between two pools both locked to
         # 1095 MHz).  Routing by vBIOS isolates each revision into its own
         # baseline.
-        df["vBIOS Version"] = query_vbios_version()
+        df[VBIOS_VERSION_TEXT] = query_vbios_version()
 
         # Note: dtype normalization is done in ResultsProcessor._normalize_dtypes()
         return df
@@ -1853,6 +1961,7 @@ class CppBenchmarkRunner(BenchmarkRunner):
         tiers: Optional[set] = None,
         config_keys: Optional[List[str]] = None,
         warmup_cap: Optional[int] = None,
+        workload_sku: Optional[str] = None,
     ):
         super().__init__(
             "bench_",
@@ -1865,6 +1974,7 @@ class CppBenchmarkRunner(BenchmarkRunner):
             tiers=tiers,
             config_keys=config_keys,
             warmup_cap=warmup_cap,
+            workload_sku=workload_sku,
         )
         self.config = self._load_config(need_axis_args=True)
 
@@ -1880,7 +1990,12 @@ class CppBenchmarkRunner(BenchmarkRunner):
             config_key = self.get_operator_from_benchmark_name(
                 os.path.basename(benchmark_path)
             )
-        axis_args = self.generate_axis_args(config_key, self.config)
+        axis_args = self.generate_axis_args(
+            config_key,
+            self.config,
+            sku=self.workload_sku,
+            sku_map_path=getattr(self, "sku_map_path", None),
+        )
         return [benchmark_path] + axis_args + extra_args + ["--csv", output_file]
 
 
@@ -1897,6 +2012,7 @@ class PythonBenchmarkRunner(BenchmarkRunner):
         tiers: Optional[set] = None,
         config_keys: Optional[List[str]] = None,
         warmup_cap: Optional[int] = None,
+        workload_sku: Optional[str] = None,
     ):
         super().__init__(
             "bench_",
@@ -1909,6 +2025,7 @@ class PythonBenchmarkRunner(BenchmarkRunner):
             tiers=tiers,
             config_keys=config_keys,
             warmup_cap=warmup_cap,
+            workload_sku=workload_sku,
         )
         self.config = self._load_config(need_axis_args=False)
         self._verify_cuda_available()
@@ -1944,6 +2061,9 @@ class PythonBenchmarkRunner(BenchmarkRunner):
         source_python = Path(self.bench_folder) / "python"
         if source_python.is_dir():
             python_paths.append(str(source_python))
+        bench_path = Path(self.bench_folder).resolve()
+        if (bench_path / "python_bench_utils.py").is_file():
+            python_paths.append(str(bench_path))
         if existing := env.get("PYTHONPATH"):
             python_paths.append(existing)
         if python_paths:
@@ -2014,6 +2134,8 @@ except ImportError as e:
             Path(__file__).resolve().parent / "config" / "bench_params.json"
         )
         cmd.extend(["--config-file", config_file])
+        if self.workload_sku is not None:
+            cmd.extend(["--workload-sku", self.workload_sku])
         cmd.extend(extra_args)
         return cmd
 
@@ -2103,6 +2225,106 @@ def parse_noise_scope(raw: Optional[str], manifest) -> Optional[set]:
     if raw is None:
         return None
     return set(_resolve_operator_selector(raw, manifest, "--noise-scope"))
+
+
+def _resolve_benchmark_config_keys(args, parse_config_key_arg, load_bench_config):
+    args.config_keys = None
+    if args.config_key:
+        try:
+            args.config_keys = parse_config_key_arg(args.config_key)
+            config = load_bench_config(args.config_file)
+        except ValueError as e:
+            log_error(str(e))
+            sys.exit(2)
+        except Exception as e:
+            log_error(f"Failed to load benchmark config: {e}")
+            sys.exit(2)
+
+        unknown = [key for key in args.config_keys if key not in config]
+        if unknown:
+            log_error(
+                f"--config-key: unknown key(s) {unknown}; "
+                "run with a key present in bench/config/bench_params.json"
+            )
+            sys.exit(2)
+
+        missing_benchmark = [
+            key
+            for key in args.config_keys
+            if not isinstance(config.get(key), dict) or "benchmark" not in config[key]
+        ]
+        if missing_benchmark:
+            log_error(
+                "--config-key: key(s) missing required benchmark field "
+                f"{missing_benchmark}"
+            )
+            sys.exit(2)
+
+
+def _set_benchmark_output_path(args):
+    if args.output is None:
+        if args.config_file:
+            stem = Path(args.config_file).stem  # e.g. "bench_params_smoke"
+            suffix = stem.replace("bench_params", "").lstrip("_")
+            if suffix:
+                args.output = os.path.join(
+                    args.bench_folder, f"bench_output_{suffix}.csv"
+                )
+            else:
+                args.output = os.path.join(args.bench_folder, "bench_output.csv")
+        else:
+            args.output = os.path.join(args.bench_folder, "bench_output.csv")
+
+
+def _resolve_benchmark_operator_selectors(
+    args, operator_arg, manifest, parse_noise_scope, parse_tier_arg
+):
+    args.operators = None
+    args.tiers = None
+    if operator_arg and not args.config_key:
+        option_name = "--benchmarks" if args.benchmarks else "--operator"
+        try:
+            args.operators = _resolve_operator_selector(
+                operator_arg, manifest, option_name
+            )
+        except ValueError as e:
+            log_error(str(e))
+            sys.exit(2)
+
+    # Resolved with the other selectors, before any benchmark work: a typo in
+    # --noise-scope must cost an argument error, not a full bench sweep.
+    try:
+        args.noise_scope = parse_noise_scope(args.noise_scope, manifest)
+    except ValueError as e:
+        log_error(str(e))
+        sys.exit(2)
+
+    if args.config_key:
+        return
+
+    try:
+        args.tiers = parse_tier_arg(args.tier)
+    except ValueError as e:
+        log_error(str(e))
+        sys.exit(2)
+
+
+def _set_nvbench_arguments(args):
+    user_extra = list(args.bench_args or [])
+    nvbench_prefix: List[str] = []
+    if (
+        args.bench_min_time
+        and args.bench_min_time > 0
+        and "--min-time" not in user_extra
+    ):
+        nvbench_prefix += ["--min-time", str(args.bench_min_time)]
+    if (
+        args.bench_max_noise
+        and args.bench_max_noise > 0
+        and "--max-noise" not in user_extra
+    ):
+        nvbench_prefix += ["--max-noise", str(args.bench_max_noise)]
+    args.bench_args = nvbench_prefix + user_extra
 
 
 def parse_args():
@@ -2379,7 +2601,7 @@ Exit status:
     if args.bench_folder is None:
         args.bench_folder = str(Path(__file__).parent)
 
-    if args.operator and args.benchmarks:
+    if not args.config_key and args.operator and args.benchmarks:
         log_error("Use only one of --operator or --benchmarks")
         sys.exit(2)
 
@@ -2405,79 +2627,17 @@ Exit status:
             print(operator_name)
         sys.exit(0)
 
-    args.operators = None
-    if operator_arg:
-        option_name = "--benchmarks" if args.benchmarks else "--operator"
-        try:
-            args.operators = _resolve_operator_selector(
-                operator_arg, manifest, option_name
-            )
-        except ValueError as e:
-            log_error(str(e))
-            sys.exit(2)
+    _resolve_benchmark_operator_selectors(
+        args, operator_arg, manifest, parse_noise_scope, parse_tier_arg
+    )
 
-    # Resolved with the other selectors, before any benchmark work: a typo in
-    # --noise-scope must cost an argument error, not a full bench sweep.
-    try:
-        args.noise_scope = parse_noise_scope(args.noise_scope, manifest)
-    except ValueError as e:
-        log_error(str(e))
-        sys.exit(2)
-
-    try:
-        args.tiers = parse_tier_arg(args.tier)
-    except ValueError as e:
-        log_error(str(e))
-        sys.exit(2)
-
-    args.config_keys = None
-    if args.config_key:
-        try:
-            args.config_keys = parse_config_key_arg(args.config_key)
-            config = load_bench_config(args.config_file)
-        except ValueError as e:
-            log_error(str(e))
-            sys.exit(2)
-        except Exception as e:
-            log_error(f"Failed to load benchmark config: {e}")
-            sys.exit(2)
-
-        unknown = [key for key in args.config_keys if key not in config]
-        if unknown:
-            log_error(
-                f"--config-key: unknown key(s) {unknown}; "
-                "run with a key present in bench/config/bench_params.json"
-            )
-            sys.exit(2)
-
-        missing_benchmark = [
-            key
-            for key in args.config_keys
-            if not isinstance(config.get(key), dict) or "benchmark" not in config[key]
-        ]
-        if missing_benchmark:
-            log_error(
-                "--config-key: key(s) missing required benchmark field "
-                f"{missing_benchmark}"
-            )
-            sys.exit(2)
+    _resolve_benchmark_config_keys(args, parse_config_key_arg, load_bench_config)
 
     # Set default output path if not specified.
     #   --tier basic       -> bench_output.csv              (legacy default)
     # An explicit --config-file overrides this with stem-based naming, for
     # power users running ad-hoc custom configs.
-    if args.output is None:
-        if args.config_file:
-            stem = Path(args.config_file).stem  # e.g. "bench_params_smoke"
-            suffix = stem.replace("bench_params", "").lstrip("_")
-            if suffix:
-                args.output = os.path.join(
-                    args.bench_folder, f"bench_output_{suffix}.csv"
-                )
-            else:
-                args.output = os.path.join(args.bench_folder, "bench_output.csv")
-        else:
-            args.output = os.path.join(args.bench_folder, "bench_output.csv")
+    _set_benchmark_output_path(args)
 
     if args.run_context != "local" and args.cuda_major is None:
         parser.error("--cuda-major is required for non-local runs")
@@ -2495,21 +2655,7 @@ Exit status:
     # user already passed the same flag explicitly. This trims per-config
     # measurement time on the all-operator run while keeping noise well below
     # the --max-noise-pct gate.
-    user_extra = list(args.bench_args or [])
-    nvbench_prefix: List[str] = []
-    if (
-        args.bench_min_time
-        and args.bench_min_time > 0
-        and "--min-time" not in user_extra
-    ):
-        nvbench_prefix += ["--min-time", str(args.bench_min_time)]
-    if (
-        args.bench_max_noise
-        and args.bench_max_noise > 0
-        and "--max-noise" not in user_extra
-    ):
-        nvbench_prefix += ["--max-noise", str(args.bench_max_noise)]
-    args.bench_args = nvbench_prefix + user_extra
+    _set_nvbench_arguments(args)
 
     return args
 
@@ -2523,8 +2669,77 @@ def _print_banner(title: str):
 
 def _query_gpu_name() -> Optional[str]:
     """Return the first usable nvidia-smi GPU name, or None."""
-    out = _nvidia_smi("--query-gpu=name", "--format=csv,noheader", "-i", "0")
+    out = _nvidia_smi("--query-gpu=name", FORMAT_CSV_NOHEADER_TEXT, "-i", "0")
     return out.strip().splitlines()[0] if out and out.strip() else None
+
+
+def _parse_jetson_metadata(release: str, power: str, clocks: str) -> dict:
+    """Read board identity and active policy from the existing Jetson tools."""
+    release_matches = re.findall(
+        r"^# R(\d+) \(release\), REVISION: (\d+\.\d+),", release, re.MULTILINE
+    )
+    board = re.findall(r"^SOC family:(\S+)\s+Machine:(.+)$", clocks, re.MULTILINE)
+    modes = re.findall(r"^NV Power Mode:\s*(\S+)\s*$", power, re.MULTILINE)
+    clock_modes = re.findall(r"^NV Power Mode:\s*(\S+)\s*$", clocks, re.MULTILINE)
+    gpu = re.findall(
+        r"^GPU MinFreq=(\d+) MaxFreq=(\d+) CurrentFreq=(\d+)\s*$",
+        clocks,
+        re.MULTILINE,
+    )
+    if (
+        len(release_matches) != 1
+        or len(board) != 1
+        or len(modes) != 1
+        or not clock_modes
+        or set(clock_modes) != set(modes)
+        or len(gpu) != 1
+    ):
+        raise _ClockIneligibleError("missing or conflicting Jetson platform identity")
+    minimum, maximum, current = map(int, gpu[0])
+    if not (minimum > 0 and minimum == maximum == current):
+        raise _ClockIneligibleError("Jetson GPU clock is not locked")
+    return {
+        "soc_family": board[0][0],
+        "machine": board[0][1].strip(),
+        "l4t_release": ".".join(release_matches[0]),
+        "power_mode": modes[0],
+        "gpu_min_clock_hz": minimum,
+        "gpu_max_clock_hz": maximum,
+        "gpu_current_clock_hz": current,
+    }
+
+
+def _query_jetson_metadata() -> dict:
+    release_path = Path("/etc/nv_tegra_release")
+    if not release_path.exists():
+        return {}
+    try:
+        release = release_path.read_text()
+        outputs = []
+        for command in (
+            ["nvpmodel", "-q"],
+            ["jetson_clocks", "--show"],
+        ):
+            for prefix in ([], ["sudo", "-n"]):
+                try:
+                    result = subprocess.run(
+                        prefix + command,
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                        check=True,
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    if prefix:
+                        raise
+                else:
+                    outputs.append(result.stdout)
+                    break
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise _ClockIneligibleError(
+            "could not observe Jetson platform identity"
+        ) from exc
+    return _parse_jetson_metadata(release, *outputs)
 
 
 def _require_gpu_name() -> str:
@@ -2538,6 +2753,7 @@ def _require_gpu_name() -> str:
 def _baseline_config_paths(config_file: Optional[str]) -> Tuple[List[Path], Path]:
     sys.path.insert(0, str(Path(__file__).parent / "config"))
     from load_config import load_bench_manifest
+    from workload_axes import sku_map_for_config
 
     if config_file is None:
         base_dir = DEFAULT_CONFIG_DIR
@@ -2560,10 +2776,7 @@ def _baseline_config_paths(config_file: Optional[str]) -> Tuple[List[Path], Path
             seen.add(path)
             paths.append(path)
 
-    sku_map_path = base_dir / "sku_map.json"
-    if not sku_map_path.is_file():
-        sku_map_path = DEFAULT_SKU_MAP_PATH
-    return paths, sku_map_path
+    return paths, sku_map_for_config(config_file)
 
 
 def _resolve_required_sm_clock(
@@ -2622,7 +2835,7 @@ def _git_revision() -> Optional[str]:
 def _run_metadata(args, df_combined: pd.DataFrame) -> dict:
     """Collect the provenance that makes an artifact keyable as a time series."""
     driver_version = _nvidia_smi(
-        "--query-gpu=driver_version", "--format=csv,noheader", "-i", "0", timeout=5.0
+        "--query-gpu=driver_version", FORMAT_CSV_NOHEADER_TEXT, "-i", "0", timeout=5.0
     )
     # Prefer what CI told us. The nightly job checks out a pinned SHA, so the
     # environment reports no branch and these vars are usually absent; the
@@ -2650,30 +2863,34 @@ def _run_metadata(args, df_combined: pd.DataFrame) -> dict:
         .replace("+00:00", "Z"),
         "cuda_major": args.cuda_major,
         "tier": args.tier,
-        "gpu_name": _unique_column_value(df_combined, "Device Name"),
-        "power_cap_w": _unique_column_value(df_combined, "Power Cap (W)"),
+        "gpu_name": _unique_column_value(df_combined, DEVICE_NAME_TEXT),
+        "power_cap_w": _unique_column_value(df_combined, POWER_CAP_W_TEXT),
         "locked_sm_clock_mhz": _unique_column_value(
-            df_combined, "Locked SM Clock (MHz)"
+            df_combined, LOCKED_SM_CLOCK_MHZ_TEXT
         ),
         # An accepted -lgc request is insufficient: baseline-backed child
         # processes prove the active bin from device code before timing.
         "sm_clock_device_verified": _clock_lock_device_verified,
-        "vbios_version": _unique_column_value(df_combined, "vBIOS Version"),
+        "vbios_version": _unique_column_value(df_combined, VBIOS_VERSION_TEXT),
         "driver_version": (driver_version or "").strip() or None,
         "k8s_node_name": os.environ.get("K8S_NODE_NAME", "").strip() or None,
+        **getattr(args, "measured_platform_metadata", {}),
     }
 
 
 def _write_output_json(args, df_combined: pd.DataFrame) -> None:
     config_paths, sku_map_path = _baseline_config_paths(args.config_file)
-    index = load_config_index(paths=config_paths)
+    index = load_config_index(paths=config_paths, sku_map_path=sku_map_path)
+    baseline_sku = getattr(args, "baseline_sku", None)
+    if baseline_sku is None and getattr(args, "measured_platform_metadata", {}):
+        baseline_sku = args.measured_workload_sku
     payload = baseline_payload_from_dataframe(
         df_combined,
         index=index,
         cuda_major=args.cuda_major,
         sku_map_path=sku_map_path,
         source=Path(args.output),
-        baseline_sku=getattr(args, "baseline_sku", None),
+        baseline_sku=baseline_sku,
         allow_unmapped_sku=bool(getattr(args, "informative", False)),
     )
     if getattr(args, "informative", False):
@@ -2716,6 +2933,194 @@ def _write_output(args, df_combined: pd.DataFrame) -> None:
         _write_output_csv(args, df_combined)
 
 
+def _run_one_benchmark(runner, path, config_key, args):
+    """Run a single benchmark and update runner stats. Returns df or None."""
+    runner.raw_output_dir = getattr(args, "raw_output_dir", None)
+    output_file, noise_pass = runner.run_benchmark(path, args.bench_args, config_key)
+    runner.summary.total += 1
+    if output_file:
+        results_before = len(runner.results)
+        collect_pass = runner.collect_results(output_file, config_key)
+        # Always return df if results were collected, regardless of noise
+        if len(runner.results) > results_before:
+            runner.summary.successful += 1 if (noise_pass and collect_pass) else 0
+            runner.summary.failed += 0 if (noise_pass and collect_pass) else 1
+            return runner.results[-1]
+    runner.summary.failed += 1
+    return None
+
+
+def _benchmark_validation_passed(
+    df_op: pd.DataFrame, processor: ResultsProcessor, check_parity: bool
+) -> bool:
+    """Check scoped validation and require valid GPU timing in every row."""
+    if df_op is None or len(df_op) == 0:
+        return False
+    gpu_times = df_op[GPU_TIME_TEXT]
+    if gpu_times.isna().any() or (gpu_times <= 0).any():
+        return False
+    return not processor.validate(df_op, check_parity=check_parity).has_errors
+
+
+def _benchmark_failure_description(row):
+    status = row["Status"]
+    # Extract the reason from "FAIL (reason)" format
+    if "(" in status and ")" in status:
+        _, _, after = status.partition("(")
+        reason, _, _ = after.rpartition(")")
+    else:
+        reason = "unknown"
+    # Build a descriptive message
+    config_parts = []
+    if "InOutDataType" in row and pd.notna(row["InOutDataType"]):
+        config_parts.append(str(row["InOutDataType"]))
+    if "shape" in row and pd.notna(row["shape"]):
+        config_parts.append(str(row["shape"]))
+    config_str = ", ".join(config_parts) if config_parts else ""
+    return f"{config_str}: {reason}" if config_str else reason
+
+
+def _benchmark_failure_reasons(df_op: pd.DataFrame) -> List[str]:
+    """Extract failure reasons from Status column for failed rows."""
+    if df_op is None or "Status" not in df_op.columns:
+        return []
+    failed = df_op[df_op["Status"].str.contains("FAIL", na=False)]
+    reasons = []
+    for _, row in failed.drop_duplicates(subset=["Status"]).iterrows():
+        reasons.append(_benchmark_failure_description(row))
+    return reasons
+
+
+def _measure_benchmark_pair(
+    args, cpp_runner, python_runner, config_key, cpp_path, py_path
+):
+    op_start = time.time()
+
+    # Save state before running (for potential rollback on retry)
+    cpp_results_before = len(cpp_runner.results) if cpp_runner else 0
+    py_results_before = len(python_runner.results) if python_runner else 0
+
+    cpp_df = (
+        _run_one_benchmark(cpp_runner, cpp_path, config_key, args)
+        if cpp_runner and cpp_path
+        else None
+    )
+    py_df = (
+        _run_one_benchmark(python_runner, py_path, config_key, args)
+        if python_runner and py_path
+        else None
+    )
+    op_elapsed = time.time() - op_start
+    return cpp_df, py_df, op_elapsed, cpp_results_before, py_results_before
+
+
+def _rollback_benchmark_pair(
+    cpp_runner, python_runner, cpp_results_before, py_results_before, df_op
+):
+    # Print failure reasons before retrying
+    if not QUIET:
+        reasons = _benchmark_failure_reasons(df_op)
+        for reason in reasons:
+            print(f"{Colors.RED}    ✗ {reason}{Colors.RESET}")
+    # Rollback: remove results added in this attempt for retry
+    if cpp_runner and len(cpp_runner.results) > cpp_results_before:
+        cpp_runner.results.pop()
+    if python_runner and len(python_runner.results) > py_results_before:
+        python_runner.results.pop()
+
+
+def _announce_benchmark_retry(attempt, args, config_key):
+    if not QUIET:
+        print(
+            f"{Colors.YELLOW}  Retry {attempt - 1}/{args.max_retries} "
+            f"for {config_key}{Colors.RESET}"
+        )
+
+
+def _retry_benchmark_pair(
+    args, cpp_runner, python_runner, processor, config_key, cpp_path, py_path
+):
+    total_retries = 0
+    max_attempts = args.max_retries + 1
+    best_df_op = None
+    validation_passed = False
+
+    for attempt in range(1, max_attempts + 1):
+        if attempt > 1:
+            total_retries += 1
+            _announce_benchmark_retry(attempt, args, config_key)
+
+        cpp_df, py_df, op_elapsed, cpp_results_before, py_results_before = (
+            _measure_benchmark_pair(
+                args, cpp_runner, python_runner, config_key, cpp_path, py_path
+            )
+        )
+
+        # Process results for this operator
+        dfs = [df for df in [cpp_df, py_df] if df is not None]
+        if dfs:
+            has_both = cpp_df is not None and py_df is not None
+            df_op = processor.process(dfs, compute_parity=has_both)
+
+            validation_passed = _benchmark_validation_passed(
+                df_op, processor, check_parity=has_both
+            )
+
+            if validation_passed or attempt == max_attempts:
+                # Keep these results (passed or last attempt)
+                best_df_op = df_op
+                break
+            else:
+                _rollback_benchmark_pair(
+                    cpp_runner,
+                    python_runner,
+                    cpp_results_before,
+                    py_results_before,
+                    df_op,
+                )
+        else:
+            # No results collected, can't retry
+            break
+    return best_df_op, attempt, op_elapsed, total_retries
+
+
+def _run_benchmark_pair(
+    args, cpp_runner, python_runner, processor, pair, idx, pair_count
+):
+    config_key, cpp_path, py_path = pair
+    if not QUIET:
+        print(f"\n{Colors.BOLD}[{idx}/{pair_count}] {config_key}{Colors.RESET}")
+
+    best_df_op, attempt, op_elapsed, total_retries = _retry_benchmark_pair(
+        args, cpp_runner, python_runner, processor, config_key, cpp_path, py_path
+    )
+
+    if best_df_op is not None and not QUIET:
+        print_parity_summary_table(best_df_op)
+
+    if not QUIET:
+        retry_info = f" (after {attempt - 1} retries)" if attempt > 1 else ""
+        print(
+            f"{Colors.GRAY}  Completed in {op_elapsed:.2f}s{retry_info}{Colors.RESET}"
+        )
+    return total_retries
+
+
+def _validate_workload_selection(config, selected_keys, requested_sku, measured_sku):
+    if not requested_sku or requested_sku == measured_sku:
+        return
+    if any("sku_shapes" in config.get(key, {}) for key in selected_keys):
+        if not measured_sku:
+            raise BaselineError(
+                f"explicit baseline SKU {requested_sku!r} requires a resolved "
+                "measured SKU for a per-SKU workload"
+            )
+        raise BaselineError(
+            f"explicit baseline SKU {requested_sku!r} differs from measured mapped "
+            f"SKU {measured_sku!r} for a per-SKU workload"
+        )
+
+
 def _run_paired_benchmarks(args) -> tuple:
     """Run C++/Python benchmark pairs per operator with immediate parity check."""
     # Create runners
@@ -2729,6 +3134,7 @@ def _run_paired_benchmarks(args) -> tuple:
             tiers=args.tiers,
             config_keys=args.config_keys,
             warmup_cap=args.warmup_cap,
+            workload_sku=getattr(args, "workload_sku", None),
         )
         if args.lang in ["cpp", "both"]
         else None
@@ -2744,6 +3150,7 @@ def _run_paired_benchmarks(args) -> tuple:
             tiers=args.tiers,
             config_keys=args.config_keys,
             warmup_cap=args.warmup_cap,
+            workload_sku=getattr(args, "workload_sku", None),
         )
         if args.lang in ["python", "both"]
         else None
@@ -2753,6 +3160,15 @@ def _run_paired_benchmarks(args) -> tuple:
     if not pairs:
         log_error("No benchmarks found to run")
         sys.exit(1)
+
+    for runner in (cpp_runner, python_runner):
+        if runner is not None:
+            _validate_workload_selection(
+                getattr(runner, "config", {}),
+                [key for key, _, _ in pairs],
+                getattr(args, "baseline_sku", None),
+                getattr(args, "measured_workload_sku", None),
+            )
 
     _print_banner("=== Running Benchmarks ===")
     log_info(f"GPU: {_clock_policy_gpu_name or _query_gpu_name() or 'Unknown GPU'}")
@@ -2764,131 +3180,20 @@ def _run_paired_benchmarks(args) -> tuple:
         args.max_noise_pct, args.max_perf_diff_pct, args.max_perf_diff_us
     )
 
-    def run_one(runner, path, config_key):
-        """Run a single benchmark and update runner stats. Returns df or None."""
-        runner.raw_output_dir = getattr(args, "raw_output_dir", None)
-        output_file, noise_pass = runner.run_benchmark(
-            path, args.bench_args, config_key
-        )
-        runner.summary.total += 1
-        if output_file:
-            results_before = len(runner.results)
-            collect_pass = runner.collect_results(output_file, config_key)
-            # Always return df if results were collected, regardless of noise
-            if len(runner.results) > results_before:
-                runner.summary.successful += 1 if (noise_pass and collect_pass) else 0
-                runner.summary.failed += 0 if (noise_pass and collect_pass) else 1
-                return runner.results[-1]
-        runner.summary.failed += 1
-        return None
-
     # Collect all operator results in memory, then write one JSON artifact.
     total_retries = 0
-    max_attempts = args.max_retries + 1  # +1 for initial attempt
-
-    def check_validation_passed(df_op: pd.DataFrame) -> bool:
-        """Check if all rows in processed dataframe passed validation."""
-        if df_op is None or len(df_op) == 0:
-            return False
-        if "Status" not in df_op.columns:
-            return True
-        return not df_op["Status"].str.contains("FAIL").any()
-
-    def get_failure_reasons(df_op: pd.DataFrame) -> List[str]:
-        """Extract failure reasons from Status column for failed rows."""
-        if df_op is None or "Status" not in df_op.columns:
-            return []
-        failed = df_op[df_op["Status"].str.contains("FAIL", na=False)]
-        reasons = []
-        for _, row in failed.drop_duplicates(subset=["Status"]).iterrows():
-            status = row["Status"]
-            # Extract the reason from "FAIL (reason)" format
-            if "(" in status and ")" in status:
-                _, _, after = status.partition("(")
-                reason, _, _ = after.rpartition(")")
-            else:
-                reason = "unknown"
-            # Build a descriptive message
-            config_parts = []
-            if "InOutDataType" in row and pd.notna(row["InOutDataType"]):
-                config_parts.append(str(row["InOutDataType"]))
-            if "shape" in row and pd.notna(row["shape"]):
-                config_parts.append(str(row["shape"]))
-            config_str = ", ".join(config_parts) if config_parts else ""
-            reasons.append(f"{config_str}: {reason}" if config_str else reason)
-        return reasons
 
     # Run each operator pair with retry logic
     for idx, (config_key, cpp_path, py_path) in enumerate(pairs, 1):
-        if not QUIET:
-            print(f"\n{Colors.BOLD}[{idx}/{len(pairs)}] {config_key}{Colors.RESET}")
-
-        best_df_op = None
-        validation_passed = False
-
-        for attempt in range(1, max_attempts + 1):
-            if attempt > 1:
-                total_retries += 1
-                if not QUIET:
-                    print(
-                        f"{Colors.YELLOW}  Retry {attempt - 1}/{args.max_retries} "
-                        f"for {config_key}{Colors.RESET}"
-                    )
-
-            op_start = time.time()
-
-            # Save state before running (for potential rollback on retry)
-            cpp_results_before = len(cpp_runner.results) if cpp_runner else 0
-            py_results_before = len(python_runner.results) if python_runner else 0
-
-            cpp_df = (
-                run_one(cpp_runner, cpp_path, config_key)
-                if cpp_runner and cpp_path
-                else None
-            )
-            py_df = (
-                run_one(python_runner, py_path, config_key)
-                if python_runner and py_path
-                else None
-            )
-            op_elapsed = time.time() - op_start
-
-            # Process results for this operator
-            dfs = [df for df in [cpp_df, py_df] if df is not None]
-            if dfs:
-                has_both = cpp_df is not None and py_df is not None
-                df_op = processor.process(dfs, compute_parity=has_both)
-
-                validation_passed = check_validation_passed(df_op)
-
-                if validation_passed or attempt == max_attempts:
-                    # Keep these results (passed or last attempt)
-                    best_df_op = df_op
-                    break
-                else:
-                    # Print failure reasons before retrying
-                    if not QUIET:
-                        reasons = get_failure_reasons(df_op)
-                        for reason in reasons:
-                            print(f"{Colors.RED}    ✗ {reason}{Colors.RESET}")
-                    # Rollback: remove results added in this attempt for retry
-                    if cpp_runner and len(cpp_runner.results) > cpp_results_before:
-                        cpp_runner.results.pop()
-                    if python_runner and len(python_runner.results) > py_results_before:
-                        python_runner.results.pop()
-            else:
-                # No results collected, can't retry
-                break
-
-        if best_df_op is not None:
-            if not QUIET:
-                print_parity_summary_table(best_df_op)
-
-        if not QUIET:
-            retry_info = f" (after {attempt - 1} retries)" if attempt > 1 else ""
-            print(
-                f"{Colors.GRAY}  Completed in {op_elapsed:.2f}s{retry_info}{Colors.RESET}"
-            )
+        total_retries += _run_benchmark_pair(
+            args,
+            cpp_runner,
+            python_runner,
+            processor,
+            (config_key, cpp_path, py_path),
+            idx,
+            len(pairs),
+        )
 
     if total_retries > 0:
         log_info(f"Total retries across all operators: {total_retries}")
@@ -2933,9 +3238,7 @@ def _process_and_validate(args, cpp_runner, python_runner) -> tuple:
     return df_combined, validation_failed
 
 
-def _print_final_summary(args, df_combined):
-    """Print final summary statistics."""
-    print(f"\n{Colors.BOLD}--- Summary ---{Colors.RESET}")
+def _summary_configuration_counts(df_combined):
     num_operators = (
         df_combined["Benchmark"].nunique() if "Benchmark" in df_combined.columns else 0
     )
@@ -2951,6 +3254,64 @@ def _print_final_summary(args, df_combined):
         for _, group in df_combined.groupby(config_cols, dropna=False):
             if group["Status"].str.contains("FAIL").any():
                 failed_configs += 1
+    return num_operators, num_configs, failed_configs
+
+
+def _append_noise_statistics(stats, rows, label):
+    if len(rows) == 0:
+        return
+    noise_pct = rows[GPU_NOISE_TEXT].mean()
+    noise_us = (
+        rows[GPU_NOISE_TIME_TEXT].mean()
+        if GPU_NOISE_TIME_TEXT in rows.columns
+        else None
+    )
+    if noise_us is not None:
+        stats.append(f"{label} noise: ±{noise_pct:.2f}% (±{noise_us:.1f}µs)")
+    else:
+        stats.append(f"{label} noise: ±{noise_pct:.2f}%")
+
+
+def _append_overhead_statistics(stats, dataframe):
+    if PY_OVERHEAD_PERCENT_TEXT not in dataframe.columns:
+        return
+    overhead_pct = dataframe[PY_OVERHEAD_PERCENT_TEXT].dropna()
+    overhead_us = (
+        dataframe[PY_OVERHEAD_TIME_TEXT].dropna()
+        if PY_OVERHEAD_TIME_TEXT in dataframe.columns
+        else None
+    )
+    if len(overhead_pct) == 0:
+        return
+    mean_overhead_pct = overhead_pct.mean()
+    if overhead_us is not None and len(overhead_us) > 0:
+        mean_overhead_us = overhead_us.mean()
+        stats.append(
+            f"Py overhead: +{mean_overhead_pct:.1f}% (+{mean_overhead_us:.0f}µs)"
+        )
+    else:
+        stats.append(f"Py overhead: +{mean_overhead_pct:.1f}%")
+
+
+def _summary_performance_statistics(dataframe):
+    stats = []
+    if "Language" in dataframe.columns and GPU_NOISE_TEXT in dataframe.columns:
+        _append_noise_statistics(
+            stats, dataframe[dataframe["Language"] == "cpp"], "C++"
+        )
+        _append_noise_statistics(
+            stats, dataframe[dataframe["Language"] == "python"], "Py"
+        )
+        _append_overhead_statistics(stats, dataframe)
+    return stats
+
+
+def _print_final_summary(args, df_combined):
+    """Print final summary statistics."""
+    print(f"\n{Colors.BOLD}--- Summary ---{Colors.RESET}")
+    num_operators, num_configs, failed_configs = _summary_configuration_counts(
+        df_combined
+    )
 
     passed = num_configs - failed_configs
     print(
@@ -2959,64 +3320,24 @@ def _print_final_summary(args, df_combined):
     )
     print(f"  Output: {args.output}")
 
-    # Compute and display performance statistics
-    if "Language" in df_combined.columns and "GPU Noise (%)" in df_combined.columns:
-        cpp_rows = df_combined[df_combined["Language"] == "cpp"]
-        py_rows = df_combined[df_combined["Language"] == "python"]
-
-        stats = []
-
-        # C++ noise statistics
-        if len(cpp_rows) > 0:
-            cpp_noise_pct = cpp_rows["GPU Noise (%)"].mean()
-            cpp_noise_us = (
-                cpp_rows["GPU Noise (µs)"].mean()
-                if "GPU Noise (µs)" in cpp_rows.columns
-                else None
-            )
-            if cpp_noise_us is not None:
-                stats.append(
-                    f"C++ noise: ±{cpp_noise_pct:.2f}% (±{cpp_noise_us:.1f}µs)"
-                )
-            else:
-                stats.append(f"C++ noise: ±{cpp_noise_pct:.2f}%")
-
-        # Python noise statistics
-        if len(py_rows) > 0:
-            py_noise_pct = py_rows["GPU Noise (%)"].mean()
-            py_noise_us = (
-                py_rows["GPU Noise (µs)"].mean()
-                if "GPU Noise (µs)" in py_rows.columns
-                else None
-            )
-            if py_noise_us is not None:
-                stats.append(f"Py noise: ±{py_noise_pct:.2f}% (±{py_noise_us:.1f}µs)")
-            else:
-                stats.append(f"Py noise: ±{py_noise_pct:.2f}%")
-
-        # Python overhead statistics (only when both languages present)
-        if "Py overhead (%)" in df_combined.columns:
-            overhead_pct = df_combined["Py overhead (%)"].dropna()
-            overhead_us = (
-                df_combined["Py overhead (µs)"].dropna()
-                if "Py overhead (µs)" in df_combined.columns
-                else None
-            )
-            if len(overhead_pct) > 0:
-                mean_overhead_pct = overhead_pct.mean()
-                if overhead_us is not None and len(overhead_us) > 0:
-                    mean_overhead_us = overhead_us.mean()
-                    stats.append(
-                        f"Py overhead: +{mean_overhead_pct:.1f}% (+{mean_overhead_us:.0f}µs)"
-                    )
-                else:
-                    stats.append(f"Py overhead: +{mean_overhead_pct:.1f}%")
-
-        if stats:
-            print(f"  {', '.join(stats)}")
+    stats = _summary_performance_statistics(df_combined)
+    if stats:
+        print(f"  {', '.join(stats)}")
 
     print(f"{Colors.GRAY}  View full results: cat {args.output}{Colors.RESET}")
     print(f"\n{Colors.BOLD}--- Benchmarking Complete ---{Colors.RESET}")
+
+
+def _remove_benchmark_scratch_outputs(args, all_output_files):
+    if not args.keep_outputs:
+        for file_path in all_output_files:
+            try:
+                os.path.exists(file_path) and os.remove(file_path)
+            except Exception:
+                pass
+        all_output_files and log_info(
+            f"Cleaned up {len(all_output_files)} individual output file(s)"
+        )
 
 
 def main():
@@ -3027,23 +3348,52 @@ def main():
     # registered via atexit so we always reset the lock and flush the log.
     try:
         required_mhz = None
-        if args.run_context != "local":
+        profile_power_cap = None
+        jetson = _query_jetson_metadata() if args.cuda_major is not None else {}
+        args.measured_platform_metadata = {"jetson": jetson} if jetson else {}
+        measured_platform_sku = None
+        if jetson:
+            _, sku_map_path = _baseline_config_paths(args.config_file)
+            measured_platform_sku = resolve_sku_from_metadata(
+                {"jetson": jetson, "cuda_major": args.cuda_major},
+                {},
+                sku_map_path=sku_map_path,
+            )
+            if measured_platform_sku is None and not getattr(
+                args, "informative", False
+            ):
+                raise _ClockIneligibleError(
+                    "observed Jetson platform has no matching SKU"
+                )
+            requested_sku = getattr(args, "baseline_sku", None)
+            if requested_sku is not None and requested_sku != measured_platform_sku:
+                raise BaselineError(
+                    f"explicit baseline SKU {requested_sku!r} differs from "
+                    f"measured Jetson SKU {measured_platform_sku!r}"
+                )
+        if args.run_context != "local" and not jetson:
             _, sku_map_path = _baseline_config_paths(args.config_file)
             _clock_policy_gpu_name = _require_gpu_name()
+            profile_power_cap = query_power_cap_w()
             required_mhz = _resolve_required_sm_clock(
                 sku_map_path,
                 gpu_name=_clock_policy_gpu_name,
-                power_cap_w=query_power_cap_w(),
+                power_cap_w=profile_power_cap,
                 cuda_major=args.cuda_major,
             )
         else:
             _clock_policy_gpu_name = None
         out_dir = Path(args.output).parent
         out_dir.mkdir(parents=True, exist_ok=True)
-        init_clock_control(
-            out_dir=str(out_dir),
-            required_mhz=required_mhz,
-        )
+        if jetson:
+            # Jetson clocks are verified through its on-board tools above;
+            # nvidia-smi clock requests do not control this integrated GPU.
+            _write_gpu_fingerprint(str(out_dir))
+        else:
+            init_clock_control(
+                out_dir=str(out_dir),
+                required_mhz=required_mhz,
+            )
     except (MissingClockProfileError, _ClockIneligibleError) as exc:
         log_error(str(exc))
         sys.exit(_CLOCK_INELIGIBLE_EXIT_CODE)
@@ -3051,6 +3401,32 @@ def main():
         log_error(str(exc))
         sys.exit(1)
 
+    args.workload_sku = getattr(args, "baseline_sku", None)
+    args.measured_workload_sku = measured_platform_sku
+    workload_gpu_name = _clock_policy_gpu_name
+    workload_clock = required_mhz
+    if args.run_context == "local" and not jetson:
+        _, sku_map_path = _baseline_config_paths(args.config_file)
+        workload_gpu_name = _query_gpu_name()
+    if workload_gpu_name is not None and not jetson:
+        sku_map = load_sku_map(sku_map_path, strict=True)
+        if args.run_context == "local" and workload_gpu_name in sku_map_gpu_names(
+            sku_map
+        ):
+            # Match the metadata stamped on rows after local clock initialization.
+            profile_power_cap = query_power_cap_w()
+            workload_clock = query_locked_sm_clock_mhz()
+        args.measured_workload_sku = resolve_sku_from_metadata(
+            {
+                "gpu_name": workload_gpu_name,
+                "power_cap_w": profile_power_cap,
+                "locked_sm_clock_mhz": workload_clock,
+                "cuda_major": args.cuda_major,
+            },
+            sku_map,
+        )
+    if args.workload_sku is None:
+        args.workload_sku = args.measured_workload_sku or "default"
     cpp_runner, python_runner = _run_paired_benchmarks(args)
     df_combined, validation_failed = _process_and_validate(
         args, cpp_runner, python_runner
@@ -3067,15 +3443,7 @@ def main():
     all_output_files = (cpp_runner.output_files if cpp_runner else []) + (
         python_runner.output_files if python_runner else []
     )
-    if not args.keep_outputs:
-        for f in all_output_files:
-            try:
-                os.path.exists(f) and os.remove(f)
-            except Exception:
-                pass
-        all_output_files and log_info(
-            f"Cleaned up {len(all_output_files)} individual output file(s)"
-        )
+    _remove_benchmark_scratch_outputs(args, all_output_files)
 
     _print_final_summary(args, df_combined)
     if validation_failed:

@@ -22,7 +22,7 @@ from cvcuda.tv._layout import (
 def test_affine_nonpositive_scale(tvf, scale):
     import torch
 
-    arguments = dict(angle=0, translate=[0, 0], scale=scale, shear=0)
+    arguments = {"angle": 0, "translate": [0, 0], "scale": scale, "shear": 0}
     with pytest.raises(ValueError, match="scale should be positive"):
         tvf.affine(torch.zeros((3, 4, 5)), **arguments)
     with pytest.raises(ValueError, match="scale should be positive"):
@@ -106,7 +106,7 @@ def test_rgb_channel_error_matches_python_unpacking(channels):
     from cvcuda.tv._color import _require_rgb
 
     with pytest.raises(ValueError) as expected:
-        r, g, b = tuple(range(channels))
+        _, _, _ = tuple(range(channels))
     with pytest.raises(ValueError) as actual:
         _require_rgb(channels)
     assert str(actual.value) == str(expected.value)

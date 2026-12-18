@@ -57,10 +57,10 @@ def adaptivethreshold(state):
         state.skip("Planar AdaptiveThreshold benchmark rows are tensor-only")
         return None
     # Adaptive threshold parameters (match C++ values)
-    maxValue = 123.0
-    adaptiveMethod = cvcuda.AdaptiveThresholdType.GAUSSIAN_C
-    thresholdType = cvcuda.ThresholdType.BINARY
-    blockSize = int(state.get_int64("blockSize"))  # Get from config like C++
+    max_value = 123.0
+    adaptive_method = cvcuda.AdaptiveThresholdType.GAUSSIAN_C
+    threshold_type = cvcuda.ThresholdType.BINARY
+    block_size = int(state.get_int64("blockSize"))  # Get from config like C++
     c = -2.3
 
     # Report memory (match C++)
@@ -79,10 +79,10 @@ def adaptivethreshold(state):
         cvcuda.adaptivethreshold_into(
             dst,
             src,
-            maxValue,
-            adaptiveMethod,
-            thresholdType,
-            blockSize,
+            max_value,
+            adaptive_method,
+            threshold_type,
+            block_size,
             c,
             stream=stream,
         )
@@ -138,11 +138,11 @@ def adaptivethreshold(state):
         )
 
         # Create parameter tensors (match C++ lines 69-75)
-        maxValue_tensor = create_tensor(
-            (N,), cvcuda.Type.F64, device_id, layout="N", fill_mode=maxValue
+        max_value_tensor = create_tensor(
+            (N,), cvcuda.Type.F64, device_id, layout="N", fill_mode=max_value
         )
-        blockSize_tensor = create_tensor(
-            (N,), cvcuda.Type.S32, device_id, layout="N", fill_mode=blockSize
+        block_size_tensor = create_tensor(
+            (N,), cvcuda.Type.S32, device_id, layout="N", fill_mode=block_size
         )
         c_tensor = create_tensor(
             (N,), cvcuda.Type.F64, device_id, layout="N", fill_mode=c
@@ -152,11 +152,11 @@ def adaptivethreshold(state):
             cvcuda.adaptivethreshold_into(
                 dst,
                 src,
-                maxValue_tensor,
-                adaptiveMethod,
-                thresholdType,
-                blockSize,  # max_block_size (int)
-                blockSize_tensor,  # block_size tensor
+                max_value_tensor,
+                adaptive_method,
+                threshold_type,
+                block_size,  # max_block_size (int)
+                block_size_tensor,  # block_size tensor
                 c_tensor,
                 stream=get_stream(launch),
             )

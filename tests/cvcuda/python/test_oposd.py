@@ -81,7 +81,7 @@ def test_osd_elements_reject_cuda_array_storage(source):
     "inputp, elements",
     [
         (
-            (((2, 224, 224, 4), np.uint8, "NHWC")),
+            ((2, 224, 224, 4), np.uint8, "NHWC"),
             cvcuda.Elements(
                 elements=[
                     [
@@ -191,32 +191,32 @@ def test_osd_elements_reject_cuda_array_storage(source):
     ],
 )
 def test_op_osd(inputp, elements):
-    input = cvcuda.Tensor(*inputp)
+    input_data = cvcuda.Tensor(*inputp)
 
-    out = cvcuda.osd(input, elements)
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    out = cvcuda.osd(input_data, elements)
+    assert out.layout == input_data.layout
+    assert out.shape == input_data.shape
+    assert out.dtype == input_data.dtype
 
-    out = cvcuda.Tensor(input.shape, input.dtype, input.layout)
-    tmp = cvcuda.osd_into(out, input, elements)
+    out = cvcuda.Tensor(input_data.shape, input_data.dtype, input_data.layout)
+    tmp = cvcuda.osd_into(out, input_data, elements)
     assert tmp is out
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    assert out.layout == input_data.layout
+    assert out.shape == input_data.shape
+    assert out.dtype == input_data.dtype
 
     stream = cvcuda.Stream()
-    out = cvcuda.osd(src=input, elements=elements, stream=stream)
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    out = cvcuda.osd(src=input_data, elements=elements, stream=stream)
+    assert out.layout == input_data.layout
+    assert out.shape == input_data.shape
+    assert out.dtype == input_data.dtype
 
-    out = cvcuda.Tensor(input.shape, input.dtype, input.layout)
-    tmp = cvcuda.osd_into(dst=out, src=input, elements=elements, stream=stream)
+    out = cvcuda.Tensor(input_data.shape, input_data.dtype, input_data.layout)
+    tmp = cvcuda.osd_into(dst=out, src=input_data, elements=elements, stream=stream)
     assert tmp is out
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    assert out.layout == input_data.layout
+    assert out.shape == input_data.shape
+    assert out.dtype == input_data.dtype
 
 
 def _osd_params(dtype, layout, channels):

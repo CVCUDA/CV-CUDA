@@ -2589,7 +2589,7 @@ TEST(OpErase_Negative, varshape_hasDifferentFormat)
     for (const auto &[inputFmtExtra, outputFmtExtra] : testSet)
     {
         // Create input and output
-        std::default_random_engine    randEng;
+        std::default_random_engine    randEng; // NOSONAR: test data only.
         std::uniform_int_distribution rndSrcWidth(ScaledSize(srcWidthBase, 0.8), ScaledSize(srcWidthBase, 1.1));
         std::uniform_int_distribution rndSrcHeight(ScaledSize(srcHeightBase, 0.8), ScaledSize(srcHeightBase, 1.1));
 

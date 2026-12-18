@@ -22,7 +22,7 @@ import cvcuda_types as cv_types
 
 
 @pytest.mark.parametrize(
-    "input_args, mask_args, inpaintRadius",
+    "input_args, mask_args, inpaint_radius",
     [
         (
             ((1, 460, 640, 3), cvcuda.Type.U8, "NHWC"),
@@ -41,42 +41,42 @@ import cvcuda_types as cv_types
         ),
     ],
 )
-def test_op_inpaint(input_args, mask_args, inpaintRadius):
-    input = cvcuda.Tensor(*input_args)
+def test_op_inpaint(input_args, mask_args, inpaint_radius):
+    input_tensor = cvcuda.Tensor(*input_args)
     mask = cvcuda.Tensor(*mask_args)
 
-    out = cvcuda.inpaint(input, mask, inpaintRadius)
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    out = cvcuda.inpaint(input_tensor, mask, inpaint_radius)
+    assert out.layout == input_tensor.layout
+    assert out.shape == input_tensor.shape
+    assert out.dtype == input_tensor.dtype
 
-    out = cvcuda.Tensor(input.shape, input.dtype, input.layout)
-    tmp = cvcuda.inpaint_into(out, input, mask, inpaintRadius)
+    out = cvcuda.Tensor(input_tensor.shape, input_tensor.dtype, input_tensor.layout)
+    tmp = cvcuda.inpaint_into(out, input_tensor, mask, inpaint_radius)
     assert tmp is out
 
     stream = cvcuda.Stream()
     out = cvcuda.inpaint(
-        src=input,
+        src=input_tensor,
         masks=mask,
-        inpaintRadius=inpaintRadius,
+        inpaintRadius=inpaint_radius,
         stream=stream,
     )
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    assert out.layout == input_tensor.layout
+    assert out.shape == input_tensor.shape
+    assert out.dtype == input_tensor.dtype
 
     tmp = cvcuda.inpaint_into(
-        src=input,
+        src=input_tensor,
         dst=out,
         masks=mask,
-        inpaintRadius=inpaintRadius,
+        inpaintRadius=inpaint_radius,
         stream=stream,
     )
     assert tmp is out
 
 
 @pytest.mark.parametrize(
-    "num_images, format, min_size, max_size, inpaintRadius",
+    "num_images, format, min_size, max_size, inpaint_radius",
     [
         (
             1,
@@ -101,36 +101,36 @@ def test_op_inpaint(input_args, mask_args, inpaintRadius):
         ),
     ],
 )
-def test_op_inpaint_varshape(num_images, format, min_size, max_size, inpaintRadius):
+def test_op_inpaint_varshape(num_images, format, min_size, max_size, inpaint_radius):
 
-    input = cvcuda.ImageBatchVarShape(num_images)
+    input_batch = cvcuda.ImageBatchVarShape(num_images)
     masks = cvcuda.ImageBatchVarShape(num_images)
     output = cvcuda.ImageBatchVarShape(num_images)
-    for i in range(num_images):
-        w = randint(min_size[0], max_size[0])
-        h = randint(min_size[1], max_size[1])
+    for _ in range(num_images):
+        w = randint(min_size[0], max_size[0])  # NOSONAR(S2245) test data only.
+        h = randint(min_size[1], max_size[1])  # NOSONAR(S2245) test data only.
         img_in = cvcuda.Image([w, h], format)
-        input.pushback(img_in)
+        input_batch.pushback(img_in)
         mask = cvcuda.Image([w, h], cvcuda.Format.U8)
         masks.pushback(mask)
         img_out = cvcuda.Image([w, h], format)
         output.pushback(img_out)
 
-    tmp = cvcuda.inpaint(input, masks, inpaintRadius)
+    tmp = cvcuda.inpaint(input_batch, masks, inpaint_radius)
     assert tmp.uniqueformat is not None
     assert tmp.uniqueformat == output.uniqueformat
     for res, ref in zip(tmp, output):
         assert res.size == ref.size
         assert res.format == ref.format
 
-    tmp = cvcuda.inpaint_into(output, input, masks, inpaintRadius)
+    tmp = cvcuda.inpaint_into(output, input_batch, masks, inpaint_radius)
     assert tmp is output
 
     stream = cvcuda.Stream()
     tmp = cvcuda.inpaint(
-        src=input,
+        src=input_batch,
         masks=masks,
-        inpaintRadius=inpaintRadius,
+        inpaintRadius=inpaint_radius,
         stream=stream,
     )
     assert tmp.uniqueformat is not None
@@ -140,10 +140,10 @@ def test_op_inpaint_varshape(num_images, format, min_size, max_size, inpaintRadi
         assert res.format == ref.format
 
     tmp = cvcuda.inpaint_into(
-        src=input,
+        src=input_batch,
         dst=output,
         masks=masks,
-        inpaintRadius=inpaintRadius,
+        inpaintRadius=inpaint_radius,
         stream=stream,
     )
     assert tmp is output

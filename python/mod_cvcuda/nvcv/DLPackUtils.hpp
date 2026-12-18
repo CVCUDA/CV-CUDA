@@ -23,6 +23,8 @@
 #include <nvcv/ArrayData.hpp>
 #include <nvcv/TensorData.hpp>
 
+#include <optional>
+
 namespace nvcvpy::priv {
 
 namespace py = nanobind;
@@ -34,7 +36,7 @@ public:
     explicit DLPackTensor(const DLTensor &tensor);
     explicit DLPackTensor(DLManagedTensor &&tensor);
     explicit DLPackTensor(const py::buffer_info &info, const DLDevice &dev);
-    explicit DLPackTensor(const nvcv::TensorDataStrided &tensorData);
+    explicit DLPackTensor(const nvcv::TensorDataStrided &tensorData, std::optional<int> owningDevice = std::nullopt);
     explicit DLPackTensor(const nvcv::ArrayData &arrayData);
 
     DLPackTensor(DLPackTensor &&that) noexcept;

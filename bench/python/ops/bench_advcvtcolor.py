@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import cvcuda  # noqa: E402
 from python_bench_utils import (  # noqa: E402
+    get_layout,
     get_input_kind,
     parse_shape,
     get_dtype,
@@ -34,6 +35,26 @@ from python_bench_utils import (  # noqa: E402
 )
 
 
+def _advcvtcolor_dimensions(state, height, width, channels, conversion_shape):
+    if conversion_shape == "444":
+        if channels != 3:
+            state.skip("Interleaved 444 conversion requires uchar3")
+            return None
+        return height, height, 3, 3
+    if channels not in (3, 4):
+        direction = (
+            "RGB/BGR to NV" if conversion_shape == "rgb_to_nv" else "NV to RGB/BGR"
+        )
+        state.skip(f"{direction} conversion requires uchar3 or uchar4")
+        return None
+    if height % 2 or width % 2:
+        state.skip("NV conversion requires even height and width")
+        return None
+    if conversion_shape == "rgb_to_nv":
+        return height, (height * 3) // 2, channels, 1
+    return (height * 3) // 2, height, 1, channels
+
+
 def advcvtcolor(state):
     """AdvCvtColor operator benchmark matching C++ BenchAdvCvtColor.cpp"""
 
@@ -43,10 +64,7 @@ def advcvtcolor(state):
     rgb_channels = get_num_channels(dtype_str)
     code_str = state.get_string("code")
     input_kind = get_input_kind(state.get_string("inputKind"))
-    try:
-        layout = state.get_string("layout")
-    except (KeyError, RuntimeError):
-        layout = "NHWC"
+    layout = get_layout(state)
 
     if layout not in ("NHWC", "NCHW", "NCHW_FAKE"):
         state.skip(
@@ -80,35 +98,10 @@ def advcvtcolor(state):
         state.skip("AdvCvtColor benchmark supports uint8 vector types only")
         return None
 
-    src_h = H
-    dst_h = H
-    src_c = rgb_channels
-    dst_c = rgb_channels
-
-    if conversion_shape == "444":
-        if rgb_channels != 3:
-            state.skip("Interleaved 444 conversion requires uchar3")
-            return None
-        src_c = 3
-        dst_c = 3
-    elif conversion_shape == "rgb_to_nv":
-        if rgb_channels not in (3, 4):
-            state.skip("RGB/BGR to NV conversion requires uchar3 or uchar4")
-            return None
-        if H % 2 or W % 2:
-            state.skip("NV conversion requires even height and width")
-            return None
-        dst_h = (H * 3) // 2
-        dst_c = 1
-    else:
-        if rgb_channels not in (3, 4):
-            state.skip("NV to RGB/BGR conversion requires uchar3 or uchar4")
-            return None
-        if H % 2 or W % 2:
-            state.skip("NV conversion requires even height and width")
-            return None
-        src_h = (H * 3) // 2
-        src_c = 1
+    dimensions = _advcvtcolor_dimensions(state, H, W, rgb_channels, conversion_shape)
+    if dimensions is None:
+        return None
+    src_h, dst_h, src_c, dst_c = dimensions
 
     dtype_size = get_dtype_size(dtype)
     src_bytes = N * src_h * W * src_c * dtype_size

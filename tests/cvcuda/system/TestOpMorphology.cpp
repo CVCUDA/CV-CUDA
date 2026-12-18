@@ -145,7 +145,6 @@ static void hostMorph(std::vector<uint8_t> &hDst, const long3 &dstStrides, const
 
     default:
         throw MorphologyTestError("Unsupported morph type");
-        break;
     }
 }
 
@@ -1672,7 +1671,7 @@ TEST_P(OpMorphologyVarShape, varshape_correct_output)
     int                iteration  = GetParamValue<8>();
 
     // Create input varshape
-    std::default_random_engine    rng;
+    std::default_random_engine    rng; // NOSONAR: test data only.
     std::uniform_int_distribution udistWidth(ScaledSize(width, 0.8), ScaledSize(width, 1.1));
     std::uniform_int_distribution udistHeight(ScaledSize(height, 0.8), ScaledSize(height, 1.1));
 
@@ -1818,7 +1817,7 @@ TEST_P(OpMorphologyVarShape, varshape_noop)
         return;
 
     // Create input varshape
-    std::default_random_engine    rng;
+    std::default_random_engine    rng; // NOSONAR: test data only.
     std::uniform_int_distribution udistWidth(ScaledSize(width, 0.8), ScaledSize(width, 1.1));
     std::uniform_int_distribution udistHeight(ScaledSize(height, 0.8), ScaledSize(height, 1.1));
 

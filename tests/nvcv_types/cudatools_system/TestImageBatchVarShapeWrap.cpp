@@ -85,7 +85,7 @@ NVCV_MIXTYPED_TEST(ImageBatchVarShapeWrapTest, correct_content)
 
     nvcv::ImageBatchVarShape imageBatch(samples);
 
-    std::default_random_engine    randEng{0};
+    std::default_random_engine    randEng{0}; // NOSONAR: test data only.
     std::uniform_int_distribution rand{-varSize, varSize};
 
     std::list<nvcv::Image> imageList;
@@ -172,7 +172,7 @@ NVCV_MIXTYPED_TEST(ImageBatchVarShapeWrapNHWCTest, correct_content)
 
     nvcv::ImageBatchVarShape imageBatch(samples);
 
-    std::default_random_engine    randEng{0};
+    std::default_random_engine    randEng{0}; // NOSONAR: test data only.
     std::uniform_int_distribution rand{-varSize, varSize};
 
     std::list<nvcv::Image> imageList;

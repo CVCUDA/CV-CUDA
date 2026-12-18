@@ -72,25 +72,25 @@ RNG = np.random.default_rng(0)
     ],
 )
 def test_op_conv2dvarshape(input_args, kernel_args, kernel_anchor_args, border):
-    input = util.create_image_batch(*input_args)
+    input_data = util.create_image_batch(*input_args)
     kernel = util.create_image_batch(*kernel_args)
     kernel_anchor = util.create_tensor(*kernel_anchor_args)
 
     out = cvcuda.conv2d(
-        input,
+        input_data,
         kernel,
         kernel_anchor,
         border,
     )
-    assert len(out) == len(input)
-    assert out.capacity == input.capacity
-    assert out.uniqueformat == input.uniqueformat
-    assert out.maxsize == input.maxsize
+    assert len(out) == len(input_data)
+    assert out.capacity == input_data.capacity
+    assert out.uniqueformat == input_data.uniqueformat
+    assert out.maxsize == input_data.maxsize
 
     stream = cvcuda.Stream()
-    out = util.clone_image_batch(input)
+    out = util.clone_image_batch(input_data)
     tmp = cvcuda.conv2d_into(
-        src=input,
+        src=input_data,
         dst=out,
         kernel=kernel,
         kernel_anchor=kernel_anchor,
@@ -98,10 +98,10 @@ def test_op_conv2dvarshape(input_args, kernel_args, kernel_anchor_args, border):
         stream=stream,
     )
     assert tmp is out
-    assert len(out) == len(input)
-    assert out.capacity == input.capacity
-    assert out.uniqueformat == input.uniqueformat
-    assert out.maxsize == input.maxsize
+    assert len(out) == len(input_data)
+    assert out.capacity == input_data.capacity
+    assert out.uniqueformat == input_data.uniqueformat
+    assert out.maxsize == input_data.maxsize
 
 
 def _conv2d(src: cvcuda.ImageBatchVarShape) -> cvcuda.ImageBatchVarShape:

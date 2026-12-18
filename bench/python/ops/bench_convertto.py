@@ -36,7 +36,46 @@ from python_bench_utils import (  # noqa: E402
 SCALE_MODES = {
     "affine": (0.123, 0.456),
     "identity": (1.0, 0.0),
+    "limited_range": (219.0 / 255.0, 16.0),
+    "scale255": (1.0 / 255.0, 0.0),
 }
+
+
+def convertto_execution(state):
+    try:
+        execution = state.get_string("execution")
+    except (KeyError, RuntimeError):
+        execution = "Sync"
+    if execution == "Sync":
+        return execution
+    expected = {
+        "InOutDataType": "uchar3",
+        "layout": "NCHW",
+        "inputKind": "Tensor",
+        "outDataType": "float32",
+        "storage": "Contiguous",
+    }
+    try:
+        supported = all(
+            state.get_string(axis) == value for axis, value in expected.items()
+        )
+        if supported:
+            samples, height, width = parse_shape(state.get_string("shape"))
+            supported = (
+                samples > 0
+                and height > 0
+                and width > 0
+                and samples * height * width * 3 * 4 <= (1 << 31) - 1
+            )
+        supported = supported and state.get_string("scaleMode") in SCALE_MODES
+    except (KeyError, RuntimeError):
+        supported = False
+    if execution != "BlockedCold" or not supported:
+        state.skip(
+            "BlockedCold requires the contiguous planar RGB U8-to-F32 preprocessing cases"
+        )
+        return None
+    return execution
 
 
 def convertto(state):
@@ -73,6 +112,22 @@ def convertto(state):
         return None
 
     scale, offset = SCALE_MODES[scale_mode]
+
+    try:
+        storage = state.get_string("storage")
+    except (KeyError, RuntimeError):
+        storage = "Native"
+    if storage not in ("Native", "Contiguous"):
+        state.skip("ConvertTo benchmark supports only Native and Contiguous storage")
+        return None
+    if storage == "Contiguous" and (
+        not is_planar
+        or num_channels != 3
+        or dtype_str != "uchar3"
+        or out_dtype_str != "float32"
+    ):
+        state.skip("Contiguous storage requires NCHW RGB U8-to-F32 Tensor")
+        return None
 
     device_id = state.get_device()
 
@@ -127,6 +182,19 @@ def convertto(state):
     )
     dst = create_tensor(dst_shape, out_dtype, device_id, layout=layout, fill_mode=0)
 
+    if storage == "Contiguous":
+        import cupy as cp
+
+        source_view, destination_view = cp.asarray(src.cuda()), cp.asarray(dst.cuda())
+        plane = H * W
+        assert source_view.strides == (num_channels * plane, plane, W, 1)
+        assert destination_view.strides == (
+            num_channels * plane * 4,
+            plane * 4,
+            W * 4,
+            4,
+        )
+
     def run(launch):
         cvcuda.convertto_into(
             dst, src, scale=scale, offset=offset, stream=get_stream(launch)
@@ -136,4 +204,4 @@ def convertto(state):
 
 
 if __name__ == "__main__":
-    run_benchmark("convertto", convertto)
+    run_benchmark("convertto", convertto, execution_selector=convertto_execution)

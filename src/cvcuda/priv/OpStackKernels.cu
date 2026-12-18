@@ -30,8 +30,9 @@ namespace {
 constexpr int kBlockSize      = 256;
 constexpr int kBytesPerThread = 16;
 
-static __device__ __forceinline__ void CopyBytes(unsigned char *dst, const unsigned char *src, int64_t offset,
-                                                 int64_t rowBytes)
+// Device-only helper: its host-side stub is never referenced, so CUDA host passes see it as unused.
+[[maybe_unused]] static __device__ __forceinline__ void CopyBytes(unsigned char *dst, const unsigned char *src,
+                                                                  int64_t offset, int64_t rowBytes)
 {
     if (offset + kBytesPerThread <= rowBytes
         && ((reinterpret_cast<uintptr_t>(dst + offset) | reinterpret_cast<uintptr_t>(src + offset))

@@ -78,6 +78,7 @@ def solarize(state):
 
     get_stream = create_stream_cache()
 
+    # Match C++ row padding; dense CuPy rows can change the reformat kernel path.
     if is_fake_planar:
         src = create_tensor(
             (N, num_channels, H, W),
@@ -85,15 +86,31 @@ def solarize(state):
             device_id,
             layout="NCHW",
             fill_mode="checkerboard",
+            native_allocation=True,
         )
         inter_src = create_tensor(
-            (N, H, W, num_channels), dtype, device_id, layout="NHWC", fill_mode=0
+            (N, H, W, num_channels),
+            dtype,
+            device_id,
+            layout="NHWC",
+            fill_mode=0,
+            native_allocation=True,
         )
         inter_dst = create_tensor(
-            (N, H, W, num_channels), dtype, device_id, layout="NHWC", fill_mode=0
+            (N, H, W, num_channels),
+            dtype,
+            device_id,
+            layout="NHWC",
+            fill_mode=0,
+            native_allocation=True,
         )
         dst = create_tensor(
-            (N, num_channels, H, W), dtype, device_id, layout="NCHW", fill_mode=0
+            (N, num_channels, H, W),
+            dtype,
+            device_id,
+            layout="NCHW",
+            fill_mode=0,
+            native_allocation=True,
         )
 
         def run_fake(launch):
@@ -107,9 +124,16 @@ def solarize(state):
     if input_kind == "Tensor":
         shape = (N, num_channels, H, W) if is_planar else (N, H, W, num_channels)
         src = create_tensor(
-            shape, dtype, device_id, layout=layout, fill_mode="checkerboard"
+            shape,
+            dtype,
+            device_id,
+            layout=layout,
+            fill_mode="checkerboard",
+            native_allocation=True,
         )
-        dst = create_tensor(shape, dtype, device_id, layout=layout, fill_mode=0)
+        dst = create_tensor(
+            shape, dtype, device_id, layout=layout, fill_mode=0, native_allocation=True
+        )
     else:  # ImageBatchVarShape
         img_format = get_format_from_dtype(dtype_str, num_channels, planar=is_planar)
         src = create_image_batch_varshape(

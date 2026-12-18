@@ -557,7 +557,6 @@ static void verifyOutput(const nvcv::Tensor &inTensor, const nvcv::Tensor &outTe
         }
         default:
             FAIL() << "Unsupported conversion code";
-            break;
         }
     }
 }
@@ -1358,7 +1357,7 @@ TEST_P(OpAdvCvtColor, AdvCvtColor_sanity)
     size_t imageSizeBytes = static_cast<size_t>(width) * static_cast<size_t>(tensorHeight)
                           * static_cast<size_t>(colorChannels) * sizeof(uint8_t);
 
-    std::default_random_engine    randEng(0);
+    std::default_random_engine    randEng(0); // NOSONAR: test data only.
     std::uniform_int_distribution randomByte(0, 255);
 
     std::vector<uint8_t> imageVec(imageSizeBytes, 128);

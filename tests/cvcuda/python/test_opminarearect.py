@@ -82,7 +82,7 @@ RNG = np.random.default_rng(0)
 
 
 @pytest.mark.parametrize(
-    "contourData, numPointsInContour, openCvRes",
+    "contour_data, num_points_in_contour, open_cv_res",
     [
         (
             [
@@ -206,45 +206,48 @@ RNG = np.random.default_rng(0)
         ),
     ],
 )
-def test_op_minarearect(contourData, numPointsInContour, openCvRes):
+def test_op_minarearect(contour_data, num_points_in_contour, open_cv_res):
 
-    batchSize = len(contourData)
-    numPointsInContour_np = np.asarray(numPointsInContour, dtype=np.int32)[None, :]
+    batch_size = len(contour_data)
+    num_points_in_contour_np = np.asarray(num_points_in_contour, dtype=np.int32)[
+        None, :
+    ]
     src_np = pad_sequence(
-        [np.asarray(t, dtype=np.int16) for t in contourData], batch_first=True
-    ).reshape(batchSize, -1, 2)
-    gold_np = np.asarray(openCvRes, dtype=np.float32)
+        [np.asarray(t, dtype=np.int16) for t in contour_data], batch_first=True
+    ).reshape(batch_size, -1, 2)
+    gold_np = np.asarray(open_cv_res, dtype=np.float32)
 
     src_dev = cupy.asarray(src_np)
-    pointNumInContour_dev = cupy.asarray(numPointsInContour_np)
+    point_num_in_contour_dev = cupy.asarray(num_points_in_contour_np)
     gold_dev = cupy.asarray(gold_np)
 
     src_cvcuda = cvcuda.as_tensor(src_dev, "NWC")
-    pointNumInContour_cvcuda = cvcuda.as_tensor(pointNumInContour_dev, "NW")
+    point_num_in_contour_cvcuda = cvcuda.as_tensor(point_num_in_contour_dev, "NW")
     gold_cvcuda = cvcuda.as_tensor(gold_dev, "NW")
 
     result_cvcuda = cvcuda.minarearect(
-        src_cvcuda, pointNumInContour_cvcuda, src_np.shape[0]
+        src_cvcuda, point_num_in_contour_cvcuda, src_np.shape[0]
     )
     assert result_cvcuda.layout == gold_cvcuda.layout
     assert result_cvcuda.shape == gold_cvcuda.shape
     assert result_cvcuda.dtype == gold_cvcuda.dtype
-    result_host = cupy.asarray(result_cvcuda.cuda()).get().reshape(batchSize, -1, 2)
+    result_host = cupy.asarray(result_cvcuda.cuda()).get().reshape(batch_size, -1, 2)
     result_sorted = np.sort(result_host, axis=1)
-    gold_sorted = np.sort(gold_np.reshape(batchSize, -1, 2), axis=1)
+    gold_sorted = np.sort(gold_np.reshape(batch_size, -1, 2), axis=1)
     assert np.all(np.abs(gold_sorted - result_sorted) < 5.0)
 
-    stream = cvcuda.Stream()
+    unused_stream = cvcuda.Stream()
     out = cvcuda.Tensor(gold_cvcuda.shape, gold_cvcuda.dtype, gold_cvcuda.layout)
     tmp = cvcuda.minarearect_into(
-        out, src_cvcuda, pointNumInContour_cvcuda, src_np.shape[0]
+        out, src_cvcuda, point_num_in_contour_cvcuda, src_np.shape[0]
     )
     assert tmp is out
 
     stream = cvcuda.Stream()
+    del unused_stream
     out = cvcuda.minarearect(
         src=src_cvcuda,
-        numPointsInContour=pointNumInContour_cvcuda,
+        numPointsInContour=point_num_in_contour_cvcuda,
         totalContours=src_np.shape[0],
         stream=stream,
     )
@@ -255,7 +258,7 @@ def test_op_minarearect(contourData, numPointsInContour, openCvRes):
     tmp = cvcuda.minarearect_into(
         src=src_cvcuda,
         dst=out,
-        numPointsInContour=pointNumInContour_cvcuda,
+        numPointsInContour=point_num_in_contour_cvcuda,
         totalContours=src_np.shape[0],
         stream=stream,
     )

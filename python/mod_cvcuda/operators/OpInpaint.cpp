@@ -41,59 +41,6 @@ public:
     using std::runtime_error::runtime_error;
 };
 
-class PyOpInpaint : public OperatorResource
-{
-public:
-    class Key : public nvcvpy::IKey
-    {
-    public:
-        Key(int maxBatchSize, nvcv::Size2D &maxShape)
-            : m_maxShape{maxShape}
-            , m_maxBatchSize{maxBatchSize}
-        {
-        }
-
-        size_t payloadSize() const
-        {
-            return static_cast<size_t>(m_maxShape.w) * m_maxShape.h * m_maxBatchSize;
-        }
-
-    private:
-        size_t doGetHash() const override
-        {
-            return ComputeHash(m_maxShape);
-        }
-
-        bool doIsCompatible(const nvcvpy::IKey &that_) const override
-        {
-            const auto &that = static_cast<const Key &>(that_);
-            return this->payloadSize() <= that.payloadSize();
-        }
-
-        nvcv::Size2D m_maxShape;
-        int          m_maxBatchSize;
-    };
-
-    PyOpInpaint(int maxBatchSize, nvcv::Size2D &maxShape)
-        : m_op(maxBatchSize, maxShape)
-    {
-    }
-
-    template<class... AA>
-    void submit(AA &&...args)
-    {
-        m_op(std::forward<AA>(args)...);
-    }
-
-    static size_t cacheItemRank(const Key &key)
-    {
-        return key.payloadSize();
-    }
-
-private:
-    cvcuda::Inpaint m_op;
-};
-
 Tensor &InpaintInto(Tensor &output, Tensor &input, Tensor &masks, double inpaintRadius, std::optional<Stream *> pstream)
 {
     Stream &stream = native::GetStream(pstream);

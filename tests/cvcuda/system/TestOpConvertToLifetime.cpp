@@ -23,6 +23,12 @@ constexpr int kHeight   = 128;
 constexpr int kWidth    = 256;
 constexpr int kElements = kSamples * kChannels * kHeight * kWidth;
 
+class LifetimeAllocationError final : public std::runtime_error
+{
+public:
+    using std::runtime_error::runtime_error;
+};
+
 struct LifetimeStorage
 {
     NVCVByte *source{};
@@ -31,11 +37,11 @@ struct LifetimeStorage
     LifetimeStorage()
     {
         if (cudaMalloc(&source, kElements) != cudaSuccess)
-            throw std::runtime_error("source allocation failed");
+            throw LifetimeAllocationError("source allocation failed");
         if (cudaMalloc(&destination, kElements * sizeof(float)) != cudaSuccess)
         {
             cudaFree(source);
-            throw std::runtime_error("destination allocation failed");
+            throw LifetimeAllocationError("destination allocation failed");
         }
     }
 
@@ -97,7 +103,8 @@ TEST(OpConvertToLifetime, shared_operator_two_nonblocking_streams)
     LifetimeStorage second;
     const auto      firstInput  = LifetimeInput(19);
     const auto      secondInput = LifetimeInput(127);
-    cudaStream_t    firstStream{}, secondStream{};
+    cudaStream_t    firstStream{};
+    cudaStream_t    secondStream{};
     ASSERT_EQ(cudaSuccess, cudaStreamCreateWithFlags(&firstStream, cudaStreamNonBlocking));
     std::unique_ptr<std::remove_pointer_t<cudaStream_t>, decltype(&cudaStreamDestroy)> firstStreamOwner(
         firstStream, &cudaStreamDestroy);
@@ -150,7 +157,8 @@ TEST(OpConvertToLifetime, event_ordered_bulk_output_consumed_on_other_stream)
 {
     LifetimeStorage storage;
     const auto      input = LifetimeInput(223);
-    cudaStream_t    producer{}, consumer{};
+    cudaStream_t    producer{};
+    cudaStream_t    consumer{};
     cudaEvent_t     ready{};
     ASSERT_EQ(cudaSuccess, cudaStreamCreateWithFlags(&producer, cudaStreamNonBlocking));
     std::unique_ptr<std::remove_pointer_t<cudaStream_t>, decltype(&cudaStreamDestroy)> producerOwner(

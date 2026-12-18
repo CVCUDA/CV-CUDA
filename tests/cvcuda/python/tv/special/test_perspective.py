@@ -32,9 +32,11 @@ def test_perspective_validation_matches_oracle(
 ):
     import torch
 
-    arguments = dict(
-        startpoints=startpoints, endpoints=endpoints, coefficients=coefficients
-    )
+    arguments = {
+        "startpoints": startpoints,
+        "endpoints": endpoints,
+        "coefficients": coefficients,
+    }
     with pytest.raises(ValueError, match=match):
         tvf.perspective(torch.zeros((3, 4, 5)), **arguments)
 
@@ -57,7 +59,7 @@ def test_perspective_validation_matches_oracle(
 )
 @pytest.mark.parametrize("argument", ["startpoints", "endpoints"])
 def test_perspective_malformed_points(monkeypatch, points, error, match, argument):
-    arguments = dict(startpoints=_CORNERS, endpoints=_CORNERS)
+    arguments = {"startpoints": _CORNERS, "endpoints": _CORNERS}
     arguments[argument] = points
 
     def unexpected_solve(*args, **kwargs):
@@ -78,9 +80,9 @@ def test_perspective_malformed_coefficients(coefficients):
 def test_perspective_identity(torch, use_coefficients):
     image = torch.arange(60, device="cuda", dtype=torch.float32).reshape(3, 4, 5)
     arguments = (
-        dict(startpoints=None, endpoints=None, coefficients=_IDENTITY)
+        {"startpoints": None, "endpoints": None, "coefficients": _IDENTITY}
         if use_coefficients
-        else dict(startpoints=_CORNERS, endpoints=_CORNERS)
+        else {"startpoints": _CORNERS, "endpoints": _CORNERS}
     )
     actual = cvcuda_tv.perspective(image, interpolation="nearest", **arguments)
     torch.testing.assert_close(actual, image, atol=0, rtol=0)

@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+#include "Bt601LimitedReference.hpp"
 #include "CvtColorUtils.hpp"
 #include "Definitions.hpp"
 #include "HalfTestUtils.hpp"
@@ -29,10 +30,12 @@
 #include <nvcv/Tensor.hpp>
 #include <nvcv/TensorDataAccess.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <limits>
 #include <memory>
 
 namespace test = nvcv::test;
@@ -88,6 +91,439 @@ TEST(OpCvtColor, unbatched_large_strides_preserve_pixels)
     };
     ASSERT_NO_FATAL_FAILURE(checkLayout(false));
     ASSERT_NO_FATAL_FAILURE(checkLayout(true));
+}
+
+static NVCVColorConversionCode AlphaConversionCode(int channels, bool premultiply, bool bgr = false)
+{
+    if (channels == 2)
+        return premultiply ? NVCV_COLOR_LA2mLA : NVCV_COLOR_mLA2LA;
+    if (bgr)
+        return premultiply ? NVCV_COLOR_BGRA2mBGRA : NVCV_COLOR_mBGRA2BGRA;
+    return premultiply ? NVCV_COLOR_RGBA2mRGBA : NVCV_COLOR_mRGBA2RGBA;
+}
+
+static uint8_t AlphaConversionReference(unsigned color, unsigned alpha, bool premultiply)
+{
+    if (premultiply)
+        return static_cast<uint8_t>((color * alpha + 127) / 255);
+    if (alpha == 0 || alpha == 255)
+        return static_cast<uint8_t>(color);
+    return static_cast<uint8_t>(std::min(255u, color * 255 / alpha));
+}
+
+static std::vector<uint8_t> GenerateExhaustiveAlphaSource(int channels)
+{
+    std::vector<uint8_t> source(256 * 256 * channels);
+    for (int alpha = 0; alpha < 256; ++alpha)
+        for (int color = 0; color < 256; ++color)
+        {
+            const int offset = (alpha * 256 + color) * channels;
+            for (int channel = 0; channel < channels - 1; ++channel)
+                source[offset + channel] = static_cast<uint8_t>((color + channel * 71) % 256);
+            source[offset + channels - 1] = static_cast<uint8_t>(alpha);
+        }
+    return source;
+}
+
+static std::vector<uint8_t> GenerateAlphaReference(const std::vector<uint8_t> &source, int channels, bool premultiply)
+{
+    auto expected = source;
+    for (size_t offset = 0; offset < source.size(); offset += channels)
+    {
+        const unsigned alpha = source[offset + channels - 1];
+        for (int channel = 0; channel < channels - 1; ++channel)
+            expected[offset + channel] = AlphaConversionReference(source[offset + channel], alpha, premultiply);
+    }
+    return expected;
+}
+
+static nvcv::TensorShape AlphaConversionShape(const char *layout, int channels, int samples, bool isPlanar,
+                                              bool batched)
+{
+    if (batched)
+        return isPlanar ? nvcv::TensorShape{{samples, channels, 256, 256}, layout}
+                        : nvcv::TensorShape{{samples, 256, 256, channels}, layout};
+    return isPlanar ? nvcv::TensorShape{{channels, 256, 256}, layout}
+                    : nvcv::TensorShape{{256, 256, channels}, layout};
+}
+
+static void CheckAlphaConversionLayout(const cvcuda::CvtColor &op, const std::vector<uint8_t> &source,
+                                       const std::vector<uint8_t> &expected, int channels, NVCVColorConversionCode code,
+                                       const char *layout)
+{
+    namespace planar = nvcv::test::planar;
+    SCOPED_TRACE(layout);
+    SCOPED_TRACE(static_cast<int>(code));
+    const bool         isPlanar = layout[0] == 'C' || layout[1] == 'C';
+    const bool         batched  = layout[0] == 'N';
+    const int          samples  = batched ? 2 : 1;
+    const auto         shape    = AlphaConversionShape(layout, channels, samples, isPlanar, batched);
+    const nvcv::Tensor input{shape, nvcv::TYPE_U8};
+    const nvcv::Tensor output{shape, nvcv::TYPE_U8};
+    const auto         src
+        = nvcv::TensorDataAccessStridedImagePlanar::Create(input.exportData<nvcv::TensorDataStridedCuda>().value());
+    const auto dst
+        = nvcv::TensorDataAccessStridedImagePlanar::Create(output.exportData<nvcv::TensorDataStridedCuda>().value());
+    for (int sample = 0; sample < samples; ++sample)
+    {
+        if (isPlanar)
+            planar::UploadPlanarSample(*src, sample, planar::DeinterleaveToPlanes(source, 256, 256, channels, 1), 256,
+                                       256, channels, 1);
+        else
+            planar::UploadInterleavedSample(*src, sample, source, 256, 256, 256 * channels);
+    }
+    ASSERT_NO_THROW(op(nullptr, input, output, code));
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(nullptr));
+    for (int sample = 0; sample < samples; ++sample)
+    {
+        const auto actual
+            = isPlanar ? planar::InterleaveFromPlanes(planar::DownloadPlanarSample(*dst, sample, 256, 256, channels, 1),
+                                                      256, 256, channels, 1)
+                       : planar::DownloadInterleavedSample(*dst, sample, 256, 256, 256 * channels);
+        EXPECT_EQ(actual, expected);
+    }
+}
+
+static void CheckAlphaConversionLayouts(const cvcuda::CvtColor &op, const std::vector<uint8_t> &source,
+                                        const std::vector<uint8_t> &expected, int channels,
+                                        NVCVColorConversionCode code)
+{
+    for (const auto *layout : {"HWC", "NHWC", "CHW", "NCHW"})
+    {
+        CheckAlphaConversionLayout(op, source, expected, channels, code, layout);
+        if (::testing::Test::HasFatalFailure())
+            return;
+    }
+}
+
+TEST(OpCvtColor, alpha_conversion_exhaustive)
+{
+    const cvcuda::CvtColor op;
+    for (int channels : {2, 4})
+    {
+        const auto source = GenerateExhaustiveAlphaSource(channels);
+        for (bool premultiply : {false, true})
+        {
+            const auto code     = AlphaConversionCode(channels, premultiply);
+            const auto expected = GenerateAlphaReference(source, channels, premultiply);
+            CheckAlphaConversionLayouts(op, source, expected, channels, code);
+            if (::testing::Test::HasFatalFailure())
+                return;
+        }
+    }
+}
+
+static void CheckAlphaConversionSingleton(const cvcuda::CvtColor &op, const nvcv::TensorShape &shape,
+                                          nvcv::TensorDataStridedCuda::Buffer &buffer)
+{
+    for (int axis = 0; axis < shape.rank(); ++axis) buffer.strides[axis] = shape[axis] == 1 ? 0 : 1;
+    const auto         input = nvcv::TensorWrapData(nvcv::TensorDataStridedCuda{shape, nvcv::TYPE_U8, buffer});
+    const nvcv::Tensor output(shape, nvcv::TYPE_U8);
+    ASSERT_NO_THROW(op(nullptr, input, output, NVCV_COLOR_RGBA2mRGBA));
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(nullptr));
+    std::array<uint8_t, 4> actual{};
+    const auto             access
+        = nvcv::TensorDataAccessStridedImagePlanar::Create(output.exportData<nvcv::TensorDataStridedCuda>().value());
+    for (int channel = 0; channel < 4; ++channel)
+        ASSERT_EQ(cudaSuccess, cudaMemcpy(&actual[channel], access->chData(channel), 1, cudaMemcpyDeviceToHost));
+    EXPECT_EQ(actual, (std::array<uint8_t, 4>{64, 64, 127, 127}));
+}
+
+TEST(OpCvtColor, alpha_conversion_singleton_strides)
+{
+    const nvcv::Tensor                  storage({{4}, "C"}, nvcv::TYPE_U8);
+    const std::array<uint8_t, 4>        pixels{129, 128, 255, 127};
+    nvcv::TensorDataStridedCuda::Buffer buffer{};
+    buffer.basePtr = reinterpret_cast<NVCVByte *>(storage.exportData<nvcv::TensorDataStridedCuda>()->basePtr());
+    ASSERT_EQ(cudaSuccess, cudaMemcpy(buffer.basePtr, pixels.data(), pixels.size(), cudaMemcpyHostToDevice));
+    const cvcuda::CvtColor op;
+    for (const auto &shape : {
+             nvcv::TensorShape{   {1, 1, 4},  "HWC"},
+             nvcv::TensorShape{{1, 1, 1, 4}, "NHWC"},
+             nvcv::TensorShape{   {4, 1, 1},  "CHW"},
+             nvcv::TensorShape{{1, 4, 1, 1}, "NCHW"}
+    })
+    {
+        CheckAlphaConversionSingleton(op, shape, buffer);
+        if (::testing::Test::HasFatalFailure())
+            return;
+    }
+}
+
+static void CheckAlphaConversionLargeStride(const cvcuda::CvtColor &op, unsigned char *allocation, size_t span,
+                                            bool planar)
+{
+    nvcv::TensorDataStridedCuda::Buffer buffer{};
+    buffer.basePtr    = reinterpret_cast<NVCVByte *>(allocation);
+    buffer.strides[0] = span;
+    buffer.strides[1] = planar ? 1 : 2;
+    buffer.strides[2] = 1;
+    const auto shape = planar ? nvcv::TensorShape{{2, 1, 1}, "CHW"} : nvcv::TensorShape{{2, 1, 2}, "HWC"};
+    const auto         input = nvcv::TensorWrapData(nvcv::TensorDataStridedCuda{shape, nvcv::TYPE_U8, buffer});
+    const nvcv::Tensor output(shape, nvcv::TYPE_U8);
+    const std::array<uint8_t, 2> first{129, 127};
+    const std::array<uint8_t, 2> last{128, 1};
+    ASSERT_EQ(cudaSuccess, cudaMemcpy(allocation, first.data(), planar ? 1 : 2, cudaMemcpyHostToDevice));
+    ASSERT_EQ(cudaSuccess, cudaMemcpy(allocation + span, planar ? last.data() + 1 : last.data(), planar ? 1 : 2,
+                                      cudaMemcpyHostToDevice));
+    ASSERT_NO_THROW(op(nullptr, input, output, NVCV_COLOR_LA2mLA));
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(nullptr));
+    const auto access
+        = nvcv::TensorDataAccessStridedImagePlanar::Create(output.exportData<nvcv::TensorDataStridedCuda>().value());
+    const auto                 actual   = planar ? nvcv::test::planar::DownloadPlanarSample(*access, 0, 1, 1, 2, 1)
+                                                 : nvcv::test::planar::DownloadInterleavedSample(*access, 0, 1, 2, 2);
+    const std::vector<uint8_t> expected = planar ? std::vector<uint8_t>{1, 1} : std::vector<uint8_t>{64, 127, 1, 1};
+    EXPECT_EQ(actual, expected);
+}
+
+TEST(OpCvtColor, alpha_conversion_large_strides)
+{
+    constexpr size_t span = size_t{1} << 31;
+    size_t           freeBytes{};
+    size_t           totalBytes{};
+    ASSERT_EQ(cudaSuccess, cudaMemGetInfo(&freeBytes, &totalBytes));
+    if (freeBytes < span + (size_t{64} << 20))
+        GTEST_SKIP() << "Alpha large-stride regression requires 2 GiB of device storage";
+    unsigned char *allocation{};
+    ASSERT_EQ(cudaSuccess, cudaMalloc(&allocation, span + 64));
+    std::unique_ptr<unsigned char, decltype(&cudaFree)> storage(allocation, &cudaFree);
+    const cvcuda::CvtColor                              op;
+    for (bool planar : {false, true})
+    {
+        CheckAlphaConversionLargeStride(op, allocation, span, planar);
+        if (::testing::Test::HasFatalFailure())
+            return;
+    }
+}
+
+static std::vector<uint8_t> GenerateAlphaVarShapeSource(std::vector<uint8_t> &expected, int sample, int width,
+                                                        int height, int channels, bool premultiply)
+{
+    std::vector<uint8_t> source(width * height * channels);
+    for (size_t offset = 0; offset < source.size(); offset += channels)
+    {
+        const auto alpha = static_cast<uint8_t>((offset / channels * 43 + sample * 71) % 256);
+        for (int channel = 0; channel < channels; ++channel)
+        {
+            const auto color = static_cast<uint8_t>((offset * 17 + channel * 59 + sample) % 256);
+            if (channel == channels - 1)
+            {
+                source[offset + channel] = alpha;
+                expected.push_back(alpha);
+            }
+            else
+            {
+                source[offset + channel] = color;
+                expected.push_back(AlphaConversionReference(color, alpha, premultiply));
+            }
+        }
+    }
+    return source;
+}
+
+static void CheckAlphaVarShapeOutput(std::vector<uint8_t> &expected, const std::vector<uint8_t> &interleaved,
+                                     const std::vector<uint8_t> &planarOutput)
+{
+    ASSERT_GE(expected.size(), interleaved.size());
+    const std::vector<uint8_t> reference(expected.begin(), expected.begin() + interleaved.size());
+    EXPECT_EQ(interleaved, reference);
+    EXPECT_EQ(planarOutput, reference);
+    expected.erase(expected.begin(), expected.begin() + interleaved.size());
+}
+
+TEST(OpCvtColor, alpha_conversion_varshape_parity)
+{
+    namespace planar = nvcv::test::planar;
+    const cvcuda::CvtColor          op;
+    const std::vector<nvcv::Size2D> sizes{
+        { 1, 1},
+        {17, 5},
+        {33, 9}
+    };
+    const nvcv::ImageFormat la{nvcv::MemLayout::PITCH_LINEAR, nvcv::DataKind::UNSIGNED, nvcv::Swizzle::S_XXXY,
+                               nvcv::Packing::X8_Y8};
+    const nvcv::ImageFormat laPlanar{nvcv::MemLayout::PITCH_LINEAR, nvcv::DataKind::UNSIGNED, nvcv::Swizzle::S_XXXY,
+                                     nvcv::Packing::X8, nvcv::Packing::X8};
+    for (const auto &[planarFormat, interleavedFormat] : {
+             std::pair{        laPlanar,              la},
+             std::pair{nvcv::FMT_RGBA8p, nvcv::FMT_RGBA8},
+             std::pair{nvcv::FMT_BGRA8p, nvcv::FMT_BGRA8}
+    })
+        for (bool premultiply : {false, true})
+        {
+            const int            channels = planarFormat.numChannels();
+            const auto           code     = AlphaConversionCode(channels, premultiply, true);
+            std::vector<uint8_t> expected;
+            planar::RunVarShapeParity(
+                planarFormat, interleavedFormat, sizes, sizes,
+                [&op, code](cudaStream_t stream, const auto &src, const auto &dst, nvcv::ImageFormat)
+                { op(stream, src, dst, code); },
+                [&expected, channels, premultiply](int sample, int width, int height, int)
+                { return GenerateAlphaVarShapeSource(expected, sample, width, height, channels, premultiply); },
+                [&expected](const auto &interleaved, const auto &planarOutput)
+                { CheckAlphaVarShapeOutput(expected, interleaved, planarOutput); });
+            EXPECT_TRUE(expected.empty());
+        }
+}
+
+static void CheckAlphaVarShapeContract(const cvcuda::CvtColor &op, NVCVColorConversionCode code)
+{
+    namespace planar               = nvcv::test::planar;
+    const nvcv::ImageFormat format = code == NVCV_COLOR_LA2mLA || code == NVCV_COLOR_mLA2LA
+                                       ? nvcv::ImageFormat{nvcv::MemLayout::PITCH_LINEAR, nvcv::DataKind::UNSIGNED,
+                                                           nvcv::Swizzle::S_XXXY, nvcv::Packing::X8_Y8}
+                                       : nvcv::FMT_RGBA8;
+    const auto              invoke = [&op, code](cudaStream_t stream, const auto &src, const auto &dst)
+    {
+        op(stream, src, dst, code);
+    };
+    for (const auto wrongFormat : {nvcv::FMT_Y8, nvcv::FMT_RGB8, nvcv::FMT_RGBAf32})
+        planar::ExpectVarShapeRejected({wrongFormat}, {wrongFormat}, invoke);
+    for (const auto wrongFormat : {nvcv::FMT_RGBAf32, nvcv::FMT_BGRA8, nvcv::FMT_RGBA8p})
+        planar::ExpectVarShapeRejected({format}, {wrongFormat}, invoke);
+    planar::ExpectVarShapeRejected({nvcv::FMT_RGBAf32}, {format}, invoke);
+    const nvcv::Image        input({17, 5}, format);
+    const nvcv::Image        output({17, 5}, format);
+    const nvcv::Image        wrongSize({17, 6}, format);
+    nvcv::ImageBatchVarShape source(2);
+    nvcv::ImageBatchVarShape destination(2);
+    nvcv::ImageBatchVarShape mismatched(2);
+    nvcv::ImageBatchVarShape alias(2);
+    nvcv::ImageBatchVarShape duplicateOutput(2);
+    source.pushBack(input);
+    destination.pushBack(output);
+    mismatched.pushBack(wrongSize);
+    alias.pushBack(input);
+    EXPECT_EQ(NVCV_ERROR_INVALID_ARGUMENT,
+              nvcv::ProtectCall([&op, &source, &mismatched, code] { op(nullptr, source, mismatched, code); }));
+    EXPECT_EQ(NVCV_ERROR_INVALID_ARGUMENT,
+              nvcv::ProtectCall([&op, &source, &alias, code] { op(nullptr, source, alias, code); }));
+    source.pushBack(input);
+    duplicateOutput.pushBack(output);
+    duplicateOutput.pushBack(output);
+    EXPECT_EQ(NVCV_ERROR_INVALID_ARGUMENT,
+              nvcv::ProtectCall([&op, &source, &destination, code] { op(nullptr, source, destination, code); }));
+    EXPECT_EQ(NVCV_ERROR_INVALID_ARGUMENT, nvcv::ProtectCall([&op, &source, &duplicateOutput, code]
+                                                             { op(nullptr, source, duplicateOutput, code); }));
+    const int         channels = format.numChannels();
+    const nvcv::Image storage({18, 5}, format);
+    const auto        data = storage.exportData<nvcv::ImageDataStridedCuda>();
+    ASSERT_TRUE(data);
+    nvcv::ImageDataStridedCuda::Buffer buffer{};
+    buffer.numPlanes       = 1;
+    buffer.planes[0]       = data->plane(0);
+    buffer.planes[0].width = 17;
+    const auto firstView   = nvcv::ImageWrapData(nvcv::ImageDataStridedCuda{format, buffer});
+    buffer.planes[0].basePtr += channels;
+    const auto                 secondView = nvcv::ImageWrapData(nvcv::ImageDataStridedCuda{format, buffer});
+    const size_t               bytes      = static_cast<size_t>(data->plane(0).rowStride) * 4 + 18 * channels;
+    const std::vector<uint8_t> initial(bytes, 0x5A);
+    std::vector<uint8_t>       actual(bytes);
+    ASSERT_EQ(cudaSuccess, cudaMemcpy(data->plane(0).basePtr, initial.data(), bytes, cudaMemcpyHostToDevice));
+    nvcv::ImageBatchVarShape partialSource(2);
+    nvcv::ImageBatchVarShape partialDestination(2);
+    partialSource.pushBack(input);
+    partialSource.pushBack(firstView);
+    partialDestination.pushBack(secondView);
+    partialDestination.pushBack(output);
+    EXPECT_EQ(NVCV_ERROR_INVALID_ARGUMENT,
+              nvcv::ProtectCall([&] { op(nullptr, partialSource, partialDestination, code); }));
+    partialSource.clear();
+    partialSource.pushBack(input);
+    partialSource.pushBack(input);
+    partialDestination.clear();
+    partialDestination.pushBack(firstView);
+    partialDestination.pushBack(secondView);
+    EXPECT_EQ(NVCV_ERROR_INVALID_ARGUMENT,
+              nvcv::ProtectCall([&] { op(nullptr, partialSource, partialDestination, code); }));
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(nullptr));
+    ASSERT_EQ(cudaSuccess, cudaMemcpy(actual.data(), data->plane(0).basePtr, bytes, cudaMemcpyDeviceToHost));
+    EXPECT_EQ(actual, initial);
+    const nvcv::ImageBatchVarShape emptySource(1);
+    const nvcv::ImageBatchVarShape emptyDestination(1);
+    EXPECT_NO_THROW(op(nullptr, emptySource, emptyDestination, code));
+}
+
+TEST(OpCvtColor_negative, alpha_conversion_varshape_contract)
+{
+    const cvcuda::CvtColor op;
+    for (const auto code : {NVCV_COLOR_RGBA2mRGBA, NVCV_COLOR_mRGBA2RGBA, NVCV_COLOR_LA2mLA, NVCV_COLOR_mLA2LA})
+    {
+        CheckAlphaVarShapeContract(op, code);
+        if (::testing::Test::HasFatalFailure())
+            return;
+    }
+}
+
+TEST(OpCvtColor, alpha_conversion_enum_compatibility)
+{
+    EXPECT_EQ(NVCV_COLOR_RGBA2mRGBA, 125);
+    EXPECT_EQ(NVCV_COLOR_mRGBA2RGBA, 126);
+    EXPECT_EQ(NVCV_COLOR_BGRA2mBGRA, NVCV_COLOR_RGBA2mRGBA);
+    EXPECT_EQ(NVCV_COLOR_mBGRA2BGRA, NVCV_COLOR_mRGBA2RGBA);
+    EXPECT_EQ(NVCV_COLOR_BGRA2GRAY_TV, 151);
+    EXPECT_EQ(NVCV_COLOR_LA2mLA, 152);
+    EXPECT_EQ(NVCV_COLOR_mLA2LA, 153);
+    EXPECT_EQ(NVCV_COLORCVT_MAX, 160);
+}
+
+TEST(OpCvtColor_negative, alpha_conversion_tensor_contract)
+{
+    cvcuda::CvtColor op;
+    for (auto code : {NVCV_COLOR_RGBA2mRGBA, NVCV_COLOR_mRGBA2RGBA, NVCV_COLOR_LA2mLA, NVCV_COLOR_mLA2LA})
+    {
+        const int    channels = code == NVCV_COLOR_LA2mLA || code == NVCV_COLOR_mLA2LA ? 2 : 4;
+        nvcv::Tensor input{
+            nvcv::TensorShape{{2, 3, channels}, "HWC"},
+            nvcv::TYPE_U8
+        };
+        nvcv::Tensor wrongSize{
+            nvcv::TensorShape{{3, 3, channels}, "HWC"},
+            nvcv::TYPE_U8
+        };
+        nvcv::Tensor wrongChannels{
+            nvcv::TensorShape{{2, 3, 3}, "HWC"},
+            nvcv::TYPE_U8
+        };
+        nvcv::Tensor wrongType{
+            nvcv::TensorShape{{2, 3, channels}, "HWC"},
+            nvcv::TYPE_F32
+        };
+        nvcv::Tensor wrongLayout{
+            nvcv::TensorShape{{channels, 2, 3}, "CHW"},
+            nvcv::TYPE_U8
+        };
+        for (const auto &output : {input, wrongSize, wrongChannels, wrongType, wrongLayout})
+            EXPECT_EQ(NVCV_ERROR_INVALID_ARGUMENT, nvcv::ProtectCall([&] { op(nullptr, input, output, code); }));
+        nvcv::Tensor tooManySamples(
+            {
+                {65536, 1, 1, channels},
+                "NHWC"
+        },
+            nvcv::TYPE_U8);
+        nvcv::Tensor tooManyOutputs(tooManySamples.shape(), nvcv::TYPE_U8);
+        EXPECT_EQ(NVCV_ERROR_INVALID_ARGUMENT,
+                  nvcv::ProtectCall([&] { op(nullptr, tooManySamples, tooManyOutputs, code); }));
+        nvcv::Tensor storage(
+            {
+                {1, 1, channels + 1},
+                "HWC"
+        },
+            nvcv::TYPE_U8);
+        nvcv::TensorDataStridedCuda::Buffer buffer{};
+        buffer.basePtr    = reinterpret_cast<NVCVByte *>(storage.exportData<nvcv::TensorDataStridedCuda>()->basePtr());
+        buffer.strides[0] = buffer.strides[1] = channels;
+        buffer.strides[2]                     = 1;
+        const nvcv::TensorShape shape{
+            {1, 1, channels},
+            "HWC"
+        };
+        auto partialInput = nvcv::TensorWrapData(nvcv::TensorDataStridedCuda{shape, nvcv::TYPE_U8, buffer});
+        ++buffer.basePtr;
+        auto partialOutput = nvcv::TensorWrapData(nvcv::TensorDataStridedCuda{shape, nvcv::TYPE_U8, buffer});
+        EXPECT_EQ(NVCV_ERROR_INVALID_ARGUMENT,
+                  nvcv::ProtectCall([&] { op(nullptr, partialInput, partialOutput, code); }));
+    }
 }
 
 static int ScaledSize(int size, double scale)
@@ -527,7 +963,7 @@ static void verifyOutput(nvcv::Tensor srcTensor, nvcv::ImageFormat srcFrmt,
     bool srcRGBA = (srcChannels == 4);
     bool dstRGBA = (dstChannels == 4);
 
-    RandEng randEng(0);
+    RandEng randEng(0); // NOSONAR: deterministic test data, not security-sensitive.
 
     PopulateSource(srcVec, srcWdth, srcHght, imgs, srcChannels, numPixels, srcRGBA, srcBGR, code, randEng);
 
@@ -623,7 +1059,7 @@ static void verifyOutputF16(nvcv::Tensor srcTensor, nvcv::ImageFormat srcFrmt, n
     const bool srcRGBA = (srcChannels == 4);
     const bool dstRGBA = (dstChannels == 4);
 
-    RandEng randEng(0);
+    RandEng randEng(0); // NOSONAR: deterministic test data, not security-sensitive.
 
     // Generate float test data and quantize it to half so the operator and the FP32 reference
     // consume identical half-representable inputs.
@@ -944,7 +1380,6 @@ test::ValueList<int, int, int, NVCVImageFormat, NVCVImageFormat, NVCVColorConver
     // Codes 86 to 89 are not implemented
     // Codes 90 to 147 dealing with subsampled planes (NV12, etc. formats) are postponed (see comment below)
     //     Codes 109, 110, 113, 114 dealing with VYUY format are not implemented
-    //     Codes 125, 126 dealing alpha premultiplication are not implemented
     //     Codes 135 to 139 dealing edge-aware demosaicing are not implemented
 
     { 120,  20,  2,  NVCV_IMAGE_FORMAT_NV12,     NVCV_IMAGE_FORMAT_RGB8,     NVCV_COLOR_YUV2RGB_I420,  2.0},
@@ -1011,7 +1446,6 @@ test::ValueList<int, int, int, NVCVImageFormat, NVCVImageFormat, NVCVColorConver
     {  80, 120,  2,  NVCV_IMAGE_FORMAT_UYVY,     NVCV_IMAGE_FORMAT_Y8,       NVCV_COLOR_YUV2GRAY_UYVY,  0.0},
     { 100,  40,  3,  NVCV_IMAGE_FORMAT_YUYV,     NVCV_IMAGE_FORMAT_Y8,       NVCV_COLOR_YUV2GRAY_YUY2,  0.0},
 
-    // Code 148 is not implemented
 });
 
 // clang-format on
@@ -1090,7 +1524,6 @@ TEST_P(OpCvtColor, correct_output)
         break;
     default:
         FAIL() << "Unsupported tensor data type.";
-        break;
     }
 }
 
@@ -1136,7 +1569,7 @@ static void RunCvtColorVarShapeReference(nvcv::ImageFormat srcFormat, nvcv::Imag
     srcVectors.reserve(sizes.size());
     refVectors.reserve(sizes.size());
 
-    RandEng randEng(0);
+    RandEng randEng(0); // NOSONAR: deterministic test data, not security-sensitive.
     for (const nvcv::Size2D &size : sizes)
     {
         const size_t numPixels = static_cast<size_t>(size.w) * size.h;
@@ -1277,7 +1710,7 @@ TEST_P(OpCvtColorVarShapeF16, correct_output)
     std::vector<nvcv::Image>        dstImages;
     std::vector<std::vector<float>> refVectors;
 
-    RandEng randEng(0);
+    RandEng randEng(0); // NOSONAR: deterministic test data, not security-sensitive.
     for (const nvcv::Size2D &size : sizes)
     {
         const size_t numPixels = static_cast<size_t>(size.w) * size.h;
@@ -1359,7 +1792,7 @@ static std::vector<uint8_t> GenerateCvtColorPlanarParitySource(int width, int he
 {
     const size_t   numPixels = static_cast<size_t>(numImages) * height * width;
     std::vector<T> srcVec(numPixels * srcChannels);
-    RandEng        randEng(0);
+    RandEng        randEng(0); // NOSONAR: deterministic test data, not security-sensitive.
 
     PopulateSource(srcVec, width, height, numImages, srcChannels, numPixels, srcRGBA, srcBGR, code, randEng);
 
@@ -1714,21 +2147,21 @@ test::ValueList<int, int, int, nvcv::ImageFormat, nvcv::ImageFormat, nvcv::Image
 
 // clang-format on
 
-TEST_P(OpCvtColorPlanarTensor, tensor_matches_interleaved)
+TEST_P(OpCvtColorPlanarTensor, tensor_matches_interleaved_u8)
 {
     RunCvtColorTensorPlanarParity<uint8_t>(GetParamValue<0>(), GetParamValue<1>(), GetParamValue<2>(),
                                            GetParamValue<3>(), GetParamValue<4>(), GetParamValue<5>(),
                                            GetParamValue<6>(), GetParamValue<7>());
 }
 
-TEST_P(OpCvtColorPlanarTensorFloat, tensor_matches_interleaved)
+TEST_P(OpCvtColorPlanarTensorFloat, tensor_matches_interleaved_f32)
 {
     RunCvtColorTensorPlanarParity<float>(GetParamValue<0>(), GetParamValue<1>(), GetParamValue<2>(), GetParamValue<3>(),
                                          GetParamValue<4>(), GetParamValue<5>(), GetParamValue<6>(),
                                          GetParamValue<7>());
 }
 
-TEST_P(OpCvtColorPlanarTensorHalf, tensor_matches_interleaved)
+TEST_P(OpCvtColorPlanarTensorHalf, tensor_matches_interleaved_f16)
 {
     RunCvtColorTensorPlanarParity<__half>(GetParamValue<0>(), GetParamValue<1>(), GetParamValue<2>(),
                                           GetParamValue<3>(), GetParamValue<4>(), GetParamValue<5>(),
@@ -1844,7 +2277,6 @@ test::ValueList<int, int, int, NVCVImageFormat, NVCVImageFormat, NVCVColorConver
     // Codes 86 to 89 are not implemented
     // Codes 90 to 147 dealing with subsampled planes (NV12, etc. formats) are postponed (see comment below)
     //     Codes 109, 110, 113, 114 dealing with VYUY format are not implemented
-    //     Codes 125, 126 dealing alpha premultiplication are not implemented
     //     Codes 135 to 139 dealing edge-aware demosaicing are not implemented
 
     // NV12, ... makes tensors raise an error:
@@ -1862,7 +2294,6 @@ test::ValueList<int, int, int, NVCVImageFormat, NVCVImageFormat, NVCVColorConver
     { 120,  40,  2,  NVCV_IMAGE_FORMAT_YUYV,     NVCV_IMAGE_FORMAT_RGB8,     NVCV_COLOR_YUV2RGB_YUYV,  NVCV_COLOR_RGB2YUV,        128.0},
 */
 
-    // Code 148 is not implemented
 });
 
 // clang-format on
@@ -1897,7 +2328,7 @@ TEST_P(OpCvtColor_circular, varshape_correct_output)
     double maxDiff{GetParamValue<7>()};
 
     // Create input varshape
-    std::default_random_engine    rng;
+    std::default_random_engine    rng; // NOSONAR: test data only.
     std::uniform_int_distribution udistWidth(ScaledSize(width, 0.8), ScaledSize(width, 1.1));
     std::uniform_int_distribution udistHeight(ScaledSize(height, 0.8), ScaledSize(height, 1.1));
 
@@ -2316,6 +2747,9 @@ static std::vector<T> TorchVisionGrayInput(size_t size, int seed)
     for (size_t i = 0; i < size; ++i)
     {
         auto value = static_cast<float>((i * 37 + seed * 71) % 257);
+        // 256 does not fit in uint8_t, and converting it is undefined behavior.
+        if constexpr (std::is_same_v<T, uint8_t>)
+            value = std::min(value, 255.0f);
         if constexpr (std::is_same_v<T, uint16_t>)
             value *= 250;
         if constexpr (std::is_same_v<T, float> || std::is_same_v<T, __half>)
@@ -2512,6 +2946,74 @@ TEST(OpCvtColor, torchvision_gray_exact_all_types_layouts)
                 CheckTorchVisionGray<__half>(codes[k], channels, bgr, planar, batched);
                 CheckTorchVisionGray<float>(codes[k], channels, bgr, planar, batched);
             }
+}
+
+// Non-square sizes catch chroma offsets computed from the wrong dimension; square images hide them.
+TEST(OpCvtColorVarShape, non_square_planar_yuv420_matches_reference)
+{
+    const std::vector<nvcv::Size2D> sizes{
+        {64,   96},
+        {96,   64},
+        {32, 1024}
+    };
+    const nvcv::ImageFormat y8{NVCV_IMAGE_FORMAT_Y8};
+
+    for (auto [srcFmt, code] : {
+             std::pair{NVCV_IMAGE_FORMAT_BGR8, NVCV_COLOR_BGR2YUV_I420},
+             std::pair{NVCV_IMAGE_FORMAT_RGB8, NVCV_COLOR_RGB2YUV_YV12}
+    })
+    {
+        SCOPED_TRACE(code);
+        const nvcv::ImageFormat srcFormat{srcFmt};
+        const bool              srcBGR = IsBGR(srcFormat.swizzle());
+
+        std::vector<nvcv::Image>          srcImages;
+        std::vector<nvcv::Image>          dstImages;
+        std::vector<std::vector<uint8_t>> refVectors;
+        RandEng                           randEng(0); // NOSONAR: deterministic test data, not security-sensitive.
+        for (const nvcv::Size2D &size : sizes)
+        {
+            const size_t         numPixels = static_cast<size_t>(size.w) * size.h;
+            std::vector<uint8_t> srcVector(numPixels * 3);
+            refVectors.emplace_back(numPixels * 3 / 2);
+            PopulateSource(srcVector, size.w, size.h, 1, 3, numPixels, false, srcBGR, code, randEng);
+            ASSERT_TRUE(BuildCvtColorReference(refVectors.back(), srcVector, code, numPixels, size.w, size.h, 1, false,
+                                               srcBGR, false, false));
+
+            srcImages.emplace_back(size, srcFormat);
+            dstImages.emplace_back(nvcv::Size2D{size.w, size.h * 3 / 2}, y8);
+            auto srcData = srcImages.back().exportData<nvcv::ImageDataStridedCuda>();
+            ASSERT_TRUE(srcData);
+            ASSERT_EQ(cudaSuccess,
+                      cudaMemcpy2D(srcData->plane(0).basePtr, srcData->plane(0).rowStride, srcVector.data(), size.w * 3,
+                                   size.w * 3, size.h, cudaMemcpyHostToDevice));
+        }
+
+        nvcv::ImageBatchVarShape srcBatch(static_cast<int32_t>(sizes.size()));
+        nvcv::ImageBatchVarShape dstBatch(static_cast<int32_t>(sizes.size()));
+        srcBatch.pushBack(srcImages.begin(), srcImages.end());
+        dstBatch.pushBack(dstImages.begin(), dstImages.end());
+
+        cvcuda::CvtColor op;
+        op(nullptr, srcBatch, dstBatch, code);
+        ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
+
+        for (size_t i = 0; i < sizes.size(); ++i)
+        {
+            SCOPED_TRACE(i);
+            const int            w       = sizes[i].w;
+            const int            h       = sizes[i].h * 3 / 2;
+            auto                 dstData = dstImages[i].exportData<nvcv::ImageDataStridedCuda>();
+            std::vector<uint8_t> dstVector(static_cast<size_t>(w) * h);
+            ASSERT_TRUE(dstData);
+            ASSERT_EQ(cudaSuccess, cudaMemcpy2D(dstVector.data(), w, dstData->plane(0).basePtr,
+                                                dstData->plane(0).rowStride, w, h, cudaMemcpyDeviceToHost));
+            for (size_t j = 0; j < dstVector.size(); ++j)
+            {
+                ASSERT_NEAR(refVectors[i][j], dstVector[j], 1) << "At index " << j;
+            }
+        }
+    }
 }
 
 TEST(OpCvtColorVarShape, tensor_planar_gray_and_varshape_float_alpha_paths)
@@ -2807,7 +3309,7 @@ TEST_P(OpCvtColor_negative, varshape_invalid_input)
     NVCVColorConversionCode src2dstCode{GetParamValue<5>()};
 
     // Create input varshape
-    std::default_random_engine    rng;
+    std::default_random_engine    rng; // NOSONAR: test data only.
     std::uniform_int_distribution udistWidth(ScaledSize(width, 0.8), ScaledSize(width, 1.1));
     std::uniform_int_distribution udistHeight(ScaledSize(height, 0.8), ScaledSize(height, 1.1));
 
@@ -2894,7 +3396,7 @@ TEST_P(OpCvtColor_negative_diff_format, varshape_hasDifferentFormat)
     int height  = 224;
 
     // Create input varshape
-    std::default_random_engine    rng;
+    std::default_random_engine    rng; // NOSONAR: test data only.
     std::uniform_int_distribution udistWidth(ScaledSize(width, 0.8), ScaledSize(width, 1.1));
     std::uniform_int_distribution udistHeight(ScaledSize(height, 0.8), ScaledSize(height, 1.1));
 
@@ -2927,3 +3429,394 @@ TEST_P(OpCvtColor_negative_diff_format, varshape_hasDifferentFormat)
 }
 
 #undef VEC_EXPECT_NEAR
+
+namespace {
+
+NVCVColorConversionCode Bt601Code(int direction)
+{
+    return static_cast<NVCVColorConversionCode>(NVCV_COLOR_RGB2YCbCr_BT601_LIMITED + direction);
+}
+
+nvcv::Tensor Bt601Tensor(const char *layout, int channels, int width, int height, int samples = 1,
+                         nvcv::DataType dtype = nvcv::TYPE_U8)
+{
+    nvcv::TensorLayout   tensorLayout{layout};
+    std::vector<int64_t> dimensions;
+    for (int axis = 0; axis < tensorLayout.rank(); ++axis)
+    {
+        char label = tensorLayout[axis];
+        dimensions.push_back(label == 'C' ? channels : label == 'W' ? width : label == 'H' ? height : samples);
+    }
+    return nvcv::Tensor(nvcv::TensorShape(dimensions.data(), dimensions.size(), tensorLayout), dtype);
+}
+
+std::vector<uint8_t> Bt601Input(int width, int height, int channels, bool exhaustiveGray = false)
+{
+    std::vector<uint8_t> input(width * height * channels);
+    uint32_t             state = 0x719ab4;
+    for (size_t index = 0; index < input.size(); ++index)
+    {
+        state        = state * 1664525u + 1013904223u;
+        input[index] = channels == 1 ? index % 256 : state >> 24;
+    }
+    const std::array<std::array<uint8_t, 3>, 12> colors{
+        {{0, 0, 0},
+         {255, 255, 255},
+         {255, 0, 0},
+         {0, 255, 0},
+         {0, 0, 255},
+         {0, 255, 255},
+         {255, 0, 255},
+         {255, 255, 0},
+         {0, 32, 36},
+         {22, 35, 91},
+         {16, 128, 128},
+         {235, 128, 128}}
+    };
+    if (channels == 3)
+        for (size_t pixel = 0; pixel < std::min(colors.size(), input.size() / 3); ++pixel)
+            std::copy(colors[pixel].begin(), colors[pixel].end(), input.begin() + pixel * 3);
+    if (exhaustiveGray)
+        for (size_t pixel = 0; pixel < input.size() / 3; ++pixel) input[pixel * 3] = pixel % 256;
+    return input;
+}
+
+void Bt601UploadTensor(nvcv::Tensor &tensor, const std::vector<uint8_t> &input, int width, int height, int channels,
+                       int samples, bool planar)
+{
+    auto data   = tensor.exportData<nvcv::TensorDataStridedCuda>();
+    auto access = nvcv::TensorDataAccessStridedImagePlanar::Create(*data);
+    for (int sample = 0; sample < samples; ++sample)
+    {
+        if (planar)
+            test::planar::UploadPlanarSample(*access, sample,
+                                             test::planar::DeinterleaveToPlanes(input, width, height, channels, 1),
+                                             width, height, channels, 1);
+        else
+            test::planar::UploadInterleavedSample(*access, sample, input, width, height, width * channels);
+    }
+}
+
+void Bt601CheckTensor(nvcv::Tensor &tensor, const std::vector<uint8_t> &expected, int width, int height, int channels,
+                      int samples, bool planar)
+{
+    auto data   = tensor.exportData<nvcv::TensorDataStridedCuda>();
+    auto access = nvcv::TensorDataAccessStridedImagePlanar::Create(*data);
+    for (int sample = 0; sample < samples; ++sample)
+    {
+        auto actual = planar
+                        ? test::planar::InterleaveFromPlanes(
+                            test::planar::DownloadPlanarSample(*access, sample, width, height, channels, 1), width,
+                            height, channels, 1)
+                        : test::planar::DownloadInterleavedSample(*access, sample, width, height, width * channels);
+        EXPECT_EQ(expected, actual);
+    }
+}
+
+nvcv::ImageFormat Bt601Format(int direction, bool output, bool planar)
+{
+    if ((!output && direction == 4) || (output && direction == 5))
+        return nvcv::FMT_Y8_ER;
+    if ((!output && direction == 0) || (output && direction == 2))
+        return planar ? nvcv::FMT_RGB8p : nvcv::FMT_RGB8;
+    if ((!output && direction == 1) || (output && direction == 3))
+        return planar ? nvcv::FMT_BGR8p : nvcv::FMT_BGR8;
+    return planar ? nvcv::FMT_YUV8p : nvcv::FMT_YUV8;
+}
+
+void Bt601ImageTransfer(nvcv::Image &image, std::vector<uint8_t> &values, bool upload)
+{
+    auto data  = image.exportData<nvcv::ImageDataStridedCuda>();
+    int  width = image.size().w, height = image.size().h, channels = image.format().numChannels();
+    bool planar   = data->numPlanes() > 1;
+    auto buffer   = planar ? test::planar::DeinterleaveToPlanes(values, width, height, channels, 1) : values;
+    int  rowBytes = width * (planar ? 1 : channels);
+    for (int plane = 0; plane < data->numPlanes(); ++plane)
+    {
+        auto        host   = buffer.data() + plane * width * height;
+        const auto &device = data->plane(plane);
+        if (upload)
+            ASSERT_EQ(cudaSuccess, cudaMemcpy2D(device.basePtr, device.rowStride, host, rowBytes, rowBytes, height,
+                                                cudaMemcpyHostToDevice));
+        else
+            ASSERT_EQ(cudaSuccess, cudaMemcpy2D(host, rowBytes, device.basePtr, device.rowStride, rowBytes, height,
+                                                cudaMemcpyDeviceToHost));
+    }
+    if (!upload)
+        values = planar ? test::planar::InterleaveFromPlanes(buffer, width, height, channels, 1) : buffer;
+}
+
+} // namespace
+
+TEST(OpCvtColorBt601Limited, conversion_enum_compatibility)
+{
+    EXPECT_EQ(NVCV_COLOR_RGB2YCbCr_BT601_LIMITED, 154);
+    EXPECT_EQ(NVCV_COLOR_BGR2YCbCr_BT601_LIMITED, 155);
+    EXPECT_EQ(NVCV_COLOR_YCbCr2RGB_BT601_LIMITED, 156);
+    EXPECT_EQ(NVCV_COLOR_YCbCr2BGR_BT601_LIMITED, 157);
+    EXPECT_EQ(NVCV_COLOR_GRAY2YCbCr_BT601_LIMITED, 158);
+    EXPECT_EQ(NVCV_COLOR_YCbCr2GRAY_BT601_LIMITED, 159);
+    EXPECT_EQ(NVCV_COLORCVT_MAX, 160);
+}
+
+TEST(OpCvtColorBt601Limited, tensor_independent_oracle_all_directions_and_layouts)
+{
+    cvcuda::CvtColor operation;
+    for (int direction = 0; direction < 6; ++direction)
+        for (const char *layout : {"HWC", "NHWC", "CHW", "NCHW"})
+            for (auto size : {
+                     nvcv::Size2D{  1,   1},
+                     nvcv::Size2D{  1, 256},
+                     nvcv::Size2D{ 17,  19},
+                     nvcv::Size2D{ 33,   5},
+                     nvcv::Size2D{127, 517},
+                     nvcv::Size2D{128, 513},
+                     nvcv::Size2D{129, 513}
+            })
+            {
+                SCOPED_TRACE(::testing::Message() << direction << ' ' << layout << ' ' << size.w << 'x' << size.h);
+                int  samples       = layout[0] == 'N' ? 3 : 1;
+                bool planar        = layout[0] == 'C' || layout[1] == 'C';
+                int  inputChannels = direction == 4 ? 1 : 3, outputChannels = direction == 5 ? 1 : 3;
+                auto input  = Bt601Tensor(layout, inputChannels, size.w, size.h, samples);
+                auto output = Bt601Tensor(layout, outputChannels, size.w, size.h, samples);
+                auto values = Bt601Input(size.w, size.h, inputChannels, direction == 5);
+                Bt601UploadTensor(input, values, size.w, size.h, inputChannels, samples, planar);
+                ASSERT_NO_THROW(operation(nullptr, input, output, Bt601Code(direction)));
+                ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
+                Bt601CheckTensor(output, bt601reference::Image(values, direction), size.w, size.h, outputChannels,
+                                 samples, planar);
+            }
+}
+
+TEST(OpCvtColorBt601Limited, varshape_independent_oracle_ragged_and_planar)
+{
+    cvcuda::CvtColor operation;
+    for (int direction = 0; direction < 6; ++direction)
+        for (bool planar : {false, true})
+        {
+            SCOPED_TRACE(::testing::Message() << direction << ' ' << planar);
+            nvcv::ImageBatchVarShape          input(7), output(7);
+            std::vector<std::vector<uint8_t>> expected;
+            for (auto size : {
+                     nvcv::Size2D{  1,   1},
+                     nvcv::Size2D{  1, 256},
+                     nvcv::Size2D{ 17,  19},
+                     nvcv::Size2D{ 33,   5},
+                     nvcv::Size2D{127, 517},
+                     nvcv::Size2D{128, 513},
+                     nvcv::Size2D{129, 513}
+            })
+            {
+                nvcv::Image source(size, Bt601Format(direction, false, planar));
+                nvcv::Image destination(size, Bt601Format(direction, true, planar));
+                auto        values = Bt601Input(size.w, size.h, direction == 4 ? 1 : 3);
+                Bt601ImageTransfer(source, values, true);
+                expected.push_back(bt601reference::Image(values, direction));
+                input.pushBack(source);
+                output.pushBack(destination);
+            }
+            ASSERT_NO_THROW(operation(nullptr, input, output, Bt601Code(direction)));
+            ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
+            for (int sample = 0; sample < input.numImages(); ++sample)
+            {
+                auto                 destination = output[sample];
+                std::vector<uint8_t> actual(expected[sample].size());
+                Bt601ImageTransfer(destination, actual, false);
+                EXPECT_EQ(expected[sample], actual);
+            }
+        }
+}
+
+TEST(OpCvtColorBt601Limited, exhaustive_u8_rgb_and_ycbcr)
+{
+    constexpr int        width = 4096, height = 4096;
+    cvcuda::CvtColor     operation;
+    std::vector<uint8_t> values(width * height * 3);
+    for (int pixel = 0; pixel < width * height; ++pixel)
+    {
+        values[pixel * 3]     = pixel >> 16;
+        values[pixel * 3 + 1] = pixel >> 8;
+        values[pixel * 3 + 2] = pixel;
+    }
+    auto input  = Bt601Tensor("HWC", 3, width, height);
+    auto output = Bt601Tensor("HWC", 3, width, height);
+    Bt601UploadTensor(input, values, width, height, 3, 1, false);
+    for (int direction : {0, 1, 2, 3})
+    {
+        SCOPED_TRACE(direction);
+        ASSERT_NO_THROW(operation(nullptr, input, output, Bt601Code(direction)));
+        ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
+        Bt601CheckTensor(output, bt601reference::Image(values, direction), width, height, 3, 1, false);
+    }
+}
+
+TEST(OpCvtColorBt601Limited, tensor_negative_contract)
+{
+    cvcuda::CvtColor operation;
+    auto             invalid = [&](nvcv::Tensor &input, nvcv::Tensor &output, int direction)
+    {
+        EXPECT_EQ(NVCV_ERROR_INVALID_ARGUMENT,
+                  nvcv::ProtectCall([&] { operation(nullptr, input, output, Bt601Code(direction)); }));
+    };
+    for (int direction = 0; direction < 6; ++direction)
+    {
+        int  inputChannels = direction == 4 ? 1 : 3, outputChannels = direction == 5 ? 1 : 3;
+        auto input  = Bt601Tensor("NHWC", inputChannels, 17, 19, 2);
+        auto output = Bt601Tensor("NHWC", outputChannels, 17, 19, 2);
+        for (auto dtype : {nvcv::TYPE_S8, nvcv::TYPE_U16, nvcv::TYPE_S16, nvcv::TYPE_U32, nvcv::TYPE_S32,
+                           nvcv::TYPE_F16, nvcv::TYPE_F32, nvcv::TYPE_F64, nvcv::TYPE_3U8})
+        {
+            auto badInput  = Bt601Tensor("NHWC", inputChannels, 17, 19, 2, dtype);
+            auto badOutput = Bt601Tensor("NHWC", outputChannels, 17, 19, 2, dtype);
+            invalid(badInput, output, direction);
+            invalid(input, badOutput, direction);
+        }
+        for (int channels : {1, 2, 3, 4})
+        {
+            auto badInput  = Bt601Tensor("NHWC", channels, 17, 19, 2);
+            auto badOutput = Bt601Tensor("NHWC", channels, 17, 19, 2);
+            if (channels != inputChannels)
+                invalid(badInput, output, direction);
+            if (channels != outputChannels)
+                invalid(input, badOutput, direction);
+        }
+        auto badLayout = Bt601Tensor("NCHW", outputChannels, 17, 19, 2);
+        invalid(input, badLayout, direction);
+        for (auto size : {
+                 nvcv::Size2D{16, 19},
+                 nvcv::Size2D{17, 18}
+        })
+        {
+            auto badShape = Bt601Tensor("NHWC", outputChannels, size.w, size.h, 2);
+            invalid(input, badShape, direction);
+        }
+        auto badBatch = Bt601Tensor("NHWC", outputChannels, 17, 19, 1);
+        invalid(input, badBatch, direction);
+        for (const char *layout : {"HCW", "WHC", "HW"})
+        {
+            auto badInput  = Bt601Tensor(layout, inputChannels, 17, 19);
+            auto badOutput = Bt601Tensor(layout, outputChannels, 17, 19);
+            invalid(badInput, badOutput, direction);
+        }
+        auto largeInput  = Bt601Tensor("NHWC", inputChannels, 1, 1, 65536);
+        auto largeOutput = Bt601Tensor("NHWC", outputChannels, 1, 1, 65536);
+        invalid(largeInput, largeOutput, direction);
+        if (direction < 4)
+            invalid(input, input, direction);
+    }
+}
+
+TEST(OpCvtColorBt601Limited, tensor_rejects_overflowing_storage_extent)
+{
+    cvcuda::CvtColor operation;
+    auto             input       = Bt601Tensor("HWC", 3, 2, 3);
+    auto             output      = Bt601Tensor("HWC", 3, 2, 3);
+    auto             overflowing = [](const nvcv::Tensor &owner)
+    {
+        auto data                      = owner.exportData<nvcv::TensorDataStridedCuda>()->cdata();
+        data.buffer.strided.strides[0] = std::numeric_limits<int64_t>::max();
+        return nvcv::TensorWrapData(nvcv::TensorDataStridedCuda{data});
+    };
+    auto badInput  = overflowing(input);
+    auto badOutput = overflowing(output);
+    EXPECT_EQ(NVCV_ERROR_INVALID_ARGUMENT,
+              nvcv::ProtectCall([&] { operation(nullptr, badInput, output, Bt601Code(0)); }));
+    EXPECT_EQ(NVCV_ERROR_INVALID_ARGUMENT,
+              nvcv::ProtectCall([&] { operation(nullptr, input, badOutput, Bt601Code(0)); }));
+    ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
+}
+
+TEST(OpCvtColorBt601Limited, varshape_negative_contract)
+{
+    cvcuda::CvtColor operation;
+    for (int direction = 0; direction < 6; ++direction)
+    {
+        auto                     source      = nvcv::Image({17, 19}, Bt601Format(direction, false, false));
+        auto                     destination = nvcv::Image({17, 19}, Bt601Format(direction, true, false));
+        nvcv::ImageBatchVarShape input(2), output(2);
+        input.pushBack(source);
+        output.pushBack(destination);
+        auto invalid = [&]
+        {
+            EXPECT_EQ(NVCV_ERROR_INVALID_ARGUMENT,
+                      nvcv::ProtectCall([&] { operation(nullptr, input, output, Bt601Code(direction)); }));
+        };
+        output.clear();
+        output.pushBack(nvcv::Image({16, 19}, destination.format()));
+        invalid();
+        output.clear();
+        output.pushBack(nvcv::Image({17, 19}, nvcv::FMT_RGBA8));
+        invalid();
+        output.clear();
+        invalid();
+        output.pushBack(destination);
+        output.pushBack(destination);
+        invalid();
+        output.clear();
+        output.pushBack(destination);
+        input.pushBack(nvcv::Image({17, 19}, nvcv::FMT_RGBA8));
+        output.pushBack(nvcv::Image({17, 19}, destination.format()));
+        invalid();
+        input.clear();
+        output.clear();
+        if (direction < 4)
+        {
+            input.pushBack(source);
+            output.pushBack(source);
+            invalid();
+        }
+    }
+}
+
+TEST(OpCvtColorBt601Limited, varshape_reject_range_dtype_subsampling_and_plane_mismatch)
+{
+    cvcuda::CvtColor operation;
+    for (int direction = 0; direction < 6; ++direction)
+    {
+        auto invalid = [&](nvcv::ImageFormat inputFormat, nvcv::ImageFormat outputFormat)
+        {
+            nvcv::ImageBatchVarShape input(1), output(1);
+            input.pushBack(nvcv::Image({16, 18}, inputFormat));
+            output.pushBack(nvcv::Image({16, 18}, outputFormat));
+            EXPECT_EQ(NVCV_ERROR_INVALID_ARGUMENT,
+                      nvcv::ProtectCall([&] { operation(nullptr, input, output, Bt601Code(direction)); }));
+        };
+        for (auto badFormat : {nvcv::FMT_YUV8p_ER, nvcv::FMT_NV12, nvcv::FMT_RGBA8, nvcv::FMT_RGBf32})
+        {
+            invalid(badFormat, Bt601Format(direction, true, false));
+            invalid(Bt601Format(direction, false, false), badFormat);
+        }
+        if (direction < 4)
+        {
+            invalid(Bt601Format(direction, false, true), Bt601Format(direction, true, false));
+            invalid(Bt601Format(direction, false, false), Bt601Format(direction, true, true));
+        }
+    }
+}
+
+TEST(OpCvtColorBt601Limited, varshape_shared_read_storage_and_duplicate_writes)
+{
+    cvcuda::CvtColor operation;
+    nvcv::Image      source({17, 19}, nvcv::FMT_RGB8);
+    auto             values = Bt601Input(17, 19, 3);
+    Bt601ImageTransfer(source, values, true);
+    nvcv::ImageBatchVarShape input(2), output(2);
+    input.pushBack(source);
+    input.pushBack(source);
+    nvcv::Image destination({17, 19}, nvcv::FMT_YUV8);
+    output.pushBack(destination);
+    output.pushBack(nvcv::Image({17, 19}, nvcv::FMT_YUV8));
+    ASSERT_NO_THROW(operation(nullptr, input, output, Bt601Code(0)));
+    ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
+    for (auto image : output)
+    {
+        std::vector<uint8_t> actual(values.size());
+        Bt601ImageTransfer(image, actual, false);
+        EXPECT_EQ(bt601reference::Image(values, 0), actual);
+    }
+    output.clear();
+    output.pushBack(destination);
+    output.pushBack(destination);
+    EXPECT_EQ(NVCV_ERROR_INVALID_ARGUMENT, nvcv::ProtectCall([&] { operation(nullptr, input, output, Bt601Code(0)); }));
+}

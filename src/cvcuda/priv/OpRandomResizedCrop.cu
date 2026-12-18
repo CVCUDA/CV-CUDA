@@ -165,6 +165,23 @@ inline CropParams CarveCropParams(std::byte *storage)
     return {reinterpret_cast<SampleCrop *>(storage)};
 }
 
+// libstdc++'s std::uniform_real_distribution<double>(a, b)(mt19937&), draw for draw and bit for bit:
+// generate_canonical<double, 53> takes two 32-bit draws, low word first, and clamps a sum that rounds
+// up to 1.0 just below it. libstdc++ derives the draw count from std::log(2.0L) at run time; GCC folds
+// that, but Clang emits two x87 logl calls per draw, which made 256-sample submits ~80 us slower.
+inline double UniformReal(std::mt19937 &generator, double a, double b) // NOSONAR: crop augmentation only.
+{
+    static_assert(std::mt19937::min() == 0 && std::mt19937::max() == 0xFFFFFFFFu); // NOSONAR: crop augmentation only.
+    double sum = static_cast<double>(generator());
+    sum += static_cast<double>(generator()) * 4294967296.0;
+    double canonical = sum / 18446744073709551616.0;
+    if (canonical >= 1.0)
+    {
+        canonical = std::nextafter(1.0, 0.0);
+    }
+    return canonical * (b - a) + a;
+}
+
 // Draws one crop window, following torchvision's RandomResizedCrop.get_params: up to ten attempts at
 // a (scale, log-ratio) pair that fits inside the image, then a deterministic central-crop fallback.
 //
@@ -172,24 +189,22 @@ inline CropParams CarveCropParams(std::byte *storage)
 // seed the output pixels are a function of which distributions are constructed, where they are
 // constructed, and the order of the draws -- two per attempt, plus two more on the attempt that
 // succeeds.  Any restructuring that changes that sequence changes the operator's output.
-inline void GetCropParams(std::mt19937 &generator, double minScale, double maxScale, double minRatio, double maxRatio,
-                          int input_rows, int input_cols, int *top_indices, int *left_indices, int *crop_rows,
-                          int *crop_cols)
+inline void GetCropParams(std::mt19937 &generator, double minScale, double maxScale, // NOSONAR: crop augmentation only.
+                          double minRatio, double maxRatio, int input_rows, int input_cols, int *top_indices,
+                          int *left_indices, int *crop_rows, int *crop_cols)
 {
-    int                                    rows          = input_rows;
-    int                                    cols          = input_cols;
-    double                                 area          = rows * cols;
-    const double                           log_min_ratio = std::log(minRatio);
-    const double                           log_max_ratio = std::log(maxRatio);
-    std::uniform_real_distribution<double> scale_dist(minScale, maxScale);
-    std::uniform_real_distribution<double> ratio_dist(log_min_ratio, log_max_ratio);
-    bool                                   got_params = false;
+    int          rows          = input_rows;
+    int          cols          = input_cols;
+    double       area          = rows * cols;
+    const double log_min_ratio = std::log(minRatio);
+    const double log_max_ratio = std::log(maxRatio);
+    bool         got_params    = false;
     for (int i = 0; i < 10; ++i)
     {
         if (got_params)
             return;
-        int    target_area  = area * scale_dist(generator);
-        double aspect_ratio = std::exp(ratio_dist(generator));
+        int    target_area  = area * UniformReal(generator, minScale, maxScale);
+        double aspect_ratio = std::exp(UniformReal(generator, log_min_ratio, log_max_ratio));
 
         *crop_cols = int(std::round(std::sqrt(target_area * aspect_ratio)));
         *crop_rows = int(std::round(std::sqrt(target_area / aspect_ratio)));
@@ -415,8 +430,9 @@ __global__ void ResizeLinearPacked(const SrcWrapper src, DstWrapper dst, const G
     }
 }
 
-template<class Geometry, class SrcWrapper, class DstWrapper>
-__global__ void ResizeNearest(const SrcWrapper src, DstWrapper dst, const Geometry geom, const CropParams params)
+template<bool Planar, class Geometry, class SrcWrapper, class DstWrapper, class... Channels>
+__global__ void ResizeNearest(const SrcWrapper src, DstWrapper dst, const Geometry geom, const CropParams params,
+                              Channels... channels)
 {
     const int dst_x     = blockIdx.x * blockDim.x + threadIdx.x;
     const int dst_y     = blockIdx.y * blockDim.y + threadIdx.y;
@@ -433,12 +449,25 @@ __global__ void ResizeNearest(const SrcWrapper src, DstWrapper dst, const Geomet
         const int sx = cuda::min(__float2int_rd((dst_x + 0.5f) * crop.scaleX) + crop.left, srcSize.x - 1);
         const int sy = cuda::min(__float2int_rd((dst_y + 0.5f) * crop.scaleY) + crop.top, srcSize.y - 1);
 
-        *dst.ptr(batch_idx, dst_y, dst_x) = *src.ptr(batch_idx, sy, sx);
+        if constexpr (Planar)
+        {
+            static_assert(sizeof...(channels) == 1);
+            for (int plane = 0; plane < (channels + ...); ++plane)
+            {
+                *dst.ptr(batch_idx, plane, dst_y, dst_x) = *src.ptr(batch_idx, plane, sy, sx);
+            }
+        }
+        else
+        {
+            static_assert(sizeof...(channels) == 0);
+            *dst.ptr(batch_idx, dst_y, dst_x) = *src.ptr(batch_idx, sy, sx);
+        }
     }
 }
 
-template<class Geometry, class SrcWrapper, class DstWrapper, typename T = typename DstWrapper::ValueType>
-__global__ void ResizeCubic(const SrcWrapper src, DstWrapper dst, const Geometry geom, const CropParams params)
+template<bool Planar, class Geometry, class SrcWrapper, class DstWrapper, class... Channels>
+__global__ void ResizeCubic(const SrcWrapper src, DstWrapper dst, const Geometry geom, const CropParams params,
+                            Channels... channels)
 {
     const int dst_x     = blockIdx.x * blockDim.x + threadIdx.x;
     const int dst_y     = blockIdx.y * blockDim.y + threadIdx.y;
@@ -452,6 +481,7 @@ __global__ void ResizeCubic(const SrcWrapper src, DstWrapper dst, const Geometry
 
         const SampleCrop crop = params[batch_idx];
 
+        using T         = typename DstWrapper::ValueType;
         using work_type = cuda::ConvertBaseTypeTo<float, T>;
 
         float     cY[4];
@@ -460,12 +490,9 @@ __global__ void ResizeCubic(const SrcWrapper src, DstWrapper dst, const Geometry
         float     cX[4];
         const int sx = CubicSourceTaps(dst_x, crop.scaleX, crop.left, cX);
 
-        work_type accum = cuda::SetAll<work_type>(0);
-
-        if constexpr (USE_NIX<T>)
+        if constexpr (Planar)
         {
-            // 8-bit taps are cheap enough that the 16 full address computations dominate; hoisting
-            // one row pointer per tap row trades them for 4.  Same weights, same accumulation order.
+            static_assert(sizeof...(channels) == 1);
             int csy[4];
             int csx[4];
 #pragma unroll
@@ -475,33 +502,69 @@ __global__ void ResizeCubic(const SrcWrapper src, DstWrapper dst, const Geometry
                 csx[k] = cuda::clamp(sx + k - 1, 0, srcSize.x - 1);
             }
 
-#pragma unroll
-            for (int ky = 0; ky < 4; ++ky)
+            for (int plane = 0; plane < (channels + ...); ++plane)
             {
-                const T *srcRow = src.ptr(batch_idx, csy[ky], 0);
+                work_type accum = cuda::SetAll<work_type>(0);
+
 #pragma unroll
-                for (int kx = 0; kx < 4; ++kx)
+                for (int ky = 0; ky < 4; ++ky)
                 {
-                    accum += cY[ky] * cX[kx] * srcRow[csx[kx]];
+#pragma unroll
+                    for (int kx = 0; kx < 4; ++kx)
+                    {
+                        accum += cY[ky] * cX[kx] * *src.ptr(batch_idx, plane, csy[ky], csx[kx]);
+                    }
                 }
+
+                *dst.ptr(batch_idx, plane, dst_y, dst_x) = cuda::SaturateCast<T>(accum);
             }
         }
         else
         {
-#pragma unroll
-            for (int ky = 0; ky < 4; ++ky)
+            static_assert(sizeof...(channels) == 0);
+            work_type accum = cuda::SetAll<work_type>(0);
+
+            if constexpr (USE_NIX<T>)
             {
-                int csy = cuda::clamp(sy + ky - 1, 0, srcSize.y - 1);
+                // 8-bit taps are cheap enough that the 16 full address computations dominate; hoisting
+                // one row pointer per tap row trades them for 4.  Same weights, same accumulation order.
+                int csy[4];
+                int csx[4];
 #pragma unroll
-                for (int kx = 0; kx < 4; ++kx)
+                for (int k = 0; k < 4; ++k)
                 {
-                    int csx = cuda::clamp(sx + kx - 1, 0, srcSize.x - 1);
-                    accum += cY[ky] * cX[kx] * *src.ptr(batch_idx, csy, csx);
+                    csy[k] = cuda::clamp(sy + k - 1, 0, srcSize.y - 1);
+                    csx[k] = cuda::clamp(sx + k - 1, 0, srcSize.x - 1);
+                }
+
+#pragma unroll
+                for (int ky = 0; ky < 4; ++ky)
+                {
+                    const T *srcRow = src.ptr(batch_idx, csy[ky], 0);
+#pragma unroll
+                    for (int kx = 0; kx < 4; ++kx)
+                    {
+                        accum += cY[ky] * cX[kx] * srcRow[csx[kx]];
+                    }
                 }
             }
-        }
+            else
+            {
+#pragma unroll
+                for (int ky = 0; ky < 4; ++ky)
+                {
+                    int csy = cuda::clamp(sy + ky - 1, 0, srcSize.y - 1);
+#pragma unroll
+                    for (int kx = 0; kx < 4; ++kx)
+                    {
+                        int csx = cuda::clamp(sx + kx - 1, 0, srcSize.x - 1);
+                        accum += cY[ky] * cX[kx] * *src.ptr(batch_idx, csy, csx);
+                    }
+                }
+            }
 
-        *dst.ptr(batch_idx, dst_y, dst_x) = cuda::SaturateCast<T>(accum);
+            *dst.ptr(batch_idx, dst_y, dst_x) = cuda::SaturateCast<T>(accum);
+        }
     }
 }
 
@@ -629,86 +692,6 @@ __global__ void ResizeLinearPlanarStrided(const SrcWrapper src, DstWrapper dst, 
     }
 }
 
-template<class Geometry, class SrcWrapper, class DstWrapper>
-__global__ void ResizeNearestPlanar(const SrcWrapper src, DstWrapper dst, const Geometry geom, const CropParams params,
-                                    int channels)
-{
-    const int dst_x     = blockIdx.x * blockDim.x + threadIdx.x;
-    const int dst_y     = blockIdx.y * blockDim.y + threadIdx.y;
-    const int batch_idx = blockIdx.z;
-
-    const int2 dstSize = geom.dstSize(dst, batch_idx);
-
-    if ((dst_x < dstSize.x) && (dst_y < dstSize.y))
-    {
-        const int2 srcSize = geom.srcSize(src, batch_idx);
-
-        const SampleCrop crop = params[batch_idx];
-
-        const int sx = cuda::min(__float2int_rd((dst_x + 0.5f) * crop.scaleX) + crop.left, srcSize.x - 1);
-        const int sy = cuda::min(__float2int_rd((dst_y + 0.5f) * crop.scaleY) + crop.top, srcSize.y - 1);
-
-        for (int plane = 0; plane < channels; ++plane)
-        {
-            *dst.ptr(batch_idx, plane, dst_y, dst_x) = *src.ptr(batch_idx, plane, sy, sx);
-        }
-    }
-}
-
-template<class Geometry, class SrcWrapper, class DstWrapper, typename T = typename DstWrapper::ValueType>
-__global__ void ResizeCubicPlanar(const SrcWrapper src, DstWrapper dst, const Geometry geom, const CropParams params,
-                                  int channels)
-{
-    const int dst_x     = blockIdx.x * blockDim.x + threadIdx.x;
-    const int dst_y     = blockIdx.y * blockDim.y + threadIdx.y;
-    const int batch_idx = blockIdx.z;
-
-    const int2 dstSize = geom.dstSize(dst, batch_idx);
-
-    if ((dst_x < dstSize.x) & (dst_y < dstSize.y))
-    {
-        const int2 srcSize = geom.srcSize(src, batch_idx);
-
-        const SampleCrop crop = params[batch_idx];
-
-        using work_type = cuda::ConvertBaseTypeTo<float, T>;
-
-        float     cY[4];
-        const int sy = CubicSourceTaps(dst_y, crop.scaleY, crop.top, cY);
-
-        float     cX[4];
-        const int sx = CubicSourceTaps(dst_x, crop.scaleX, crop.left, cX);
-
-        // The tap positions do not depend on the plane, so the clamps are solved once for all of
-        // them.
-        int csy[4];
-        int csx[4];
-#pragma unroll
-        for (int k = 0; k < 4; ++k)
-        {
-            csy[k] = cuda::clamp(sy + k - 1, 0, srcSize.y - 1);
-            csx[k] = cuda::clamp(sx + k - 1, 0, srcSize.x - 1);
-        }
-
-        for (int plane = 0; plane < channels; ++plane)
-        {
-            work_type accum = cuda::SetAll<work_type>(0);
-
-#pragma unroll
-            for (int ky = 0; ky < 4; ++ky)
-            {
-#pragma unroll
-                for (int kx = 0; kx < 4; ++kx)
-                {
-                    accum += cY[ky] * cX[kx] * *src.ptr(batch_idx, plane, csy[ky], csx[kx]);
-                }
-            }
-
-            *dst.ptr(batch_idx, plane, dst_y, dst_x) = cuda::SaturateCast<T>(accum);
-        }
-    }
-}
-
 // Launchers -----------------------------------------------------------------------------------------
 
 template<class Geometry, class SrcWrapper, class DstWrapper, typename T = typename DstWrapper::ValueType>
@@ -735,11 +718,11 @@ void LaunchResize(cudaStream_t stream, const SrcWrapper &src, const DstWrapper &
     }
     else if (interpolation == NVCV_INTERP_NEAREST)
     {
-        ResizeNearest<<<grid, block, 0, stream>>>(src, dst, geom, params);
+        ResizeNearest<false><<<grid, block, 0, stream>>>(src, dst, geom, params);
     }
     else
     {
-        ResizeCubic<<<grid, block, 0, stream>>>(src, dst, geom, params);
+        ResizeCubic<false><<<grid, block, 0, stream>>>(src, dst, geom, params);
     }
 }
 
@@ -769,11 +752,11 @@ void LaunchResizePlanar(cudaStream_t stream, const SrcWrapper &src, const DstWra
     }
     else if (interpolation == NVCV_INTERP_NEAREST)
     {
-        ResizeNearestPlanar<<<grid, block, 0, stream>>>(src, dst, geom, params, channels);
+        ResizeNearest<true><<<grid, block, 0, stream>>>(src, dst, geom, params, channels);
     }
     else
     {
-        ResizeCubicPlanar<<<grid, block, 0, stream>>>(src, dst, geom, params, channels);
+        ResizeCubic<true><<<grid, block, 0, stream>>>(src, dst, geom, params, channels);
     }
 }
 
@@ -909,7 +892,8 @@ RandomResizedCrop::CropState::CropState(int32_t maxBatchSize, uint32_t seed)
         }
     }
 
-    generator = (seed == 0) ? std::mt19937(std::random_device{}()) : std::mt19937(seed);
+    generator = (seed == 0) ? std::mt19937(std::random_device{}()) // NOSONAR: crop augmentation only.
+                            : std::mt19937(seed);                  // NOSONAR: crop augmentation only.
 }
 
 RandomResizedCrop::CropState::~CropState()
@@ -1142,12 +1126,6 @@ void RandomResizedCrop::operator()(cudaStream_t stream, const nvcv::ImageBatchVa
 
     for (int i = 0; i < batch; ++i)
     {
-        // Unreachable: uniqueFormat() above already pins every image to `channels`.  Kept because it
-        // is the legacy rejection, and it costs one host compare per image.
-        if (channels != nvcv::ImageFormat(inData.hostFormatList()[i]).numChannels())
-        {
-            throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT, "Invalid Input");
-        }
         const nvcv::Size2D srcSize = inHandles.size(i);
         const nvcv::Size2D dstSize = outHandles.size(i);
 

@@ -26,7 +26,12 @@ if(WARNINGS_AS_ERRORS)
 endif()
 
 # Match warning setup with GVS
-set(C_WARNING_FLAGS "-Wall -Wno-unknown-pragmas -Wpointer-arith -Wmissing-declarations -Wredundant-decls -Wmultichar -Wno-unused-local-typedefs -Wunused")
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    # clang has no -Wredundant-decls, and spells the typedef warning in the singular.
+    set(C_WARNING_FLAGS "-Wall -Wno-unknown-pragmas -Wpointer-arith -Wmissing-declarations -Wmultichar -Wno-unused-local-typedef -Wunused")
+else()
+    set(C_WARNING_FLAGS "-Wall -Wno-unknown-pragmas -Wpointer-arith -Wmissing-declarations -Wredundant-decls -Wmultichar -Wno-unused-local-typedefs -Wunused")
+endif()
 
 # let the compiler help us marking virtual functions with override
 set(CXX_WARNING_FLAGS "-Wsuggest-override")
@@ -53,7 +58,83 @@ endif()
 include(CheckIPOSupported)
 check_ipo_supported(RESULT LTO_SUPPORTED)
 
-set(LTO_ENABLED ON)
+# The prebuilt LLVM on the manylinux builder images ships no LLVMgold.so, so ld.bfd cannot link
+# Clang's LTO bitcode. Its bundled ld.lld can, and without LTO the Python bindings' per-call
+# overhead is 10-25% higher than with the GCC-built wheels. check_ipo_supported() does not pass
+# linker flags to its test project, so probe the lld link directly.
+if(NOT LTO_SUPPORTED AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    # Resolve the tools through the compiler: the images' clang wrappers live outside the LLVM bin
+    # directory, so CMake's own search misses llvm-ar, which LTO needs for static archives.
+    foreach(tool ld.lld llvm-ar llvm-ranlib)
+        string(MAKE_C_IDENTIFIER "${tool}" _tool_var)
+        execute_process(
+            COMMAND "${CMAKE_CXX_COMPILER}" -print-prog-name=${tool}
+            OUTPUT_VARIABLE CVCUDA_CLANG_${_tool_var}
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            ERROR_QUIET)
+    endforeach()
+    set(_llvm_tools_found ON)
+    foreach(path "${CVCUDA_CLANG_ld_lld}" "${CVCUDA_CLANG_llvm_ar}" "${CVCUDA_CLANG_llvm_ranlib}")
+        if(NOT IS_ABSOLUTE "${path}" OR NOT EXISTS "${path}")
+            set(_llvm_tools_found OFF)
+        endif()
+    endforeach()
+    if(_llvm_tools_found)
+        set(_lld_lto_probe "${CMAKE_BINARY_DIR}/CMakeFiles/cvcuda_lld_lto_probe.cpp")
+        file(WRITE "${_lld_lto_probe}" "int probe(int x) { return x + 1; }\nint main() { return probe(-1); }\n")
+        try_compile(CVCUDA_LLD_LTO_WORKS "${CMAKE_BINARY_DIR}/CMakeFiles/cvcuda_lld_lto_probe"
+            SOURCES "${_lld_lto_probe}"
+            COMPILE_DEFINITIONS -flto=thin
+            LINK_OPTIONS -fuse-ld=lld -flto=thin)
+        if(CVCUDA_LLD_LTO_WORKS)
+            foreach(kind EXE SHARED MODULE)
+                string(APPEND CMAKE_${kind}_LINKER_FLAGS " -fuse-ld=lld")
+            endforeach()
+            # CMake's Clang module baked the missing archiver into these rules at project().
+            foreach(lang C CXX)
+                if(NOT CMAKE_${lang}_COMPILER_AR OR NOT CMAKE_${lang}_COMPILER_RANLIB)
+                    set(CMAKE_${lang}_ARCHIVE_CREATE_IPO "\"${CVCUDA_CLANG_llvm_ar}\" cr <TARGET> <LINK_FLAGS> <OBJECTS>")
+                    set(CMAKE_${lang}_ARCHIVE_APPEND_IPO "\"${CVCUDA_CLANG_llvm_ar}\" r <TARGET> <LINK_FLAGS> <OBJECTS>")
+                    set(CMAKE_${lang}_ARCHIVE_FINISH_IPO "\"${CVCUDA_CLANG_llvm_ranlib}\" <TARGET>")
+                endif()
+            endforeach()
+            set(LTO_SUPPORTED ON)
+            message(STATUS "LTO: linking with ${CVCUDA_CLANG_ld_lld}, the default linker cannot load Clang's LTO plugin")
+        endif()
+    endif()
+endif()
+
+if(LTO_SUPPORTED)
+    set(LTO_ENABLED ON)
+else()
+    set(LTO_ENABLED OFF)
+endif()
+
+# LLVM 14 sizes the ThinLTO backend pool from the physical-core count, which it can only read on
+# x86 Linux. On aarch64 that falls back to a single thread, so every LTO link ran 10-20x slower than
+# on x86 and the ARM builds took ~3.5x longer than with GCC. "all" uses every hardware thread.
+if(LTO_SUPPORTED AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    foreach(lang C CXX)
+        list(APPEND CMAKE_${lang}_LINK_OPTIONS_IPO -flto-jobs=all)
+    endforeach()
+endif()
+
+# Set IPO globally so every target — including tests that link src/'s static
+# archives — participates in the same LTO build graph.  Previously this was
+# set only in src/CMakeLists.txt; with Clang that scope bug causes a link
+# failure because Clang emits pure bitcode (-flto=thin), not fat objects, so
+# a non-LTO consumer link sees only bitcode archive members and ld.bfd rejects
+# them.  GCC fat objects masked the same scoping bug silently.  Enabling IPO
+# globally is the correct fix regardless of compiler. Under Clang,
+# tests/CMakeLists.txt compiles the test sources natively again and keeps only
+# their links LTO-capable, so ccache still covers the tests' code generation.
+# The nvcv_util_symver -fno-lto gcc<10 carve-out (src/nvcv/util/CMakeLists.txt)
+# is preserved: its guard condition (GNU AND < 10) cannot be triggered by any
+# supported CI image, and the interface-level -fno-lto on that INTERFACE library
+# is narrower than any directory-level setting.
+if(LTO_ENABLED)
+    set(CMAKE_INTERPROCEDURAL_OPTIMIZATION on)
+endif()
 
 if(ENABLE_SANITIZER)
     set(COMPILER_SANITIZER_FLAGS
@@ -62,11 +143,28 @@ if(ENABLE_SANITIZER)
         -fsanitize=leak
         -fsanitize=undefined
         -fno-sanitize-recover=all
-        # not properly supported, see https://gcc.gnu.org/bugzilla/show_bug.cgi?id=64234
-        #-static-libasan
-        -static-liblsan
-        -static-libubsan
         -DENABLE_SANITIZER)
+
+    # -static-libasan/-static-liblsan/-static-libubsan are GCC-only link flags.
+    # Clang does not recognize them ("error: unknown argument '-static-liblsan';
+    # did you mean '-static-libsan'?") and already links its sanitizer runtimes
+    # statically by default, so they are neither accepted nor needed under Clang.
+    # Keep them for GCC, where they avoid a runtime dependency on the libasan6 /
+    # libubsan1 shared libraries (see cmake/InstallNVCVLib.cmake).
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        list(APPEND COMPILER_SANITIZER_FLAGS
+            # not properly supported, see https://gcc.gnu.org/bugzilla/show_bug.cgi?id=64234
+            #-static-libasan
+            -static-liblsan
+            -static-libubsan)
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        # Clang's -fsanitize=undefined also enables the enum check, which GCC's does not have.
+        # The C API takes enums from callers as plain integers and validates them at runtime,
+        # and the tests pass out-of-range values on purpose, so that check would flag the
+        # validation itself. Keep UBSan coverage equal to the GCC sanitize build.
+        list(APPEND COMPILER_SANITIZER_FLAGS -fno-sanitize=enum)
+    endif()
+
     string(REPLACE ";" " " COMPILER_SANITIZER_FLAGS "${COMPILER_SANITIZER_FLAGS}" )
 
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${COMPILER_SANITIZER_FLAGS}")

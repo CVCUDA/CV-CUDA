@@ -24,5 +24,5 @@ fi
 imgfmt_header=$1
 shift
 
-sed -n 's@^#define NVCV_IMAGE_FORMAT_\([0-9][^ ]\+\) NVCV_DETAIL.*@DEF_NUM(\1)@gp' $imgfmt_header
-sed -n 's@^#define NVCV_IMAGE_FORMAT_\([^0-9][^ ]\+\) NVCV_DETAIL.*@DEF(\1)@gp' $imgfmt_header
+sed -n 's@^#define[[:space:]]\+NVCV_IMAGE_FORMAT_\([0-9][[:alnum:]_]*\)[[:space:]]\+NVCV_DETAIL.*@DEF_NUM(\1)@gp' "$imgfmt_header"
+sed -n 's@^#define[[:space:]]\+NVCV_IMAGE_FORMAT_\([[:alpha:]_][[:alnum:]_]*\)[[:space:]]\+NVCV_DETAIL.*@DEF(\1)@gp' "$imgfmt_header"

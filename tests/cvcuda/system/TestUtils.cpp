@@ -93,8 +93,7 @@ void generateRandVec( // NOSONAR: std::span is C++20.
 MAKE_RAND_VEC(uint8_t);
 MAKE_RAND_VEC(uint16_t);
 MAKE_RAND_VEC(int32_t);
-MAKE_RAND_VEC(float);
-MAKE_RAND_VEC(double);
+// float and double are explicit specializations above; they need no explicit instantiation.
 
 #undef MAKE_RAND_VEC
 
@@ -237,12 +236,23 @@ void generateRandHSV(T *dst, size_t size, RandEng &eng, double minHueMult, doubl
     std::uniform_real_distribution randHue(minHue, maxHue);
     std::uniform_real_distribution randSV(0.0, 1.0);
 
+    // Hue can be generated outside its range on purpose (see above). Converting such a negative
+    // or oversized value straight to an unsigned integer type is undefined; truncate to int64_t
+    // first, whose conversion to T wraps modulo 2^N -- the values these tests always received.
+    auto toT = [](double v) -> T
+    {
+        if constexpr (std::is_floating_point_v<T>)
+            return static_cast<T>(v);
+        else
+            return static_cast<T>(static_cast<int64_t>(v));
+    };
+
     for (size_t i = 0; i < size; i += 3)
     {
         // clang-format off
-        *dst++ = static_cast<T>(randHue(eng) * scale + round);
-        *dst++ = static_cast<T>(randSV (eng) * max   + round);
-        *dst++ = static_cast<T>(randSV (eng) * max   + round);
+        *dst++ = toT(randHue(eng) * scale + round);
+        *dst++ = toT(randSV (eng) * max   + round);
+        *dst++ = toT(randSV (eng) * max   + round);
         // clang-format on
     }
 }

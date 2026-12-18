@@ -30,6 +30,7 @@ from python_bench_utils import (  # noqa: E402
     create_image_batch_varshape,
     create_stream_cache,
     get_format_from_dtype,
+    get_num_channels,
     run_benchmark,
 )
 
@@ -47,6 +48,15 @@ def clahe(state):
     tiles_x = state.get_int64("tilesX")
     tiles_y = state.get_int64("tilesY")
     clip10 = state.get_int64("clip10")
+    try:
+        color_mode = state.get_string("colorMode")
+    except (KeyError, RuntimeError):
+        color_mode = "LUMA"
+    if color_mode not in ("LUMA", "CHANNELS"):
+        state.skip("CLAHE colorMode must be LUMA or CHANNELS")
+        return None
+    luma_only = color_mode == "LUMA"
+    channels = get_num_channels(dtype_str)
     device_id = state.get_device()
 
     clip_limit = clip10 / 10.0
@@ -71,28 +81,28 @@ def clahe(state):
 
     if is_fake_planar:
         src = create_tensor(
-            (N, 1, H, W),
+            (N, channels, H, W),
             cvcuda.Type.U8,
             device_id,
             layout="NCHW",
             fill_mode="lcg",
         )
         inter_src = create_tensor(
-            (N, H, W, 1),
+            (N, H, W, channels),
             cvcuda.Type.U8,
             device_id,
             layout="NHWC",
             fill_mode=0,
         )
         inter_dst = create_tensor(
-            (N, H, W, 1),
+            (N, H, W, channels),
             cvcuda.Type.U8,
             device_id,
             layout="NHWC",
             fill_mode=0,
         )
         dst = create_tensor(
-            (N, 1, H, W),
+            (N, channels, H, W),
             cvcuda.Type.U8,
             device_id,
             layout="NCHW",
@@ -107,6 +117,7 @@ def clahe(state):
                 src=inter_src,
                 clip_limit=clip_limit,
                 tile_grid_size=tile_grid_size,
+                luma_only=luma_only,
                 stream=stream,
             )
             cvcuda.reformat_into(dst, inter_dst, stream=stream)
@@ -114,7 +125,7 @@ def clahe(state):
         return run_fake
 
     if input_kind == "Tensor":  # Tensor mode
-        shape = (N, 1, H, W) if is_planar else (N, H, W, 1)
+        shape = (N, channels, H, W) if is_planar else (N, H, W, channels)
         src = create_tensor(
             shape,
             cvcuda.Type.U8,
@@ -136,13 +147,14 @@ def clahe(state):
                 src=src,
                 clip_limit=clip_limit,
                 tile_grid_size=tile_grid_size,
+                luma_only=luma_only,
                 stream=get_stream(launch),
             )
 
     else:  # ImageBatchVarShape mode
-        img_format = get_format_from_dtype(dtype_str)
+        img_format = get_format_from_dtype(dtype_str, planar=is_planar)
         src = create_image_batch_varshape(
-            (N, H, W, 1),
+            (N, H, W, channels),
             0,
             img_format,
             dtype_str,
@@ -150,7 +162,7 @@ def clahe(state):
             fill_mode="lcg",
         )
         dst = create_image_batch_varshape(
-            (N, H, W, 1),
+            (N, H, W, channels),
             0,
             img_format,
             dtype_str,
@@ -164,6 +176,7 @@ def clahe(state):
                 src=src,
                 clip_limit=clip_limit,
                 tile_grid_size=tile_grid_size,
+                luma_only=luma_only,
                 stream=get_stream(launch),
             )
 

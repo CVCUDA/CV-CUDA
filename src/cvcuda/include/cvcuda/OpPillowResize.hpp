@@ -41,24 +41,58 @@
 
 namespace cvcuda {
 
+/** C++ interface to the PillowResize workspace and submission APIs. */
 class PillowResize final : public IOperator
 {
 public:
+    /** Constructs the operator; @see cvcudaPillowResizeCreate. */
     PillowResize();
 
+    /** Queries per-image workspace; @see cvcudaPillowResizeVarShapeGetWorkspaceRequirements. */
     WorkspaceRequirements getWorkspaceRequirements(int batchSize, const nvcv::Size2D *in_sizes,
                                                    const nvcv::Size2D *out_sizes, nvcv::ImageFormat fmt) const;
 
+    /** Queries bounded workspace; @see cvcudaPillowResizeGetWorkspaceRequirements. */
     WorkspaceRequirements getWorkspaceRequirements(int maxBatchSize, nvcv::Size2D maxInSize, nvcv::Size2D maxOutSize,
                                                    nvcv::ImageFormat fmt) const;
 
+    /** Submits inferred tensor resizing asynchronously; @see cvcudaPillowResizeSubmit. */
     void operator()(cudaStream_t stream, const Workspace &ws, const nvcv::Tensor &in, const nvcv::Tensor &out,
                     const NVCVInterpolationType interpolation) const;
 
+    /** Submits inferred image-batch resizing asynchronously; @see cvcudaPillowResizeVarShapeSubmit. */
     void operator()(cudaStream_t stream, const Workspace &ws, const nvcv::ImageBatchVarShape &in,
                     const nvcv::ImageBatchVarShape &out, const NVCVInterpolationType interpolation) const;
 
+    /** Returns the underlying operator handle without transferring ownership. */
     NVCVOperatorHandle handle() const noexcept override;
+
+    /** Queries parameterized workspace; @see cvcudaPillowResizeGetWorkspaceRequirementsEx. */
+    WorkspaceRequirements getWorkspaceRequirements(int batchSize, const nvcv::Size2D *inputSizes,
+                                                   const nvcv::Size2D           *outputSizes,
+                                                   const NVCVPillowResizeParams *params, int numParams) const
+    {
+        WorkspaceRequirements requirements{};
+        nvcv::detail::CheckThrow(cvcudaPillowResizeGetWorkspaceRequirementsEx(
+            handle(), batchSize, inputSizes, outputSizes, params, numParams, &requirements));
+        return requirements;
+    }
+
+    /** Submits parameterized tensor resizing asynchronously; @see cvcudaPillowResizeSubmitEx. */
+    void operator()(cudaStream_t stream, const Workspace &workspace, const nvcv::Tensor &input,
+                    const nvcv::Tensor &output, const NVCVPillowResizeParams *params, int numParams) const
+    {
+        nvcv::detail::CheckThrow(cvcudaPillowResizeSubmitEx(handle(), stream, &workspace, input.handle(),
+                                                            output.handle(), params, numParams));
+    }
+
+    /** Submits parameterized image-batch resizing asynchronously; @see cvcudaPillowResizeVarShapeSubmitEx. */
+    void operator()(cudaStream_t stream, const Workspace &workspace, const nvcv::ImageBatchVarShape &input,
+                    const nvcv::ImageBatchVarShape &output, const NVCVPillowResizeParams *params, int numParams) const
+    {
+        nvcv::detail::CheckThrow(cvcudaPillowResizeVarShapeSubmitEx(handle(), stream, &workspace, input.handle(),
+                                                                    output.handle(), params, numParams));
+    }
 
 private:
     detail::OperatorHandle m_handle;

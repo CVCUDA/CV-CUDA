@@ -624,8 +624,14 @@ private:
     {
         const float fsx1 = c.x * m_scaleX;
         const float fsy1 = c.y * m_scaleY;
+        // Preserve endpoint rounding when an edge predicate recomputes the coordinate.
+#ifdef __CUDA_ARCH__
+        const float fsx2 = __fadd_rn(fsx1, m_scaleX);
+        const float fsy2 = __fadd_rn(fsy1, m_scaleY);
+#else
         const float fsx2 = fsx1 + m_scaleX;
         const float fsy2 = fsy1 + m_scaleY;
+#endif
 
         // Explicit int IndexType — see note at LINEAR above.
         return {fsx1,

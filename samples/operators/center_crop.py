@@ -43,14 +43,14 @@ def main() -> None:
     crop_h = min(args.height, h)
     crop_w = min(args.width, w)
     crop_size = [crop_h, crop_w]
-    # docs_tag: end_center_crop_setup
+    # End of the center crop setup sample.
 
     # docs_tag: begin_center_crop
     # cvcuda.center_crop symmetrically extracts a rectangular region from the
     # centre of the image, so no manual coordinate arithmetic is required.
     output_image: cvcuda.Tensor = cvcuda.center_crop(input_image, crop_size)
     write_image(output_image, args.output)
-    # docs_tag: end_center_crop
+    # End of the center crop sample.
     # docs_tag: end_main
 
 

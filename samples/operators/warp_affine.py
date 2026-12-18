@@ -58,9 +58,9 @@ def main() -> None:
         ],
         dtype=np.float32,
     )
-    # docs_tag: end_warp_affine_setup
+    # End of the warp affine setup sample.
 
-    # docs_tag: begin_warp_affine
+    # Begin the warp affine operator call sample.
     # Apply the affine transformation with bilinear interpolation.
     # Pixels that fall outside the source image are filled with black (CONSTANT, value=0).
     output_image: cvcuda.Tensor = cvcuda.warp_affine(
@@ -71,7 +71,7 @@ def main() -> None:
         border_value=[0],
     )
     write_image(output_image, args.output)
-    # docs_tag: end_warp_affine
+    # End of the warp affine sample.
     # docs_tag: end_main
 
 

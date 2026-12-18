@@ -50,7 +50,7 @@ def main() -> None:
         antialias=True,
     )
     write_image(output_image, args.output)
-    # docs_tag: end_hq_resize
+    # End of the hq resize sample.
     # docs_tag: end_main
 
 

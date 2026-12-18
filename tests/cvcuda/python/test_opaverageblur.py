@@ -60,16 +60,16 @@ RNG = np.random.default_rng(0)
     ],
 )
 def test_op_averageblur(tensor_args, kernel_size, kernel_anchor, border):
-    input = cvcuda.Tensor(*tensor_args)
-    out = cvcuda.averageblur(input, kernel_size, kernel_anchor, border)
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    input_tensor = cvcuda.Tensor(*tensor_args)
+    out = cvcuda.averageblur(input_tensor, kernel_size, kernel_anchor, border)
+    assert out.layout == input_tensor.layout
+    assert out.shape == input_tensor.shape
+    assert out.dtype == input_tensor.dtype
 
     stream = cvcuda.Stream()
-    out = cvcuda.Tensor(input.shape, input.dtype, input.layout)
+    out = cvcuda.Tensor(input_tensor.shape, input_tensor.dtype, input_tensor.layout)
     tmp = cvcuda.averageblur_into(
-        src=input,
+        src=input_tensor,
         dst=out,
         kernel_size=kernel_size,
         kernel_anchor=kernel_anchor,
@@ -77,9 +77,9 @@ def test_op_averageblur(tensor_args, kernel_size, kernel_anchor, border):
         stream=stream,
     )
     assert tmp is out
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    assert out.layout == input_tensor.layout
+    assert out.shape == input_tensor.shape
+    assert out.dtype == input_tensor.dtype
 
 
 @pytest.mark.parametrize(
@@ -131,7 +131,7 @@ def test_op_averageblurvarshape(
     num_images, img_format, img_size, max_pixel, max_kernel_size, border
 ):
 
-    input = util.create_image_batch(
+    input_tensor = util.create_image_batch(
         num_images, img_format, size=img_size, max_random=max_pixel, rng=RNG
     )
 
@@ -149,21 +149,21 @@ def test_op_averageblurvarshape(
     )
 
     out = cvcuda.averageblur(
-        input,
+        input_tensor,
         max_kernel_size,
         kernel_size,
         kernel_anchor,
         border,
     )
-    assert len(out) == len(input)
-    assert out.capacity == input.capacity
-    assert out.uniqueformat == input.uniqueformat
-    assert out.maxsize == input.maxsize
+    assert len(out) == len(input_tensor)
+    assert out.capacity == input_tensor.capacity
+    assert out.uniqueformat == input_tensor.uniqueformat
+    assert out.maxsize == input_tensor.maxsize
 
     stream = cvcuda.Stream()
-    out = util.clone_image_batch(input)
+    out = util.clone_image_batch(input_tensor)
     tmp = cvcuda.averageblur_into(
-        src=input,
+        src=input_tensor,
         dst=out,
         max_kernel_size=max_kernel_size,
         kernel_size=kernel_size,
@@ -172,10 +172,10 @@ def test_op_averageblurvarshape(
         stream=stream,
     )
     assert tmp is out
-    assert len(out) == len(input)
-    assert out.capacity == input.capacity
-    assert out.uniqueformat == input.uniqueformat
-    assert out.maxsize == input.maxsize
+    assert len(out) == len(input_tensor)
+    assert out.capacity == input_tensor.capacity
+    assert out.uniqueformat == input_tensor.uniqueformat
+    assert out.maxsize == input_tensor.maxsize
 
 
 def _averageblur_params(dtype, layout, channels):

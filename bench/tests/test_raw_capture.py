@@ -315,7 +315,19 @@ def test_validation_retries_keep_policy_and_all_attempts(
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     def collect(*args):
-        obj.results.append(pd.DataFrame([{"Status": "FAIL (noise)"}]))
+        obj.results.append(
+            pd.DataFrame(
+                [
+                    {
+                        "Benchmark": "invert",
+                        "Language": language,
+                        run_bench.GPU_TIME_TEXT: 100.0,
+                        run_bench.GPU_NOISE_TEXT: 31.32,
+                        "Status": "FAIL (noise)",
+                    }
+                ]
+            )
+        )
         return False
 
     monkeypatch.setattr(run_bench.subprocess, "run", fake)

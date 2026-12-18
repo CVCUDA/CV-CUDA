@@ -29,7 +29,17 @@ def test_histogrameq_container_states_use_separate_config_keys():
 
     def signature(entry):
         axes = tuple(
-            (name, tuple(values))
+            (
+                name,
+                (
+                    tuple(
+                        value.split("x", 1)[1] if value.count("x") >= 2 else value
+                        for value in values
+                    )
+                    if name == "shape"
+                    else tuple(values)
+                ),
+            )
             for name, values in entry["string_axes"].items()
             if name != "inputKind"
         )

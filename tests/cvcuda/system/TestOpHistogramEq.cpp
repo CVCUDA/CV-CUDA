@@ -134,7 +134,7 @@ TEST_P(OpHistogramEq, HistogramEq_correct_output)
         nvcv::Tensor inTensor  = nvcv::util::CreateTensor(batches, width, height, format);
         nvcv::Tensor outTensor = nvcv::util::CreateTensor(batches, width, height, format);
 
-        std::default_random_engine             randEng(0);
+        std::default_random_engine             randEng(0); // NOSONAR: test data only.
         std::uniform_int_distribution<uint8_t> rand(0, 255);
         auto   colorChannels  = static_cast<int>(inTensor.shape()[inTensor.shape().rank() - 1]);
         size_t imageSizeBytes = width * height * colorChannels * sizeof(uint8_t);
@@ -351,7 +351,7 @@ TEST_P(OpHistogramEqVarShape, varshape_correct_output)
     for (bool AllPixelsHaveSameValue : std::vector<bool>{false, true}) // NOSONAR
     {
         // Create input varshape
-        std::default_random_engine    rng;
+        std::default_random_engine    rng; // NOSONAR: test data only.
         std::uniform_int_distribution udistWidth(ScaledSize(width, 0.8), ScaledSize(width, 1.1));
         std::uniform_int_distribution udistHeight(ScaledSize(height, 0.8), ScaledSize(height, 1.1));
 
@@ -572,7 +572,7 @@ TEST_P(OpHistogramEqVarshape_Negative, op)
     int               outputImages = GetParamValue<3>();
 
     // Create input varshape
-    std::default_random_engine    rng;
+    std::default_random_engine    rng; // NOSONAR: test data only.
     std::uniform_int_distribution udistWidth(ScaledSize(24, 0.8), ScaledSize(24, 1.1));
     std::uniform_int_distribution udistHeight(ScaledSize(24, 0.8), ScaledSize(24, 1.1));
 
@@ -698,7 +698,7 @@ TEST(OpHistogramEqVarshape_Negative, varshape_hasDifferentFormat)
         int numImages = 3;
 
         // Create input varshape
-        std::default_random_engine    rng;
+        std::default_random_engine    rng; // NOSONAR: test data only.
         std::uniform_int_distribution udistWidth(ScaledSize(24, 0.8), ScaledSize(24, 1.1));
         std::uniform_int_distribution udistHeight(ScaledSize(24, 0.8), ScaledSize(24, 1.1));
 
@@ -925,12 +925,15 @@ NVCV_TEST_SUITE_P(OpHistogramEqPillow, test::ValueList<int, int, int, bool>
 
 TEST_P(OpHistogramEqPillow, batched_reference)
 {
-    const int  width = GetParamValue<0>(), height = GetParamValue<1>(), channels = GetParamValue<2>();
-    const bool planar = GetParamValue<3>();
-    const int  pixels = width * height;
+    const int  width    = GetParamValue<0>();
+    const int  height   = GetParamValue<1>();
+    const int  channels = GetParamValue<2>();
+    const bool planar   = GetParamValue<3>();
+    const int  pixels   = width * height;
     const auto shape  = planar ? nvcv::TensorShape{{2, channels, height, width}, "NCHW"}
                               : nvcv::TensorShape{{2, height, width, channels}, "NHWC"};
-    nvcv::Tensor in(shape, nvcv::TYPE_U8), out(shape, nvcv::TYPE_U8);
+    nvcv::Tensor in(shape, nvcv::TYPE_U8);
+    nvcv::Tensor out(shape, nvcv::TYPE_U8);
     cudaStream_t stream;
     ASSERT_EQ(cudaSuccess, cudaStreamCreate(&stream));
     std::vector<std::vector<uint8_t>> inputs(2, std::vector<uint8_t>(pixels * channels));

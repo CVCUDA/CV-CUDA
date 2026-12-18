@@ -31,12 +31,14 @@ class ref:
     out_dtype = np.int32
     dist_dtype = np.float32
 
+    @staticmethod
     def absdiff(a, b):
         if isinstance(a, float):
             return abs(a - b)
         else:
             return b - a if a < b else a - b
 
+    @staticmethod
     def distance(p1, p2, norm_type):
         if norm_type == cvcuda.Norm.HAMMING:
             return sum([bin(c1 ^ c2).count("1") for c1, c2 in zip(p1, p2)])
@@ -57,6 +59,15 @@ class ref:
                 )
             )
 
+    @staticmethod
+    def _is_cross_match(set1, p2, set1_idx, norm_type):
+        dist2to1 = []
+        for q1_idx, q1 in enumerate(set1):
+            dist2to1.append((ref.distance(q1, p2, norm_type), q1_idx))
+        cc_sorted_dist_ids = sorted(dist2to1)
+        return cc_sorted_dist_ids[0][1] == set1_idx
+
+    @staticmethod
     def brute_force_matcher(batch_set1, batch_set2, cross_check, norm_type):
         batch_matches = []
         batch_num_matches = []
@@ -72,11 +83,7 @@ class ref:
                 sorted_dist_ids = sorted(dist1to2)
                 if cross_check:
                     p2 = set2[sorted_dist_ids[0][1]]
-                    dist2to1 = []
-                    for q1_idx, q1 in enumerate(set1):
-                        dist2to1.append((ref.distance(q1, p2, norm_type), q1_idx))
-                    cc_sorted_dist_ids = sorted(dist2to1)
-                    if cc_sorted_dist_ids[0][1] == set1_idx:
+                    if ref._is_cross_match(set1, p2, set1_idx, norm_type):
                         batch_matches[-1].append([set1_idx, sorted_dist_ids[0][1]])
                         batch_distances[-1].append(sorted_dist_ids[0][0])
                         batch_num_matches[-1] += 1
@@ -86,6 +93,7 @@ class ref:
                     batch_num_matches[-1] += 1
         return batch_matches, batch_num_matches, batch_distances
 
+    @staticmethod
     def sort(matches, num_matches, distances):
         output = []
         for sample_idx in range(len(matches)):

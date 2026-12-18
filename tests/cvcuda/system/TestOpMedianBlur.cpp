@@ -330,7 +330,7 @@ static void RunMedianBlurTensorGold(int srcWidth, int srcHeight, nvcv::Size2D ks
     std::vector<std::vector<uint8_t>> srcBrdReplicateVec(numberOfImages);
     int                               srcBrdReplicateVecRowStride = srcBrdReplicateWidth * fmt.planePixelStrideBytes(0);
 
-    std::default_random_engine randEng;
+    std::default_random_engine randEng; // NOSONAR: test data only.
 
     for (int i = 0; i < numberOfImages; ++i)
     {
@@ -446,7 +446,7 @@ static void RunMedianBlurVarShapeGold(int srcWidthBase, int srcHeightBase, nvcv:
     ASSERT_TRUE(ksizeTensorDataAccess);
 
     // Create input and output
-    std::default_random_engine    randEng;
+    std::default_random_engine    randEng; // NOSONAR: test data only.
     std::uniform_int_distribution rndSrcWidth(ScaledSize(srcWidthBase, 0.8), ScaledSize(srcWidthBase, 1.1));
     std::uniform_int_distribution rndSrcHeight(ScaledSize(srcHeightBase, 0.8), ScaledSize(srcHeightBase, 1.1));
     std::uniform_int_distribution rndSrcKSizeWidth(ScaledSize(ksize.w, 0.8), ScaledSize(ksize.w, 1.1));
@@ -968,7 +968,7 @@ TEST_P(OpMedianBlurVarshape_Negative, op)
     ASSERT_TRUE(ksizeTensorDataAccess);
 
     // Create input and output
-    std::default_random_engine    randEng;
+    std::default_random_engine    randEng; // NOSONAR: test data only.
     std::uniform_int_distribution rndSrcWidth(ScaledSize(srcWidthBase, 0.8), ScaledSize(srcWidthBase, 1.1));
     std::uniform_int_distribution rndSrcHeight(ScaledSize(srcHeightBase, 0.8), ScaledSize(srcHeightBase, 1.1));
     std::uniform_int_distribution rndSrcKSizeWidth(ScaledSize(ksize.w, 0.8), ScaledSize(ksize.w, 1.1));

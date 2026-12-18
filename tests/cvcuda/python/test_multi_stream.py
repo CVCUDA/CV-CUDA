@@ -65,13 +65,17 @@ def test_stream_context_exception():
     stream1 = cvcuda.Stream()  # create a new stream
     stream2 = cvcuda.Stream()  # create a new stream
     with t.raises(_CatchThisException):
-        with stream1:
-            assert cvcuda.Stream.current is stream1
-            with stream2:
-                assert cvcuda.Stream.current is stream2
-                raise _CatchThisException()
-            assert cvcuda.Stream.current is stream1
-        assert cvcuda.Stream.current is cvcuda.Stream.default
+        try:
+            with stream1:
+                assert cvcuda.Stream.current is stream1
+                try:
+                    with stream2:
+                        assert cvcuda.Stream.current is stream2
+                        raise _CatchThisException()
+                finally:
+                    assert cvcuda.Stream.current is stream1
+        finally:
+            assert cvcuda.Stream.current is cvcuda.Stream.default
     with stream2:
         assert cvcuda.Stream.current is stream2
     assert cvcuda.Stream.current is cvcuda.Stream.default
@@ -114,73 +118,79 @@ def test_operator_stream():
 
 def test_operator_changing_stream():
 
+    rng = np.random.default_rng(0)
+
     N = 10
     H = 1080
     W = 1080
     C = 3
-    Loop = 50
+    loop = 50
     streams = [cvcuda.Stream() for _ in range(4)]  # create a list of streams
 
-    inputTensor = cupy.asarray(np.random.randint(0, 256, (N, H, W, C), dtype=np.uint8))
-    outputTensor = cupy.asarray(np.random.randint(0, 256, (N, H, W, C), dtype=np.uint8))
+    input_tensor = cupy.asarray(rng.integers(0, 256, (N, H, W, C), dtype=np.uint8))
+    output_tensor = cupy.asarray(rng.integers(0, 256, (N, H, W, C), dtype=np.uint8))
     # Perform deep copy
-    inputTensor_copy = inputTensor.copy()
+    input_tensor_copy = input_tensor.copy()
 
-    inTensor = cvcuda.as_tensor(inputTensor, "NHWC")
-    outTensor = cvcuda.as_tensor(outputTensor, "NHWC")
+    in_tensor = cvcuda.as_tensor(input_tensor, "NHWC")
+    out_tensor = cvcuda.as_tensor(output_tensor, "NHWC")
 
     prev_stream = None
-    for _ in range(Loop):
+    for _ in range(loop):
         for stream in streams:
             if prev_stream is not None:
                 stream.wait_stream(prev_stream)
-            cvcuda.flip_into(outTensor, inTensor, -1, stream=stream)  # output x flipped
-            cvcuda.flip_into(inTensor, outTensor, -1, stream=stream)  # output y flipped
+            cvcuda.flip_into(
+                out_tensor, in_tensor, -1, stream=stream
+            )  # output x flipped
+            cvcuda.flip_into(
+                in_tensor, out_tensor, -1, stream=stream
+            )  # output y flipped
             prev_stream = stream
 
     streams[-1].sync()
-    final_out = cupy.asarray(inTensor.cuda()).get()
-    assert np.all(final_out == inputTensor_copy.get())
+    final_out = cupy.asarray(in_tensor.cuda()).get()
+    assert np.all(final_out == input_tensor_copy.get())
 
 
 def test_operator_changing_stream_loaded():
 
+    rng = np.random.default_rng(0)
+
     N = 10
     H = 1080
     W = 1080
     C = 3
-    Loop = 50
+    loop = 50
     stream1 = cvcuda.Stream()
     stream2 = cvcuda.Stream()
 
-    inputTensor = cupy.asarray(np.random.randint(0, 256, (N, H, W, C), dtype=np.uint8))
-    inputTensorTmp = cupy.asarray(
-        np.random.randint(0, 256, (N, H, W, C), dtype=np.uint8)
-    )
-    outputTensor = cupy.asarray(np.random.randint(0, 256, (N, H, W, C), dtype=np.uint8))
+    input_tensor = cupy.asarray(rng.integers(0, 256, (N, H, W, C), dtype=np.uint8))
+    input_tensor_tmp = cupy.asarray(rng.integers(0, 256, (N, H, W, C), dtype=np.uint8))
+    output_tensor = cupy.asarray(rng.integers(0, 256, (N, H, W, C), dtype=np.uint8))
     # Perform deep copy
-    inputTensor_copy = inputTensor.copy()
+    input_tensor_copy = input_tensor.copy()
 
-    inTensor = cvcuda.as_tensor(inputTensor, "NHWC")
-    inTensorTmp = cvcuda.as_tensor(inputTensorTmp, "NHWC")
-    outTensor = cvcuda.as_tensor(outputTensor, "NHWC")
+    in_tensor = cvcuda.as_tensor(input_tensor, "NHWC")
+    in_tensor_tmp = cvcuda.as_tensor(input_tensor_tmp, "NHWC")
+    out_tensor = cvcuda.as_tensor(output_tensor, "NHWC")
 
-    for _ in range(Loop):
+    for _ in range(loop):
         # put a bunch of work on stream 1
-        for _ in range(Loop * 2):
-            cvcuda.flip(inTensorTmp, 0, stream=stream1)
+        for _ in range(loop * 2):
+            cvcuda.flip(in_tensor_tmp, 0, stream=stream1)
         # put a bunch of work on stream 1 this will happen after the above work on stream 1
         cvcuda.flip_into(
-            inTensorTmp, inTensor, -1, stream=stream1
+            in_tensor_tmp, in_tensor, -1, stream=stream1
         )  # output x/y flipped
         stream2.wait_stream(stream1)
         cvcuda.flip_into(
-            outTensor, inTensorTmp, -1, stream=stream2
+            out_tensor, in_tensor_tmp, -1, stream=stream2
         )  # output y/y flipped
 
     stream2.sync()
-    final_out = cupy.asarray(outTensor.cuda()).get()
-    assert np.all(final_out == inputTensor_copy.get())
+    final_out = cupy.asarray(out_tensor.cuda()).get()
+    assert np.all(final_out == input_tensor_copy.get())
 
 
 def test_wait_stream_self():
@@ -190,32 +200,34 @@ def test_wait_stream_self():
 
 
 def test_wait_stream_fanout():
+    rng = np.random.default_rng(0)
+
     N, H, W, C = 2, 64, 64, 3
     stream1 = cvcuda.Stream()
     stream2 = cvcuda.Stream()
     stream3 = cvcuda.Stream()
 
-    inputTensor = cupy.asarray(np.random.randint(0, 256, (N, H, W, C), dtype=np.uint8))
-    scratchTensor = cupy.asarray(np.zeros((N, H, W, C), dtype=np.uint8))
-    outputTensor2 = cupy.asarray(np.zeros((N, H, W, C), dtype=np.uint8))
-    outputTensor3 = cupy.asarray(np.zeros((N, H, W, C), dtype=np.uint8))
-    inputTensor_copy = inputTensor.copy()
+    input_tensor = cupy.asarray(rng.integers(0, 256, (N, H, W, C), dtype=np.uint8))
+    scratch_tensor = cupy.asarray(np.zeros((N, H, W, C), dtype=np.uint8))
+    output_tensor2 = cupy.asarray(np.zeros((N, H, W, C), dtype=np.uint8))
+    output_tensor3 = cupy.asarray(np.zeros((N, H, W, C), dtype=np.uint8))
+    input_tensor_copy = input_tensor.copy()
 
-    inTensor = cvcuda.as_tensor(inputTensor, "NHWC")
-    scratch = cvcuda.as_tensor(scratchTensor, "NHWC")
-    outTensor2 = cvcuda.as_tensor(outputTensor2, "NHWC")
-    outTensor3 = cvcuda.as_tensor(outputTensor3, "NHWC")
+    in_tensor = cvcuda.as_tensor(input_tensor, "NHWC")
+    scratch = cvcuda.as_tensor(scratch_tensor, "NHWC")
+    out_tensor2 = cvcuda.as_tensor(output_tensor2, "NHWC")
+    out_tensor3 = cvcuda.as_tensor(output_tensor3, "NHWC")
 
     # stream1 writes a flipped version into scratch
-    cvcuda.flip_into(scratch, inTensor, -1, stream=stream1)
+    cvcuda.flip_into(scratch, in_tensor, -1, stream=stream1)
     # stream2 and stream3 each wait for stream1, then double-flip back to the original
     stream2.wait_stream(stream1)
     stream3.wait_stream(stream1)
-    cvcuda.flip_into(outTensor2, scratch, -1, stream=stream2)
-    cvcuda.flip_into(outTensor3, scratch, -1, stream=stream3)
+    cvcuda.flip_into(out_tensor2, scratch, -1, stream=stream2)
+    cvcuda.flip_into(out_tensor3, scratch, -1, stream=stream3)
 
     stream2.sync()
     stream3.sync()
 
-    assert np.all(cupy.asarray(outTensor2.cuda()).get() == inputTensor_copy.get())
-    assert np.all(cupy.asarray(outTensor3.cuda()).get() == inputTensor_copy.get())
+    assert np.all(cupy.asarray(out_tensor2.cuda()).get() == input_tensor_copy.get())
+    assert np.all(cupy.asarray(out_tensor3.cuda()).get() == input_tensor_copy.get())

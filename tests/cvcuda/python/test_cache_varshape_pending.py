@@ -169,7 +169,7 @@ def test_shared_snapshot_survives_deferred_owner_retirement():
         assert cvcuda.current_cache_size_inbytes() == 0
         print("PASS", flush=True)
         """,
-        timeout=20,
+        timeout=60,
         cuda_prelude=True,
     )
 

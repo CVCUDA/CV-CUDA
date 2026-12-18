@@ -158,7 +158,7 @@ template<typename BT>
 void AdjustSharpnessGold(std::vector<uint8_t> &dst, const std::vector<uint8_t> &src, long3 strides, int width,
                          int height, int batches, int channels, double factor)
 {
-    const float oneMinusFactor = static_cast<float>(1.0 - factor);
+    const auto  oneMinusFactor = static_cast<float>(1.0 - factor);
     const float bound          = SharpnessRefBound<BT>();
     for (int i = 0; i < batches * height * width; ++i)
     {
@@ -195,7 +195,7 @@ template<typename BT>
 void AdjustSharpnessGoldStrided(std::vector<uint8_t> &dst, long3 dstStrides, const std::vector<uint8_t> &src,
                                 long3 srcStrides, int width, int height, int planes, float factor)
 {
-    const float oneMinusFactor = static_cast<float>(1.0 - factor);
+    const auto  oneMinusFactor = static_cast<float>(1.0 - factor);
     const float bound          = SharpnessRefBound<BT>();
     for (int i = 0; i < planes * height * width; ++i)
     {
@@ -233,8 +233,8 @@ constexpr float kSharpF16Ulps = 4.f;
 void ExpectSharpnessF16NearGold(const std::vector<uint8_t> &tst, const std::vector<uint8_t> &src, long3 strides,
                                 int width, int height, int batches, int channels, float factor)
 {
-    const float oneMinusFactor = static_cast<float>(1.0 - factor);
-    auto        at             = [&](int n, int y, int x, int c)
+    const auto oneMinusFactor = static_cast<float>(1.0 - factor);
+    auto       at             = [&](int n, int y, int x, int c)
     {
         return __half2float(ReadElem<__half>(src, strides, n, y, x, c));
     };

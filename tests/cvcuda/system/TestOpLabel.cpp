@@ -813,7 +813,7 @@ TYPED_TEST(OpLabel, correct_output)
     RawBufferType maxVec(maxBufSize);
     RawBufferType mszVec(mszBufSize);
 
-    std::default_random_engine rng(0);
+    std::default_random_engine rng(0); // NOSONAR: test data only.
 
     std::uniform_int_distribution<SrcT> srcRandom(0, 6);
     std::uniform_int_distribution<MskT> mskRandom(0, 1);

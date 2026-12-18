@@ -16,9 +16,15 @@
 # system core -------------------------------------------------
 
 set(CVCUDA_TEST_SOURCES
+    TestOpDebayer.cpp
+    TestOpLUT.cpp
+    TestOpAlphaComposite.cpp
+    TestOpPaste.cpp
+    TestOpElastic.cpp
     TestOpMerge.cpp
     TestOpSplit.cpp
     TestOpTvResize.cpp
+    TestOpTvResizeIndex.cu
     TestOpConstantCoverage.cpp
     TestCAPIEnum.cpp
     TestCAPIEnum.c
@@ -50,6 +56,7 @@ set(CVCUDA_TEST_SOURCES
     TestUtils.cpp
     TestOpNonMaximumSuppression.cpp
     TestOpReformat.cpp
+    TestOpReformatForwardRGB.cpp
     TestOpResize.cpp
     TestOpCustomCrop.cpp
     TestOpNormalize.cpp
@@ -67,6 +74,7 @@ set(CVCUDA_TEST_SOURCES
     TestOpMedianBlur.cpp
     TestOpMorphology.cpp
     TestOpCvtColor.cpp
+    TestOpCvtColorValidation.cu
     TestOpWarpAffine.cpp
     TestOpBilateralFilter.cpp
     TestOpJointBilateralFilter.cpp
@@ -86,6 +94,7 @@ set(CVCUDA_TEST_SOURCES
     TestOpInpaint.cpp
     TestOpFindHomography.cpp
     TestOpHQResize.cpp
+    TestOpHQResizeLoad.cu
     TestOpOSD.cpp
     TestOsdMemory.cpp
     TestOpBndBox.cpp
@@ -119,12 +128,18 @@ target_link_libraries(cvcuda_test_system_smoke
 
 nvcv_add_test(cvcuda_test_system_smoke cvcuda cpp)
 
-# Include C++20-requiring tests only if compiler supports them
-if(NOT (CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 11.0))
+# Include C++20-requiring tests only if compiler supports them (see tests/CMakeLists.txt)
+if(NVCV_TESTS_CXX20_NTTP)
     list(APPEND CVCUDA_TEST_SOURCES ${CVCUDA_TEST_SOURCES_CPP20})
 endif()
 
 add_executable(cvcuda_test_system ${CVCUDA_TEST_SOURCES})
+
+# The Elastic gold reference reproduces torch's rounding step by step; a contracted mul+add would fuse two.
+set_source_files_properties(TestOpElastic.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+
+# CLAHE spells required FMAs with std::fma; its coordinate products must round separately.
+set_source_files_properties(TestOpCLAHE.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 
 target_link_libraries(cvcuda_test_system
     PUBLIC
@@ -134,11 +149,19 @@ target_link_libraries(cvcuda_test_system
         CUDA::cuda_driver
 )
 
-if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 11.0)
-    message(STATUS "GCC-${CMAKE_CXX_COMPILER_VERSION}: Building cvcuda_test_system without C++20 NTTP tests.")
+if(NOT NVCV_TESTS_CXX20_NTTP)
+    message(STATUS "${CMAKE_CXX_COMPILER_ID}-${CMAKE_CXX_COMPILER_VERSION}: Building cvcuda_test_system without C++20 NTTP tests.")
 endif()
 
 nvcv_add_test(cvcuda_test_system cvcuda cpp)
+
+if(UNIX)
+    add_executable(cvcuda_test_resize_prefix TestResizePrefix.cpp)
+    target_link_libraries(cvcuda_test_resize_prefix
+        PRIVATE cvcuda nvcv_test_common_system CUDA::cudart ${CMAKE_DL_LIBS})
+    target_link_options(cvcuda_test_resize_prefix PRIVATE -rdynamic)
+    nvcv_add_test(cvcuda_test_resize_prefix cvcuda cpp)
+endif()
 
 set(HQRESIZE_LANE_REFERENCE "${CMAKE_CURRENT_BINARY_DIR}/hqresize-lane-reference.bin")
 if(UNIX)

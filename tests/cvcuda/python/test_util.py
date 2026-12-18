@@ -57,14 +57,14 @@ def test_create_tensor_odd():
         [10], np.uint8, None, max_random=255, rng=RNG, transform_dist=util.dist_odd
     )
     h_data = cupy.asarray(tensor.cuda()).get()
-    assert all([bool(val % 2 == 1) for val in h_data])
+    assert np.all(h_data % 2 == 1)
 
 
 def test_create_image():
     image = util.create_image((11, 13), cvcuda.Format.RGB8, max_random=100, rng=RNG)
     assert image.size == (11, 13)
     assert image.format == cvcuda.Format.RGB8
-    assert all([bool(val < 100) for val in np.array(image.cpu()).flatten()])
+    assert np.all(np.array(image.cpu()).flatten() < 100)
 
 
 def test_create_image_batch():
@@ -75,9 +75,10 @@ def test_create_image_batch():
     assert len(batch) == 19
     assert batch.uniqueformat == cvcuda.Format.RGBA8
     assert batch.maxsize == (3, 3)
-    assert all(
-        [bool(val < 33) for img in batch for val in np.array(img.cpu()).flatten()]
-    )
+    bounded_batch_pixels = []
+    for img in batch:
+        bounded_batch_pixels.extend(np.array(img.cpu()).flatten() < 33)
+    assert all(bounded_batch_pixels)
 
 
 def test_clone_image_batch():

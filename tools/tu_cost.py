@@ -113,15 +113,10 @@ def object_sizes(obj: Path):
     return total, text
 
 
-def measure(entry, repeat, tmpdir: Path):
-    """Replay the recorded compile with -o redirected into a scratch dir, so the real build tree
-    is never written to and a failed measurement cannot poison an incremental build."""
-    argv = shlex.split(entry["command"])
-    stem = Path(entry["file"]).name
-    obj = tmpdir / (stem + ".o")
-    for i, a in enumerate(argv):
-        if a == "-o" and i + 1 < len(argv):
-            argv[i + 1] = str(obj)
+def _redirect_compile_outputs(argv, obj, tmpdir, stem):
+    for argument_index, argument in enumerate(argv):
+        if argument == "-o" and argument_index + 1 < len(argv):
+            argv[argument_index + 1] = str(obj)
             break
     else:
         argv += ["-o", str(obj)]
@@ -129,11 +124,22 @@ def measure(entry, repeat, tmpdir: Path):
     # Any other output the recorded command produces has to be redirected too, or the replay
     # writes a depfile into the real build tree and can desynchronise an incremental build. This
     # project's CUDA commands carry none today, so the redirect is a guard, not a fix.
-    for i, a in enumerate(argv):
-        if a in ("-MF", "--dependency-output") and i + 1 < len(argv):
-            argv[i + 1] = str(tmpdir / (stem + ".d"))
-        elif a.startswith("-MF") and len(a) > 3:
-            argv[i] = "-MF" + str(tmpdir / (stem + ".d"))
+    for argument_index, argument in enumerate(argv):
+        if argument in ("-MF", "--dependency-output") and argument_index + 1 < len(
+            argv
+        ):
+            argv[argument_index + 1] = str(tmpdir / (stem + ".d"))
+        elif argument.startswith("-MF") and len(argument) > 3:
+            argv[argument_index] = "-MF" + str(tmpdir / (stem + ".d"))
+
+
+def measure(entry, repeat, tmpdir: Path):
+    """Replay the recorded compile with -o redirected into a scratch dir, so the real build tree
+    is never written to and a failed measurement cannot poison an incremental build."""
+    argv = shlex.split(entry["command"])
+    stem = Path(entry["file"]).name
+    obj = tmpdir / (stem + ".o")
+    _redirect_compile_outputs(argv, obj, tmpdir, stem)
 
     best = None
     for _ in range(repeat):
@@ -161,6 +167,76 @@ def fmt_delta(now, base, unit="", pct=True):
     if pct and base:
         body += f" ({d / base * 100:+.1f}%)"
     return body
+
+
+def _render_json_results(payload, results, baseline):
+    # --compare must still honour --format json: emit the deltas as data rather than
+    # silently downgrading an explicit request to Markdown.
+    if baseline:
+        payload["baseline"] = baseline
+        payload["delta"] = {
+            filename: {
+                "seconds": round(
+                    measurement["seconds"] - baseline[filename]["seconds"], 3
+                ),
+                "obj_bytes": measurement["obj_bytes"] - baseline[filename]["obj_bytes"],
+                "text_bytes": (
+                    None
+                    if measurement.get("text_bytes") is None
+                    or baseline[filename].get("text_bytes") is None
+                    else measurement["text_bytes"] - baseline[filename]["text_bytes"]
+                ),
+            }
+            for filename, measurement in results.items()
+            if "error" not in measurement
+            and "error" not in baseline.get(filename, {"error": 1})
+        }
+    return json.dumps(payload, indent=2, sort_keys=True)
+
+
+def _render_markdown_results(operator, repeat, results, baseline):
+    base = baseline
+    lines = [f"# tu-cost: {operator or 'files'}  (best of {repeat})", ""]
+    if base:
+        lines += [
+            "| translation unit | compile s | Δ | .text | Δ |",
+            "|---|---:|---:|---:|---:|",
+        ]
+    else:
+        lines += [
+            "| translation unit | compile s | obj bytes | .text bytes |",
+            "|---|---:|---:|---:|",
+        ]
+    for key in sorted(results):
+        lines.append(_markdown_result_row(key, results[key], base))
+    ok = [measurement for measurement in results.values() if "error" not in measurement]
+    if ok:
+        lines += [
+            "",
+            f"total compile: {sum(measurement['seconds'] for measurement in ok):.3f}s across {len(ok)} TU(s)",
+        ]
+    return "\n".join(lines)
+
+
+def _markdown_result_row(key, result, baseline):
+    if "error" in result:
+        return (
+            f"| `{key}` | — | {result['error'][:60]} | | |"
+            if baseline
+            else f"| `{key}` | — | {result['error'][:60]} | |"
+        )
+    if baseline:
+        reference = baseline.get(key, {})
+        return (
+            f"| `{key}` | {result['seconds']:.3f} | "
+            f"{fmt_delta(result['seconds'], reference.get('seconds'), 's')} "
+            f"| {result['text_bytes'] if result['text_bytes'] is not None else 'n/a'} "
+            f"| {fmt_delta(result['text_bytes'], reference.get('text_bytes'))} |"
+        )
+    return (
+        f"| `{key}` | {result['seconds']:.3f} | {result['obj_bytes']:,} "
+        f"| {result['text_bytes'] if result['text_bytes'] is not None else 'n/a'} |"
+    )
 
 
 def main(argv=None):
@@ -241,66 +317,9 @@ def main(argv=None):
         "translation_units": results,
     }
     if args.format == "json":
-        # --compare must still honour --format json: emit the deltas as data rather than
-        # silently downgrading an explicit request to Markdown.
-        if baseline:
-            payload["baseline"] = baseline
-            payload["delta"] = {
-                k: {
-                    "seconds": round(r["seconds"] - baseline[k]["seconds"], 3),
-                    "obj_bytes": r["obj_bytes"] - baseline[k]["obj_bytes"],
-                    "text_bytes": (
-                        None
-                        if r.get("text_bytes") is None
-                        or baseline[k].get("text_bytes") is None
-                        else r["text_bytes"] - baseline[k]["text_bytes"]
-                    ),
-                }
-                for k, r in results.items()
-                if "error" not in r and "error" not in baseline.get(k, {"error": 1})
-            }
-        report = json.dumps(payload, indent=2, sort_keys=True)
+        report = _render_json_results(payload, results, baseline)
     else:
-        base = baseline
-        lines = [f"# tu-cost: {args.operator or 'files'}  (best of {args.repeat})", ""]
-        if base:
-            lines += [
-                "| translation unit | compile s | Δ | .text | Δ |",
-                "|---|---:|---:|---:|---:|",
-            ]
-        else:
-            lines += [
-                "| translation unit | compile s | obj bytes | .text bytes |",
-                "|---|---:|---:|---:|",
-            ]
-        for key in sorted(results):
-            r = results[key]
-            if "error" in r:
-                lines.append(
-                    f"| `{key}` | — | {r['error'][:60]} | | |"
-                    if base
-                    else f"| `{key}` | — | {r['error'][:60]} | |"
-                )
-                continue
-            if base:
-                b = base.get(key, {})
-                lines.append(
-                    f"| `{key}` | {r['seconds']:.3f} | {fmt_delta(r['seconds'], b.get('seconds'), 's')} "
-                    f"| {r['text_bytes'] if r['text_bytes'] is not None else 'n/a'} "
-                    f"| {fmt_delta(r['text_bytes'], b.get('text_bytes'))} |"
-                )
-            else:
-                lines.append(
-                    f"| `{key}` | {r['seconds']:.3f} | {r['obj_bytes']:,} "
-                    f"| {r['text_bytes'] if r['text_bytes'] is not None else 'n/a'} |"
-                )
-        ok = [r for r in results.values() if "error" not in r]
-        if ok:
-            lines += [
-                "",
-                f"total compile: {sum(r['seconds'] for r in ok):.3f}s across {len(ok)} TU(s)",
-            ]
-        report = "\n".join(lines)
+        report = _render_markdown_results(args.operator, args.repeat, results, baseline)
 
     print(report)
     if args.out:

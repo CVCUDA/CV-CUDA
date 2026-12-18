@@ -53,6 +53,10 @@ SECTIONS = (
     "reference_repair",
 )
 PASS, GAP, MANUAL, NA = "PASS", "GAP", "MANUAL", "N-A"
+STATIC_MEMORY_SITES = {
+    "CUDA_MEMOPR_MEMORY_KIND_DEVICE_STATIC": "<CUDA device static memory>",
+    "CUDA_MEMOPR_MEMORY_KIND_MANAGED_STATIC": "<CUDA managed static memory>",
+}
 
 RIDGE_PCT = 90.0
 STRIKES_TO_EXHAUST = 3
@@ -247,8 +251,29 @@ def _validate_memory(section: Any) -> None:
             or site.get("after_peak_bytes") is not None,
             f"{field} must be observed at baseline or candidate",
         )
-    for key in ("before_unattributed_bytes", "after_unattributed_bytes"):
-        _int(section.get(key), f"memory.{key}")
+    for side in ("before", "after"):
+        total = _int(
+            section.get(f"{side}_unattributed_bytes"),
+            f"memory.{side}_unattributed_bytes",
+        )
+        key = f"{side}_unattributed_events"
+        if key not in section:
+            continue
+        events = section[key]
+        _require(isinstance(events, list), f"memory.{key} must be a list")
+        seen = set()
+        observed = 0
+        for index, event in enumerate(events):
+            field = f"memory.{key}[{index}]"
+            _require(isinstance(event, dict), f"{field} must be an object")
+            kind = _int(event.get("mem_kind"), f"{field}.mem_kind")
+            size = _int(event.get("bytes"), f"{field}.bytes")
+            count = _int(event.get("count"), f"{field}.count")
+            _require(count > 0, f"{field}.count must be positive")
+            _require((kind, size) not in seen, f"{field} repeats kind/size")
+            seen.add((kind, size))
+            observed += size * count
+        _require(observed == total, f"memory.{key} must sum to unattributed bytes")
 
 
 def _validate_review(section: Any) -> None:
@@ -458,15 +483,32 @@ def memory_totals(memory: Mapping[str, Any]) -> dict:
     new_sites = []
     for site in memory["sites"]:
         before, after = site.get("before_peak_bytes"), site.get("after_peak_bytes")
-        if before is None and after:
+        if (
+            before is None
+            and after
+            and site["site"] not in STATIC_MEMORY_SITES.values()
+        ):
             new_sites.append(site["site"])
         # Per-site so one path's decrease can never hide another path's growth.
         increase += max(0, (after or 0) - (before or 0))
+    unattributed = (
+        memory["after_unattributed_bytes"] > 0
+        or memory["before_unattributed_bytes"] > 0
+    )
+    if all(f"{side}_unattributed_events" in memory for side in ("before", "after")):
+        # Totals alone cannot distinguish new allocations from an equal-sized removal.
+        before, after = (
+            {
+                (e["mem_kind"], e["bytes"]): e["count"]
+                for e in memory[f"{side}_unattributed_events"]
+            }
+            for side in ("before", "after")
+        )
+        unattributed = before != after
     return {
         "increase": increase,
         "new_sites": sorted(new_sites),
-        "unattributed": memory["after_unattributed_bytes"] > 0
-        or memory["before_unattributed_bytes"] > 0,
+        "unattributed": unattributed,
     }
 
 
@@ -492,6 +534,8 @@ def render_memory(memory: Mapping[str, Any]) -> str:
         [
             "## Memory footprint",
             f"Peak attributable increase: {totals['increase']} B",
+            f"Unattributed bytes: baseline {memory['before_unattributed_bytes']} B, "
+            f"candidate {memory['after_unattributed_bytes']} B",
             "New runtime CUDA allocations/frees: "
             + ("yes" if totals["new_sites"] or totals["unattributed"] else "no"),
             f"Evidence: nsys per-site peak on `{memory['workload']}` "

@@ -38,7 +38,11 @@ _CATALOG = sorted(name for name in cvcuda_tv.__all__ if name[0].islower())
 
 def test_declarative_parity_catalog():
     module = ast.parse(Path(__file__).with_name("test_parity.py").read_text())
-    functions = [node for node in module.body if isinstance(node, ast.FunctionDef)]
+    functions = [
+        node
+        for node in module.body
+        if isinstance(node, ast.FunctionDef) and node.name.startswith("test_")
+    ]
     assert [node.name for node in functions] == [f"test_{name}" for name in _CATALOG]
     for function in functions:
         image_marks = [
@@ -53,6 +57,27 @@ def test_declarative_parity_catalog():
             "dtypes",
             "channels",
         }
+
+
+@pytest.mark.parametrize("catalog_change", ["helpers", "missing", "unexpected"])
+def test_declarative_parity_catalog_with_helpers(monkeypatch, catalog_change):
+    """Helpers must not mask missing or unexpected public tests."""
+    source = Path(__file__).with_name("test_parity.py").read_text()
+    source += "\n\ndef _catalog_helper():\n    pass\n"
+    monkeypatch.setattr(Path, "read_text", lambda path: source)
+    test_declarative_parity_catalog()
+
+    if catalog_change == "helpers":
+        return
+    if catalog_change == "missing":
+        source = source.replace("def test_rotate(", "def _rotate(", 1)
+    else:
+        source += (
+            "\n\n@images(dtypes=('float32',), channels=(3,))\n"
+            "def test_unexpected():\n    pass\n"
+        )
+    with pytest.raises(AssertionError):
+        test_declarative_parity_catalog()
 
 
 @pytest.mark.parametrize("name", _CATALOG)

@@ -89,7 +89,7 @@ TEST_P(OpStack, test_NCHW_tensors)
     std::vector<std::vector<nvcv::Byte>> inputVecs;
 
     // generate random input images
-    std::default_random_engine    randEng(0);
+    std::default_random_engine    randEng(0); // NOSONAR: test data only.
     std::uniform_int_distribution rand(0u, 255u);
     std::uniform_int_distribution distribution(1, maxNumberInBatch);
     int                           numberInBatch = distribution(randEng);
@@ -155,7 +155,7 @@ TEST_P(OpStack, test_CHW_tensors)
     nvcv::TensorBatch inTensorBatch(reqs);
 
     // generate random input images
-    std::default_random_engine           randEng(0);
+    std::default_random_engine           randEng(0); // NOSONAR: test data only.
     std::uniform_int_distribution        rand(0u, 255u);
     std::vector<std::vector<nvcv::Byte>> inputVecs;
 
@@ -205,14 +205,6 @@ TEST(OpStack_Negative, invalid_parameters)
     int               height          = 24;
     nvcv::ImageFormat format          = nvcv::FMT_U8;
     int               numberOfTensors = 10;
-
-    int numChannels   = format.numChannels();
-    int bytesPerPixel = 0;
-
-    for (int32_t i = 0; i < numChannels; i++)
-    {
-        bytesPerPixel += format.bitsPerChannel()[i] / 8;
-    }
 
     // generate the output tensor to contain all of the input tensors
     auto              reqs = nvcv::TensorBatch::CalcRequirements(numberOfTensors);
@@ -533,7 +525,7 @@ TEST_P(OpStack, varshape_correct_output)
     inBatch.pushBack(imgSrc.begin(), imgSrc.end());
 
     // generate random input images
-    std::default_random_engine           randEng(0);
+    std::default_random_engine           randEng(0); // NOSONAR: test data only.
     std::uniform_int_distribution        rand(0u, 255u);
     std::vector<std::vector<nvcv::Byte>> inputVecs(numberOfImages);
 

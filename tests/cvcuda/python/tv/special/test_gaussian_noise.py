@@ -15,7 +15,7 @@ def test_gaussian_noise_distribution_and_seed(torch):
     torch.manual_seed(0)
     owner = torch.rand((8, 3, 128, 128), device="cuda")
     source = cvcuda.as_tensor(owner, layout="NCHW")
-    kwargs = dict(mean=0.05, sigma=0.1, clip=False)
+    kwargs = {"mean": 0.05, "sigma": 0.1, "clip": False}
     first = as_torch(
         torch, cvcuda_tv.gaussian_noise(source, seed=98765, **kwargs)
     ).clone()

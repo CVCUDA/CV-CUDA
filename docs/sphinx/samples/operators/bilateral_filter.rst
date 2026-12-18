@@ -77,7 +77,7 @@ Bilateral Filter Application
 .. literalinclude:: ../../../../samples/operators/bilateral_filter.py
    :language: python
    :start-after: docs_tag: begin_bilateral_filter
-   :end-before: docs_tag: end_bilateral_filter
+   :end-before: End of the bilateral filter sample.
    :dedent:
 
 Key points:

@@ -258,12 +258,14 @@ def test_clear_cache_inside_op():
     tensor = cvcuda.Tensor(
         (100, 1500, 1500, 3), cvcuda.Type.U8, cvcuda.TensorLayout.NHWC
     )
-    map = cvcuda.Tensor((100, 1500, 1500, 2), cvcuda.Type.F32, cvcuda.TensorLayout.NHWC)
+    input_map = cvcuda.Tensor(
+        (100, 1500, 1500, 2), cvcuda.Type.F32, cvcuda.TensorLayout.NHWC
+    )
     with cvcuda.Stream():
-        out = cvcuda.remap(tensor, map)
+        out = cvcuda.remap(tensor, input_map)
         cvcuda.clear_cache()
     del tensor
-    del map
+    del input_map
     del out
     gc.collect()
 
@@ -439,7 +441,7 @@ def test_global_cache_limit_is_atomic_across_thread_local_caches():
 def test_cache_external_cacheitem():
     cvcuda.clear_cache()
 
-    input_tensor = np.random.rand(2, 30, 16, 1).astype(np.uint8)
+    input_tensor = RNG.random((2, 30, 16, 1)).astype(np.uint8)
     input_tensor = input_tensor * 255
     input_tensor = cupy.asarray(input_tensor)
     frames_cvcuda = cvcuda.as_tensor(input_tensor, "NHWC")

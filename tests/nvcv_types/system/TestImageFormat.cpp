@@ -65,8 +65,6 @@ struct Params
 
     struct PlaneList
     {
-        PlaneList() = default;
-
         PlaneList(std::initializer_list<PlaneInfo> values)
         {
             auto it = data.begin();
@@ -78,11 +76,6 @@ struct Params
                 }
                 *it++ = value;
             }
-        }
-
-        PlaneInfo &operator[](std::size_t idx)
-        {
-            return data[idx];
         }
 
         const PlaneInfo &operator[](std::size_t idx) const

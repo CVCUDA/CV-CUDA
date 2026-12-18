@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -21,7 +21,8 @@ import cvcuda
 
 def main() -> None:
     # Get the cache limit (in bytes)
-    current_cache_limit = cvcuda.get_cache_limit_inbytes()  # noqa: F841
+    current_cache_limit = cvcuda.get_cache_limit_inbytes()
+    print(f"Cache limit: {current_cache_limit} bytes")
 
     # Set the cache limit (in bytes)
     my_new_cache_limit = 12345  # in bytes

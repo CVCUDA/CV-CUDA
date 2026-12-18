@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2024-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -37,7 +37,7 @@ def test_parallel_resource_submit():
     "inputp, bndboxes",
     [
         (
-            (((3, 224, 224, 4), np.uint8, "NHWC")),
+            ((3, 224, 224, 4), np.uint8, "NHWC"),
             cvcuda.BndBoxesI(
                 boxes=[
                     [
@@ -115,11 +115,11 @@ def test_parallel_bndbox(inputp, bndboxes):
         out = cvcuda.bndbox(input, bndboxes)
         outputs.append(out)
 
-    input = cvcuda.Tensor(*inputp)
+    input_tensor = cvcuda.Tensor(*inputp)
     outputs = []
-    util.run_parallel(bndbox, input)
+    util.run_parallel(bndbox, input_tensor)
 
     for out in outputs:
-        assert out.layout == input.layout
-        assert out.shape == input.shape
-        assert out.dtype == input.dtype
+        assert out.layout == input_tensor.layout
+        assert out.shape == input_tensor.shape
+        assert out.dtype == input_tensor.dtype

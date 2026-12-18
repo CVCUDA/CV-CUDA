@@ -25,17 +25,15 @@ RNG = np.random.default_rng(0)
 
 
 @pytest.mark.parametrize(
-    "format,num_images,min_size,max_size,border,bvalue,basep,scalep,gscale,gshift,eps,flags,ch,dtype,layout",
+    "format,image_batch_params,border,bvalue,basep,scalep,gscale,gshift,eps,flags,ch,dtype,layout",
     [
         (
             cvcuda.Format.RGBA8,
-            1,
-            (10, 10),
-            (20, 20),
+            (1, (10, 10), (20, 20)),
             cvcuda.Border.REPLICATE,
             0,
-            (((1, 1, 1, 4), np.float32, "NHWC")),
-            (((1, 1, 1, 4), np.float32, "NHWC")),
+            ((1, 1, 1, 4), np.float32, "NHWC"),
+            ((1, 1, 1, 4), np.float32, "NHWC"),
             1,
             2,
             3,
@@ -47,13 +45,11 @@ RNG = np.random.default_rng(0)
         (
             # F16 input and output; base/scale stay float32.
             cvcuda.Format.RGBAf16,
-            1,
-            (10, 10),
-            (20, 20),
+            (1, (10, 10), (20, 20)),
             cvcuda.Border.REPLICATE,
             0,
-            (((1, 1, 1, 4), np.float32, "NHWC")),
-            (((1, 1, 1, 4), np.float32, "NHWC")),
+            ((1, 1, 1, 4), np.float32, "NHWC"),
+            ((1, 1, 1, 4), np.float32, "NHWC"),
             1,
             2,
             3,
@@ -65,13 +61,11 @@ RNG = np.random.default_rng(0)
         (
             # Mixed U8 input to F16 output with an NCHW reformat.
             cvcuda.Format.RGBA8,
-            1,
-            (10, 10),
-            (20, 20),
+            (1, (10, 10), (20, 20)),
             cvcuda.Border.REPLICATE,
             0,
-            (((1, 1, 1, 4), np.float32, "NHWC")),
-            (((1, 1, 1, 4), np.float32, "NHWC")),
+            ((1, 1, 1, 4), np.float32, "NHWC"),
+            ((1, 1, 1, 4), np.float32, "NHWC"),
             1,
             2,
             3,
@@ -81,12 +75,15 @@ RNG = np.random.default_rng(0)
             "NCHW",
         ),
     ],
+    ids=[
+        "format0-1-min_size0-max_size0-border0-0-basep0-scalep0-1-2-3-flags0-4-uint8-NHWC",
+        "format1-1-min_size1-max_size1-border1-0-basep1-scalep1-1-2-3-flags1-4-float16-NHWC",
+        "format2-1-min_size2-max_size2-border2-0-basep2-scalep2-1-2-3-flags2-4-float16-NCHW",
+    ],
 )
 def test_op_crop_flip_normalize_reformat_tensor_out(
     format,
-    num_images,
-    min_size,
-    max_size,
+    image_batch_params,
     border,
     bvalue,
     basep,
@@ -99,11 +96,12 @@ def test_op_crop_flip_normalize_reformat_tensor_out(
     dtype,
     layout,
 ):
+    num_images, min_size, max_size = image_batch_params
     base = cvcuda.Tensor(*basep)
     scale = cvcuda.Tensor(*scalep)
-    input = cvcuda.ImageBatchVarShape(num_images)
+    input_batch = cvcuda.ImageBatchVarShape(num_images)
 
-    input.pushback(
+    input_batch.pushback(
         [
             cvcuda.Image(
                 (
@@ -116,8 +114,8 @@ def test_op_crop_flip_normalize_reformat_tensor_out(
         ]
     )
 
-    cropRect = cvcuda.Tensor((num_images, 1, 1, 4), np.int32, "NHWC")
-    flipCode = util.create_tensor(
+    crop_rect = cvcuda.Tensor((num_images, 1, 1, 4), np.int32, "NHWC")
+    flip_code = util.create_tensor(
         (num_images, 1), np.int32, "NC", max_random=1, rng=RNG
     )
     if layout == "NHWC":
@@ -126,12 +124,12 @@ def test_op_crop_flip_normalize_reformat_tensor_out(
         out_shape = (num_images, ch, max_size[0], max_size[1])
 
     out = cvcuda.crop_flip_normalize_reformat(
-        input,
+        input_batch,
         out_shape,
         dtype,
         layout,
-        cropRect,
-        flipCode,
+        crop_rect,
+        flip_code,
         base,
         scale,
         gscale,
@@ -152,9 +150,9 @@ def test_op_crop_flip_normalize_reformat_tensor_out(
 
     tmp = cvcuda.crop_flip_normalize_reformat_into(
         dst=out_tensor,
-        src=input,
-        rect=cropRect,
-        flip_code=flipCode,
+        src=input_batch,
+        rect=crop_rect,
+        flip_code=flip_code,
         base=base,
         scale=scale,
         globalscale=gscale,
@@ -242,9 +240,9 @@ def _cropflipnormalizereformat(
     crop_data = np.zeros((num_images, 1, 1, 4), dtype=np.int32)
     crop_data[..., 2] = size[0]
     crop_data[..., 3] = size[1]
-    cropRect = cvcuda.as_tensor(cupy.asarray(crop_data), "NHWC")
+    crop_rect = cvcuda.as_tensor(cupy.asarray(crop_data), "NHWC")
 
-    flipCode = util.create_tensor(
+    flip_code = util.create_tensor(
         (num_images, 1), np.int32, "NC", max_random=1, rng=RNG
     )
     base = cvcuda.Tensor((1, 1, 1, channels), np.float32, "NHWC")
@@ -260,8 +258,8 @@ def _cropflipnormalizereformat(
         out_shape=out_shape,
         out_dtype=np.float32,
         out_layout=out_layout,
-        rect=cropRect,
-        flip_code=flipCode,
+        rect=crop_rect,
+        flip_code=flip_code,
         base=base,
         scale=scale,
         globalscale=1.0,

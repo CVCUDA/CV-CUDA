@@ -82,28 +82,34 @@ def gold_iou(bbox1, bbox2):
     return iou
 
 
+def _nms_discarded(index, bbox, score, bboxes, scores, iou_threshold):
+    for other_index, (other_bbox, other_score) in enumerate(zip(bboxes, scores)):
+        if other_index == index:
+            continue
+        if gold_iou(bbox, other_bbox) > iou_threshold and (
+            (score < other_score)
+            or (
+                score == other_score
+                and (
+                    gold_area(bbox) < gold_area(other_bbox)
+                    or (
+                        gold_area(bbox) == gold_area(other_bbox) and index > other_index
+                    )
+                )
+            )
+        ):
+            return True
+    return False
+
+
 def gold_nms(in_bboxes, in_scores, score_threshold, iou_threshold):
     out_bboxes = np.zeros(in_bboxes.shape[0:2], dtype=np.uint8)
-    for i, (bboxes, scores) in enumerate(zip(in_bboxes, in_scores)):
-        for j, (bbox1, score1) in enumerate(zip(bboxes, scores)):
-            if score1 < score_threshold:
+    for batch_index, (bboxes, scores) in enumerate(zip(in_bboxes, in_scores)):
+        for index, (bbox, score) in enumerate(zip(bboxes, scores)):
+            if score < score_threshold:
                 continue
-            discard = False
-            for k, (bbox2, score2) in enumerate(zip(bboxes, scores)):
-                if k == j:
-                    continue
-                if gold_iou(bbox1, bbox2) > iou_threshold:
-                    if (score1 < score2) or (
-                        score1 == score2
-                        and (
-                            gold_area(bbox1) < gold_area(bbox2)
-                            or (gold_area(bbox1) == gold_area(bbox2) and j > k)
-                        )
-                    ):
-                        discard = True
-                        break
-            if not discard:
-                out_bboxes[i, j] = 1
+            if not _nms_discarded(index, bbox, score, bboxes, scores, iou_threshold):
+                out_bboxes[batch_index, index] = 1
     return out_bboxes
 
 
@@ -132,10 +138,7 @@ def test_op_nms_content(num_samples, num_bboxes):
 
 
 def _op(src: cvcuda.Tensor) -> cvcuda.Tensor:
-    if src.layout == "NWC":
-        sc_shape = (src.shape[0], src.shape[1], 1)
-    else:
-        sc_shape = (src.shape[0], src.shape[1], 1)
+    sc_shape = (src.shape[0], src.shape[1], 1)
     t_sc = cvcuda.Tensor(sc_shape, cvcuda.Type.F32, "NWC")
     return cvcuda.nms(src, t_sc)
 

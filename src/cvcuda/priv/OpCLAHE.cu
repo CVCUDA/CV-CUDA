@@ -19,6 +19,8 @@
 #include "OpCLAHE.hpp"
 #include "TensorAccessValidation.hpp"
 
+#include "CLAHEColor.cuh"
+
 #include <cvcuda/cuda_tools/BorderVarShapeWrap.hpp>
 #include <cvcuda/cuda_tools/BorderWrap.hpp>
 #include <cvcuda/cuda_tools/TensorWrap.hpp>
@@ -31,7 +33,9 @@
 #include <cub/cub.cuh>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <limits>
 #include <type_traits>
 
 namespace cvcuda::priv {
@@ -456,13 +460,17 @@ static void ValidateTileGrid(int32_t tilesX, int32_t tilesY)
     {
         throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT, "tilesX and tilesY must be >= 1");
     }
+    if (tilesX > std::numeric_limits<int32_t>::max() / 3 || tilesY > 65535)
+    {
+        throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT, "Tile grid exceeds CUDA grid limits");
+    }
 }
 
 static void ValidateClipLimit(float clipLimit)
 {
-    if (!(clipLimit > 0.0))
+    if (!(clipLimit > 0.0) || !std::isfinite(clipLimit))
     {
-        throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT, "clipLimit must be > 0");
+        throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT, "clipLimit must be finite and > 0");
     }
 }
 
@@ -475,7 +483,8 @@ static void ValidateGridZ(int64_t z, const char *what)
 }
 
 static void RunCLAHETensor(const nvcv::TensorDataStridedCuda &inData, const nvcv::TensorDataStridedCuda &outData,
-                           float clipLimit, int32_t tilesX, int32_t tilesY, unsigned char *dLUTs, cudaStream_t stream)
+                           float clipLimit, int32_t tilesX, int32_t tilesY, unsigned char *dLUTs, cudaStream_t stream,
+                           bool lumaOnly)
 {
     auto inAccess  = nvcv::TensorDataAccessStridedImagePlanar::Create(inData);
     auto outAccess = nvcv::TensorDataAccessStridedImagePlanar::Create(outData);
@@ -500,9 +509,9 @@ static void RunCLAHETensor(const nvcv::TensorDataStridedCuda &inData, const nvcv
                               "Input and output must have (N)HWC or (N)CHW layout");
     }
 
-    if (inAccess->numChannels() != 1)
+    if (inAccess->numChannels() != 1 && inAccess->numChannels() != 3)
     {
-        throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT, "CLAHE supports only single-channel tensors");
+        throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT, "CLAHE supports only 1 or 3 channels");
     }
 
     if (inData.dtype() != nvcv::TYPE_U8)
@@ -510,14 +519,31 @@ static void RunCLAHETensor(const nvcv::TensorDataStridedCuda &inData, const nvcv
         throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT, "CLAHE supports only U8 tensors");
     }
 
-    auto src       = nvcv::cuda::CreateTensorWrapNHW<const unsigned char, int64_t>(inData);
-    auto srcBorder = nvcv::cuda::CreateBorderWrapNHW<const unsigned char, NVCV_BORDER_REFLECT101, int64_t>(inData);
-    auto dst       = nvcv::cuda::CreateTensorWrapNHW<unsigned char, int64_t>(outData);
-
     const int32_t batch  = inAccess->numSamples();
     const int32_t width  = inAccess->numCols();
     const int32_t height = inAccess->numRows();
     ValidateGridZ(batch, "Tensor batch");
+
+    if (inAccess->numChannels() == 3)
+    {
+        auto makeView = [](const auto &data, const auto &access)
+        {
+            return clahe::TensorColorView{reinterpret_cast<unsigned char *>(data.basePtr()),
+                                          access.sampleStride(),
+                                          access.rowStride(),
+                                          access.colStride(),
+                                          access.chStride(),
+                                          access.numCols(),
+                                          access.numRows()};
+        };
+        clahe::Run(makeView(inData, *inAccess), makeView(outData, *outAccess), batch, width, height, tilesX, tilesY,
+                   clipLimit, dLUTs, stream, lumaOnly);
+        return;
+    }
+
+    auto src       = nvcv::cuda::CreateTensorWrapNHW<const unsigned char, int64_t>(inData);
+    auto srcBorder = nvcv::cuda::CreateBorderWrapNHW<const unsigned char, NVCV_BORDER_REFLECT101, int64_t>(inData);
+    auto dst       = nvcv::cuda::CreateTensorWrapNHW<unsigned char, int64_t>(outData);
 
     const int32_t padW     = (tilesX - (width % tilesX)) % tilesX;
     const int32_t padH     = (tilesY - (height % tilesY)) % tilesY;
@@ -569,11 +595,18 @@ static void ValidateVarShapeFormat(const nvcv::ImageBatchVarShape &in, const nvc
                                   "Input and output varshape images must match in size and format");
         }
 
-        const auto fmt = in[i].format();
-        if (fmt.planeNumChannels(0) != 1 || fmt.planeDataType(0) != nvcv::TYPE_U8)
+        const auto fmt  = in[i].format();
+        const bool gray = fmt.numPlanes() == 1 && fmt.numChannels() == 1 && fmt.planeDataType(0) == nvcv::TYPE_U8;
+        const bool rgb  = fmt == nvcv::FMT_RGB8 || fmt == nvcv::FMT_RGB8p;
+        if (!gray && !rgb)
         {
             throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT,
-                                  "CLAHE varshape supports only single-channel U8");
+                                  "CLAHE varshape supports only single-channel U8, RGB8, or RGB8p");
+        }
+        if (fmt.numChannels() != in[0].format().numChannels() || fmt.numPlanes() != in[0].format().numPlanes())
+        {
+            throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT,
+                                  "CLAHE varshape images must have the same channel count and number of planes");
         }
     }
 }
@@ -608,15 +641,28 @@ CLAHE::CLAHE(int32_t maxBatchSize, int32_t tilesX, int32_t tilesY)
     , m_tilesY(tilesY)
     , m_deviceBuffers([maxBatchSize, tilesX, tilesY](int)
                       { return std::make_unique<CLAHEDeviceBuffers>(maxBatchSize, tilesX, tilesY); })
+    , m_colorDeviceBuffers([maxBatchSize, tilesX, tilesY](int)
+                           { return std::make_unique<CLAHEDeviceBuffers>(maxBatchSize, tilesX, tilesY, 3); })
 {
     if (m_maxBatchSize < 1)
     {
         throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT, "maxBatchSize must be >= 1");
     }
     ValidateTileGrid(m_tilesX, m_tilesY);
+    const uint64_t tilesPerImage = static_cast<uint64_t>(m_tilesX) * m_tilesY;
+    if (tilesPerImage > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) / kHistBins / m_maxBatchSize)
+    {
+        throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT, "CLAHE LUT dimensions exceed index limits");
+    }
 }
 
 void CLAHE::operator()(cudaStream_t stream, const nvcv::Tensor &in, const nvcv::Tensor &out, float clipLimit) const
+{
+    (*this)(stream, in, out, clipLimit, true);
+}
+
+void CLAHE::operator()(cudaStream_t stream, const nvcv::Tensor &in, const nvcv::Tensor &out, float clipLimit,
+                       bool lumaOnly) const
 {
     CVCUDA_NVTX_RANGE("cvcuda::CLAHE::operator()[Tensor]");
     ValidateClipLimit(clipLimit);
@@ -634,11 +680,18 @@ void CLAHE::operator()(cudaStream_t stream, const nvcv::Tensor &in, const nvcv::
         throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT, "Input batch exceeds maxBatchSize");
     }
 
-    RunCLAHETensor(*inData, *outData, clipLimit, m_tilesX, m_tilesY, m_deviceBuffers.get().luts, stream);
+    auto &buffers = inAccess->numChannels() == 3 && !lumaOnly ? m_colorDeviceBuffers.get() : m_deviceBuffers.get();
+    RunCLAHETensor(*inData, *outData, clipLimit, m_tilesX, m_tilesY, buffers.luts, stream, lumaOnly);
 }
 
 void CLAHE::operator()(cudaStream_t stream, const nvcv::ImageBatchVarShape &in, const nvcv::ImageBatchVarShape &out,
                        float clipLimit) const
+{
+    (*this)(stream, in, out, clipLimit, true);
+}
+
+void CLAHE::operator()(cudaStream_t stream, const nvcv::ImageBatchVarShape &in, const nvcv::ImageBatchVarShape &out,
+                       float clipLimit, bool lumaOnly) const
 {
     CVCUDA_NVTX_RANGE("cvcuda::CLAHE::operator()[ImageBatchVarShape]");
     ValidateClipLimit(clipLimit);
@@ -661,7 +714,20 @@ void CLAHE::operator()(cudaStream_t stream, const nvcv::ImageBatchVarShape &in, 
         throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT, "Output must be varshape image batch");
     }
 
-    RunCLAHEVarShape(*inData, *outData, clipLimit, m_tilesX, m_tilesY, m_deviceBuffers.get().luts, stream);
+    if (in.numImages() > 0 && in[0].format().numChannels() == 3)
+    {
+        ValidateGridZ(in.numImages(), "Varshape batch");
+        const bool            planar = in[0].format().numPlanes() == 3;
+        clahe::BatchColorView source{nvcv::cuda::ImageBatchVarShapeWrap<unsigned char>(*inData), planar};
+        clahe::BatchColorView destination{nvcv::cuda::ImageBatchVarShapeWrap<unsigned char>(*outData), planar};
+        clahe::Run(source, destination, in.numImages(), inData->maxSize().w, inData->maxSize().h, m_tilesX, m_tilesY,
+                   clipLimit, lumaOnly ? m_deviceBuffers.get().luts : m_colorDeviceBuffers.get().luts, stream,
+                   lumaOnly);
+    }
+    else
+    {
+        RunCLAHEVarShape(*inData, *outData, clipLimit, m_tilesX, m_tilesY, m_deviceBuffers.get().luts, stream);
+    }
 }
 
 } // namespace cvcuda::priv

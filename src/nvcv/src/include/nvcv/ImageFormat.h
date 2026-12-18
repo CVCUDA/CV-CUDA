@@ -68,6 +68,12 @@ typedef uint64_t NVCVImageFormat;
 /** Single plane with one 8-bit unsigned integer channel. */
 #define NVCV_IMAGE_FORMAT_U8 NVCV_DETAIL_MAKE_NONCOLOR_FMT1(PL, UNSIGNED, X000, ASSOCIATED, X8)
 
+/** Single plane with two 8-bit unsigned integer channels. */
+#define NVCV_IMAGE_FORMAT_2U8 NVCV_DETAIL_MAKE_NONCOLOR_FMT1(PL, UNSIGNED, XY00, ASSOCIATED, X8_Y8)
+
+/** Two planes with one 8-bit unsigned integer channel each. */
+#define NVCV_IMAGE_FORMAT_2U8p NVCV_DETAIL_MAKE_NONCOLOR_FMT2(PL, UNSIGNED, XY00, ASSOCIATED, X8, X8)
+
 /** Single plane with one block-linear 8-bit unsigned integer channel. */
 #define NVCV_IMAGE_FORMAT_U8_BL NVCV_DETAIL_MAKE_NONCOLOR_FMT1(BL, UNSIGNED, X000, ASSOCIATED, X8)
 
@@ -310,6 +316,12 @@ typedef uint64_t NVCVImageFormat;
 
 /** Planar YUV unsigned 8-bit per channel with full range. */
 #define NVCV_IMAGE_FORMAT_YUV8p_ER NVCV_DETAIL_MAKE_YCbCr_FMT3(BT601_ER, NONE, PL, UNSIGNED, XYZ1, ASSOCIATED, X8, X8, X8)
+
+/** Single pitch-linear plane with interleaved full-range 8-bit grayscale and unassociated alpha. */
+#define NVCV_IMAGE_FORMAT_LA8 NVCV_DETAIL_MAKE_COLOR_FMT1(RGB, UNDEFINED, PL, UNSIGNED, XXXY, UNASSOCIATED, X8_Y8)
+
+/** Two full-resolution pitch-linear planes with full-range 8-bit grayscale and unassociated alpha. */
+#define NVCV_IMAGE_FORMAT_LA8p NVCV_DETAIL_MAKE_COLOR_FMT2(RGB, UNDEFINED, PL, UNSIGNED, XXXY, UNASSOCIATED, X8, X8)
 
 /** Single plane with interleaved RGB 8-bit channel. */
 #define NVCV_IMAGE_FORMAT_RGB8 NVCV_DETAIL_MAKE_COLOR_FMT1(RGB, UNDEFINED, PL, UNSIGNED, XYZ1, ASSOCIATED, X8_Y8_Z8)

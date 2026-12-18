@@ -26,6 +26,11 @@ if(NOT TARGET cvcuda)
 endif()
 
 set(bench_sources
+    ops/BenchDebayer.cpp
+    ops/BenchLUT.cpp
+    ops/BenchAlphaComposite.cpp
+    ops/BenchPaste.cpp
+    ops/BenchElastic.cpp
     ops/BenchMerge.cpp
     ops/BenchSplit.cpp
     ops/BenchTvResize.cpp
@@ -200,7 +205,8 @@ set(BENCH_INTERNAL_MODULES
     axes.py
     baselines.py
     quality.py
-    warmup.py)
+    warmup.py
+    raw_capture.py)
 set(BENCH_INTERNAL_SOURCES "")
 file(MAKE_DIRECTORY "${BENCH_INTERNAL_OUTPUT_DIR}")
 foreach(module IN LISTS BENCH_INTERNAL_MODULES)

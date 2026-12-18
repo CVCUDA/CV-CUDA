@@ -24,6 +24,9 @@ import gc
 import cupy
 
 
+RNG = np.random.default_rng(0)
+
+
 def preprocess(input, out_size):
     frame_nhwc = cvcuda.as_tensor(input, "NHWC")
     resized = cvcuda.resize(
@@ -45,9 +48,9 @@ def preprocess(input, out_size):
 
 def preprocess_into(input, out_size):
     cvcuda.Stream.current.sync()
-    cvcuda_RGBtensor = cvcuda.as_tensor(input, "NHWC")
+    cvcuda_rgb_tensor = cvcuda.as_tensor(input, "NHWC")
     cvcuda.Stream.current.sync()
-    cvcuda_RGBtensor_resized = cvcuda.as_tensor(
+    cvcuda_rgb_tensor_resized = cvcuda.as_tensor(
         cupy.asarray(
             np.zeros(
                 (input.shape[0], out_size[1], out_size[0], input.shape[3]),
@@ -57,8 +60,8 @@ def preprocess_into(input, out_size):
         "NHWC",
     )
     cvcuda.resize_into(
-        cvcuda_RGBtensor_resized,
-        cvcuda_RGBtensor,
+        cvcuda_rgb_tensor_resized,
+        cvcuda_rgb_tensor,
         cvcuda.Interp.LINEAR,
     )
 
@@ -68,18 +71,18 @@ def preprocess_into(input, out_size):
         ),
         "NCHW",
     )
-    cvcuda.reformat_into(cvcuda_nchw, cvcuda_RGBtensor_resized)
+    cvcuda.reformat_into(cvcuda_nchw, cvcuda_rgb_tensor_resized)
     return cvcuda_nchw
 
 
-def generate_images(N, width=None, height=None, random_size=False):
+def generate_images(num_images, width=None, height=None, random_size=False):
     if random_size:
-        w = random.randint(1, 10)
-        h = random.randint(1, 10)
+        w = random.randint(1, 10)  # NOSONAR(S2245) test data only.
+        h = random.randint(1, 10)  # NOSONAR(S2245) test data only.
     else:
         w = width
         h = height
-    return cupy.asarray(np.random.rand(N, h, w, 3).astype(np.uint8))
+    return cupy.asarray(RNG.random((num_images, h, w, 3)).astype(np.uint8))
 
 
 def worker(device_id, task_queue, result_queue):
@@ -112,7 +115,7 @@ def test_random_batch_size():
     result_queue = queue.Queue()
 
     threads = []
-    for i in range(num_threads):
+    for _ in range(num_threads):
         t = threading.Thread(target=worker, args=(device_id, task_queue, result_queue))
         t.start()
         threads.append(t)
@@ -122,10 +125,10 @@ def test_random_batch_size():
     start_time = time.time()
 
     while time.time() - start_time < duration:
-        batch_size = random.randint(5, 10)
-        target_img_width = random.randint(110, 115)
-        target_img_height = random.randint(220, 230)
-        gradient_img_batch = generate_images(N=batch_size, random_size=True)
+        batch_size = random.randint(5, 10)  # NOSONAR(S2245) test data only.
+        target_img_width = random.randint(110, 115)  # NOSONAR(S2245) test data only.
+        target_img_height = random.randint(220, 230)  # NOSONAR(S2245) test data only.
+        gradient_img_batch = generate_images(num_images=batch_size, random_size=True)
         image_size = (target_img_width, target_img_height)
         task_queue.put((gradient_img_batch, image_size))
 
@@ -147,7 +150,7 @@ def test_random_batch_size_into():
     result_queue = queue.Queue()
 
     threads = []
-    for i in range(num_threads):
+    for _ in range(num_threads):
         t = threading.Thread(
             target=worker_into, args=(device_id, task_queue, result_queue)
         )
@@ -159,10 +162,10 @@ def test_random_batch_size_into():
     start_time = time.time()
 
     while time.time() - start_time < duration:
-        batch_size = random.randint(5, 10)
-        target_img_width = random.randint(110, 115)
-        target_img_height = random.randint(220, 230)
-        gradient_img_batch = generate_images(N=batch_size, random_size=True)
+        batch_size = random.randint(5, 10)  # NOSONAR(S2245) test data only.
+        target_img_width = random.randint(110, 115)  # NOSONAR(S2245) test data only.
+        target_img_height = random.randint(220, 230)  # NOSONAR(S2245) test data only.
+        gradient_img_batch = generate_images(num_images=batch_size, random_size=True)
         # print(gradient_img_batch.size())
         image_size = (target_img_width, target_img_height)
         task_queue.put((gradient_img_batch, image_size))

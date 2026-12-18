@@ -31,6 +31,9 @@
 #include <nvcv/Tensor.hpp>
 #include <nvcv/TensorDataAccess.hpp>
 
+#include <array>
+#include <cstdint>
+#include <limits>
 #include <random>
 
 namespace test = nvcv::test;
@@ -200,8 +203,8 @@ static void printChannelRow(const std::vector<uint8_t> &vec, int row, int rowPit
     std::cout << std::endl;
 }
 
-static void printChannel(const std::vector<uint8_t> &vec, int height, int rowPitch, int bytesPerPixel, int channel,
-                         const std::string &name)
+[[maybe_unused]] static void printChannel(const std::vector<uint8_t> &vec, int height, int rowPitch, int bytesPerPixel,
+                                          int channel, const std::string &name)
 {
     std::cout << "\nPrint " << name << " for channel: " << channel << std::endl;
 
@@ -395,7 +398,7 @@ TEST_P(OpGammaContrast, varshape_correct_output)
     bool perChannel = GetParamValue<5>();
 
     // Create input varshape
-    std::default_random_engine            rng;
+    std::default_random_engine            rng; // NOSONAR: test data only.
     std::uniform_int_distribution         udistWidth(ScaledSize(width, 0.8), ScaledSize(width, 1.1));
     std::uniform_int_distribution         udistHeight(ScaledSize(height, 0.8), ScaledSize(height, 1.1));
     std::uniform_real_distribution<float> udistGamma(gamma * 0.8f, 1.f);
@@ -596,7 +599,7 @@ TEST_P(OpGammaContrast_Negative, op)
     int maxChannels = 3;
 
     // Create input varshape
-    std::default_random_engine    rng;
+    std::default_random_engine    rng; // NOSONAR: test data only.
     std::uniform_int_distribution udistWidth(ScaledSize(width, 0.8), ScaledSize(width, 1.1));
     std::uniform_int_distribution udistHeight(ScaledSize(height, 0.8), ScaledSize(height, 1.1));
     std::vector<nvcv::Image>      imgSrc;
@@ -651,7 +654,7 @@ TEST(OpGammaContrast_Negative, varshape_hasDifferentFormat)
     for (const auto &[inputFmtExtra, outputFmtExtra] : testSet)
     {
         // Create input and output
-        std::default_random_engine    randEng;
+        std::default_random_engine    randEng; // NOSONAR: test data only.
         std::uniform_int_distribution rndSrcWidth(ScaledSize(srcWidthBase, 0.8), ScaledSize(srcWidthBase, 1.1));
         std::uniform_int_distribution rndSrcHeight(ScaledSize(srcHeightBase, 0.8), ScaledSize(srcHeightBase, 1.1));
 
@@ -1354,13 +1357,57 @@ void RunGammaContrastTensorPlanarParityCase(nvcv::ImageFormat planarFmt, nvcv::I
     nvcv::Tensor gammaTensor({{nElements}, "N"}, nvcv::TYPE_F32);
     ASSERT_NO_FATAL_FAILURE(UploadGammaTensor(gammaTensor, gammaVec));
 
-    test::planar::RunTensorParity(planarFmt, interleavedFmt, w, h, w, h, numSamples,
-                                  [numSamples, channels, &gammaTensor](cudaStream_t s, const nvcv::Tensor &src,
-                                                                       const nvcv::Tensor &dst, nvcv::ImageFormat)
-                                  {
-                                      cvcuda::GammaContrast op(numSamples, channels);
-                                      EXPECT_NO_THROW(op(s, src, dst, gammaTensor));
-                                  });
+    auto invoke = [numSamples, channels, w, &gammaTensor](cudaStream_t s, const nvcv::Tensor &src,
+                                                          const nvcv::Tensor &dst, nvcv::ImageFormat format)
+    {
+        if (format == nvcv::FMT_RGBf16p && w >= 128)
+        {
+            // A complete 128-pixel tile and 8-byte-aligned rows/planes enter the packed half3 branch.
+            for (const nvcv::Tensor *tensor : {&src, &dst})
+            {
+                auto data = tensor->exportData<nvcv::TensorDataStridedCuda>();
+                ASSERT_TRUE(data);
+                auto access = nvcv::TensorDataAccessStridedImagePlanar::Create(*data);
+                ASSERT_TRUE(access);
+                ASSERT_EQ(0, access->rowStride() % 8);
+                ASSERT_EQ(0, access->chStride() % 8);
+                for (int sample = 0; sample < numSamples; ++sample)
+                {
+                    ASSERT_EQ(std::uintptr_t{0}, reinterpret_cast<std::uintptr_t>(access->sampleData(sample)) & 7);
+                }
+            }
+        }
+        cvcuda::GammaContrast op(numSamples, channels);
+        EXPECT_NO_THROW(op(s, src, dst, gammaTensor));
+    };
+
+    if (interleavedFmt != nvcv::FMT_RGBf16)
+    {
+        test::planar::RunTensorParity(planarFmt, interleavedFmt, w, h, w, h, numSamples, invoke);
+        return;
+    }
+
+    std::vector<std::vector<float>> gold(numSamples);
+    auto makeInput = [interleavedFmt, perChannel, &gammaVec, &gold](int sample, int width, int height, int nch)
+    {
+        std::vector<uint8_t> input(static_cast<size_t>(width) * height * nch * sizeof(__half));
+        test::planar::FillDeterministicValues(input, static_cast<size_t>(sample) * 101 + 1, nvcv::TYPE_F16);
+        const auto inputF = test::HalfBytesToFloat(input);
+        gold[sample].resize(inputF.size());
+        GammaContrastVarShapeCpuOp(gold[sample], width * nch, {width, height}, inputF, width * nch, {width, height},
+                                   interleavedFmt, gammaVec, sample, perChannel);
+        return input;
+    };
+    size_t sample  = 0;
+    auto   compare = [&gold, &sample](const std::vector<uint8_t> &interleaved, const std::vector<uint8_t> &planar)
+    {
+        ASSERT_LT(sample, gold.size());
+        EXPECT_EQ(interleaved, planar);
+        // Reuse the existing FP32 independent gold and 8-half-ULP bound for the pow chain.
+        test::ExpectNearHalfUlps(gold[sample], test::HalfBytesToFloat(interleaved), 8.f);
+        ++sample;
+    };
+    test::planar::RunTensorParity(planarFmt, interleavedFmt, w, h, w, h, numSamples, invoke, makeInput, compare);
 }
 
 } // namespace
@@ -1381,6 +1428,11 @@ NVCV_TEST_SUITE_P(OpGammaContrastTensorPlanar,
     { 72,  54, 2,  true, nvcv::FMT_RGBAf32p, nvcv::FMT_RGBAf32},
     // F16 parity is bit-exact: both layouts run the same float chain and round to half once.
     { 50,  40, 3, false,  nvcv::FMT_RGBf16p,  nvcv::FMT_RGBf16},
+    // Packed half3 body, and packed body plus a scalar tail, for both gamma broadcasts.
+    {128,   3, 2, false,  nvcv::FMT_RGBf16p,  nvcv::FMT_RGBf16},
+    {128,   3, 2,  true,  nvcv::FMT_RGBf16p,  nvcv::FMT_RGBf16},
+    {129,   3, 2, false,  nvcv::FMT_RGBf16p,  nvcv::FMT_RGBf16},
+    {129,   3, 2,  true,  nvcv::FMT_RGBf16p,  nvcv::FMT_RGBf16},
     { 72,  54, 2,  true, nvcv::FMT_RGBAf16p, nvcv::FMT_RGBAf16},
 });
 
@@ -1489,6 +1541,78 @@ TEST_P(OpGammaContrastTensor, correct_output)
         ExpectTensorNear(got, gold, testData.isFloat);
     }
 
+    ASSERT_EQ(cudaSuccess, cudaStreamDestroy(stream));
+}
+
+TEST(OpGammaContrastTensor, rgb_u8_chunk_phase_and_tail_match_gold)
+{
+    constexpr int            samples = 2;
+    constexpr int            height  = 5;
+    const std::vector<float> gammaValues{0.4f, 0.9f, 1.7f, 0.6f, 1.2f, 2.0f};
+    nvcv::Tensor             gammaTensor({{samples * 3}, "N"}, nvcv::TYPE_F32);
+    ASSERT_NO_FATAL_FAILURE(UploadGammaTensor(gammaTensor, gammaValues));
+    cudaStream_t stream{};
+    ASSERT_EQ(cudaSuccess, cudaStreamCreate(&stream));
+    cvcuda::GammaContrast op(samples, 3);
+
+    for (int width = 1; width <= 64; ++width)
+    {
+        for (int rowAlignment : {1, 32})
+        {
+            SCOPED_TRACE(::testing::Message() << width << ":" << rowAlignment);
+            nvcv::Tensor   src(samples, {width, height}, nvcv::FMT_RGB8, nvcv::MemAlignment{}.rowAddr(rowAlignment));
+            nvcv::Tensor   dst(samples, {width, height}, nvcv::FMT_RGB8, nvcv::MemAlignment{}.rowAddr(rowAlignment));
+            TensorTestData testData;
+            ASSERT_NO_FATAL_FAILURE(
+                UploadDeterministicTensorInput(src, samples, width, height, nvcv::FMT_RGB8, testData));
+            ASSERT_NO_THROW(op(stream, src, dst, gammaTensor));
+            ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream));
+            for (int sample = 0; sample < samples; ++sample)
+            {
+                std::vector<uint8_t> actual;
+                std::vector<uint8_t> expected = testData.hostSamples[sample];
+                ASSERT_NO_FATAL_FAILURE(DownloadTensorSample(dst, sample, testData.rowStride, height, actual));
+                GammaContrastVarShapeCpuOpWrapper(expected, testData.rowStride, {width, height},
+                                                  testData.hostSamples[sample], testData.rowStride, {width, height},
+                                                  nvcv::FMT_RGB8, gammaValues, sample, true, testData.dataType);
+                EXPECT_EQ(expected, actual);
+            }
+        }
+    }
+    ASSERT_EQ(cudaSuccess, cudaStreamDestroy(stream));
+}
+
+TEST(OpGammaContrastTensor, rgb_u8_chunk_phase_across_grid_sweeps_matches_gold)
+{
+    constexpr int      samples = 7;
+    constexpr int      width   = 4096;
+    constexpr int      height  = 257;
+    std::vector<float> gammaValues(samples * 3);
+    for (size_t index = 0; index < gammaValues.size(); ++index)
+    {
+        gammaValues[index] = DeterministicGammaValue(index, 0.4f, 2.0f, 61);
+    }
+    nvcv::Tensor gammaTensor({{samples * 3}, "N"}, nvcv::TYPE_F32);
+    ASSERT_NO_FATAL_FAILURE(UploadGammaTensor(gammaTensor, gammaValues));
+    nvcv::Tensor   src(samples, {width, height}, nvcv::FMT_RGB8, nvcv::MemAlignment{}.rowAddr(1));
+    nvcv::Tensor   dst(samples, {width, height}, nvcv::FMT_RGB8, nvcv::MemAlignment{}.rowAddr(1));
+    TensorTestData testData;
+    ASSERT_NO_FATAL_FAILURE(UploadDeterministicTensorInput(src, samples, width, height, nvcv::FMT_RGB8, testData));
+    cudaStream_t stream{};
+    ASSERT_EQ(cudaSuccess, cudaStreamCreate(&stream));
+    cvcuda::GammaContrast op(samples, 3);
+    ASSERT_NO_THROW(op(stream, src, dst, gammaTensor));
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream));
+    for (int sample = 0; sample < samples; ++sample)
+    {
+        std::vector<uint8_t> actual;
+        std::vector<uint8_t> expected = testData.hostSamples[sample];
+        ASSERT_NO_FATAL_FAILURE(DownloadTensorSample(dst, sample, testData.rowStride, height, actual));
+        GammaContrastVarShapeCpuOpWrapper(expected, testData.rowStride, {width, height}, testData.hostSamples[sample],
+                                          testData.rowStride, {width, height}, nvcv::FMT_RGB8, gammaValues, sample,
+                                          true, testData.dataType);
+        EXPECT_EQ(expected, actual);
+    }
     ASSERT_EQ(cudaSuccess, cudaStreamDestroy(stream));
 }
 
@@ -1918,4 +2042,539 @@ TEST(OpGammaContrastTensor, strided_gamma_shape_fallbacks)
     EXPECT_EQ(NVCV_ERROR_INVALID_ARGUMENT, nvcv::ProtectCall([&] { op(stream, src, dst, invalidPerChannel); }));
     ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream));
     ASSERT_EQ(cudaSuccess, cudaStreamDestroy(stream));
+}
+
+namespace {
+
+struct GammaU8Storage
+{
+    nvcv::Tensor         tensor;
+    std::vector<uint8_t> host;
+    int64_t              offset{};
+    int64_t              rowStride{};
+    int64_t              sampleStride{};
+
+    size_t index(int n, int c, int y, int x, int channels) const
+    {
+        return offset + n * sampleStride + y * rowStride + (x * channels + c);
+    }
+};
+
+void MakeGammaU8Storage(GammaU8Storage &storage, int samples, int channels, int height, int width, bool unbatched,
+                        bool padded, uint8_t sentinel)
+{
+    storage.offset       = padded ? 19 : 0;
+    storage.rowStride    = width * channels + (padded ? 11 : 0);
+    storage.sampleStride = (height * storage.rowStride) + (padded ? 17 : 0);
+    storage.host.assign(storage.offset + samples * storage.sampleStride + 23, sentinel);
+    NVCVByte *allocation{};
+    ASSERT_EQ(cudaSuccess, cudaMalloc(reinterpret_cast<void **>(&allocation), storage.host.size()));
+    nvcv::TensorDataStridedCuda::Buffer buffer{};
+    buffer.basePtr = allocation + storage.offset;
+    nvcv::TensorShape shape;
+    shape = unbatched ? nvcv::TensorShape{{height, width, channels}, "HWC"}
+                      : nvcv::TensorShape{{samples, height, width, channels}, "NHWC"};
+    const int shift = unbatched ? 0 : 1;
+    if (!unbatched)
+        buffer.strides[0] = storage.sampleStride;
+    buffer.strides[shift]     = storage.rowStride;
+    buffer.strides[shift + 1] = channels;
+    buffer.strides[shift + 2] = 1;
+    storage.tensor
+        = nvcv::TensorWrapData(nvcv::TensorDataStridedCuda{shape, nvcv::TYPE_U8, buffer},
+                               nvcv::TensorDataCleanupCallback{[allocation](const nvcv::TensorData &)
+                                                               {
+                                                                   EXPECT_EQ(cudaSuccess, cudaFree(allocation));
+                                                               }});
+}
+
+struct GammaU8Case
+{
+    int samples;
+    int channels;
+    int height;
+    int width;
+    int parameterMode;
+};
+
+struct GammaU8Parameters
+{
+    std::vector<float> gammaValues;
+    float              scalarGamma;
+    float              gain;
+    NVCVRoundMode      roundMode;
+};
+
+struct GammaU8Allocations
+{
+    nvcv::Byte *src;
+    nvcv::Byte *dst;
+};
+
+void FillGammaU8InputPlane(GammaU8Storage &src, const GammaU8Case &config, int n, int c)
+{
+    for (int y = 0; y < config.height; ++y)
+        for (int x = 0; x < config.width; ++x)
+            src.host[src.index(n, c, y, x, config.channels)]
+                = static_cast<uint8_t>((x * 13 + y * 37 + c * 53 + n * 71) % 256);
+}
+
+void FillGammaU8Input(GammaU8Storage &src, const GammaU8Case &config)
+{
+    for (int n = 0; n < config.samples; ++n)
+        for (int c = 0; c < config.channels; ++c) FillGammaU8InputPlane(src, config, n, c);
+}
+
+GammaU8Parameters MakeGammaU8Parameters(int gammaElements, int parameterMode, int update)
+{
+    GammaU8Parameters              parameters;
+    constexpr std::array<float, 5> coefficients{0.5f, 0.75f, 1.0f, 1.5f, 2.0f};
+    parameters.gammaValues.resize(gammaElements);
+    for (int i = 0; i < gammaElements; ++i) parameters.gammaValues[i] = coefficients[(i + update * 2) % 5];
+    parameters.scalarGamma = update == 0 ? 0.5f : 1.5f;
+    const float scalarGain = update == 0 ? 0.8f : 1.2f;
+    parameters.gain        = parameterMode == 2 ? scalarGain : 1.0f;
+    parameters.roundMode   = parameterMode == 2 && update == 1 ? NVCV_ROUND_TRUNCATE : NVCV_ROUND_NEAREST;
+    return parameters;
+}
+
+std::array<uint8_t, 256> MakeGammaU8GoldTable(float gamma, float gain, NVCVRoundMode roundMode)
+{
+    std::array<uint8_t, 256> gold;
+    for (int value = 0; value < 256; ++value)
+    {
+        const float scaled
+            = std::min(255.f, std::max(0.f, std::pow(static_cast<float>(value) / 255.f, gamma) * gain * 255.f));
+        gold[value] = static_cast<uint8_t>(roundMode == NVCV_ROUND_TRUNCATE ? std::trunc(scaled) : std::rint(scaled));
+    }
+    return gold;
+}
+
+void FillGammaU8ExpectedPlane(std::vector<uint8_t> &expected, const GammaU8Storage &src, const GammaU8Storage &output,
+                              const GammaU8Case &config, int n, int c, const std::array<uint8_t, 256> &gold)
+{
+    for (int y = 0; y < config.height; ++y)
+        for (int x = 0; x < config.width; ++x)
+            expected[output.index(n, c, y, x, config.channels)]
+                = gold[src.host[src.index(n, c, y, x, config.channels)]];
+}
+
+std::vector<uint8_t> MakeGammaU8Expected(const GammaU8Storage &src, const GammaU8Storage &output,
+                                         const GammaU8Case &config, const GammaU8Parameters &parameters)
+{
+    std::vector<uint8_t> expected = output.host;
+    for (int n = 0; n < config.samples; ++n)
+    {
+        for (int c = 0; c < config.channels; ++c)
+        {
+            const int   gammaIndex = config.parameterMode == 0 ? n * config.channels + c : n;
+            const float gamma = config.parameterMode == 2 ? parameters.scalarGamma : parameters.gammaValues[gammaIndex];
+            // Independent host formula; enumerate its byte domain once for each parameter value.
+            const auto  gold = MakeGammaU8GoldTable(gamma, parameters.gain, parameters.roundMode);
+            FillGammaU8ExpectedPlane(expected, src, output, config, n, c, gold);
+        }
+    }
+    return expected;
+}
+
+void RunGammaU8GoldUpdate(GammaU8Storage &src, GammaU8Storage &output, const GammaU8Case &config,
+                          const GammaU8Parameters &parameters, nvcv::Tensor &gammaTensor, cvcuda::GammaContrast &op,
+                          const GammaU8Allocations &allocations)
+{
+    ASSERT_NO_FATAL_FAILURE(UploadGammaTensor(gammaTensor, parameters.gammaValues));
+    ASSERT_EQ(cudaSuccess, cudaMemcpy(allocations.src, src.host.data(), src.host.size(), cudaMemcpyHostToDevice));
+    ASSERT_EQ(cudaSuccess, cudaMemcpy(allocations.dst, output.host.data(), output.host.size(), cudaMemcpyHostToDevice));
+    if (config.parameterMode == 2)
+        ASSERT_NO_THROW(
+            op(nullptr, src.tensor, output.tensor, parameters.scalarGamma, parameters.gain, parameters.roundMode));
+    else
+        ASSERT_NO_THROW(op(nullptr, src.tensor, output.tensor, gammaTensor));
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(nullptr));
+
+    const auto           expected = MakeGammaU8Expected(src, output, config, parameters);
+    std::vector<uint8_t> actual(output.host.size());
+    ASSERT_EQ(cudaSuccess, cudaMemcpy(actual.data(), allocations.dst, actual.size(), cudaMemcpyDeviceToHost));
+    EXPECT_EQ(expected, actual); // Includes every row/plane/sample gap and allocation guard byte.
+    actual.resize(src.host.size());
+    ASSERT_EQ(cudaSuccess, cudaMemcpy(actual.data(), allocations.src, actual.size(), cudaMemcpyDeviceToHost));
+    EXPECT_EQ(src.host, actual);
+}
+
+void RunGammaU8GoldCase(int samples, int channels, int height, int width, bool unbatched, int storageMode,
+                        int parameterMode)
+{
+    SCOPED_TRACE(::testing::Message() << samples << "x" << height << "x" << width << " C=" << channels << " unbatched="
+                                      << unbatched << " storage=" << storageMode << " parameters=" << parameterMode);
+    const GammaU8Case config{samples, channels, height, width, parameterMode};
+    GammaU8Storage    src;
+    GammaU8Storage    dst;
+    ASSERT_NO_FATAL_FAILURE(
+        MakeGammaU8Storage(src, samples, channels, height, width, unbatched, storageMode == 1, 0xa5));
+    ASSERT_NO_FATAL_FAILURE(
+        MakeGammaU8Storage(dst, samples, channels, height, width, unbatched, storageMode == 0, 0xcd));
+    FillGammaU8Input(src, config);
+
+    auto &output  = dst;
+    auto  srcData = src.tensor.exportData<nvcv::TensorDataStridedCuda>();
+    auto  dstData = output.tensor.exportData<nvcv::TensorDataStridedCuda>();
+    ASSERT_TRUE(srcData && dstData);
+    const GammaU8Allocations allocations{srcData->basePtr() - src.offset, dstData->basePtr() - output.offset};
+    const int                gammaElements = samples * (parameterMode == 0 ? channels : 1);
+    nvcv::Tensor             gammaTensor({{gammaElements}, "N"}, nvcv::TYPE_F32);
+    cvcuda::GammaContrast    op(samples, channels);
+
+    // Reusing both operator and parameter allocation catches stale tables after a gamma update.
+    for (int update = 0; update < 2; ++update)
+    {
+        SCOPED_TRACE(::testing::Message() << "update=" << update);
+        const auto parameters = MakeGammaU8Parameters(gammaElements, parameterMode, update);
+        ASSERT_NO_FATAL_FAILURE(RunGammaU8GoldUpdate(src, output, config, parameters, gammaTensor, op, allocations));
+    }
+}
+
+} // namespace
+
+// TYPE_U8 has byte alignment even when NHWC packs two or four channels into each pixel.
+// An odd row/base address must therefore fall back without dereferencing uchar2/uchar4.
+NVCV_TEST_SUITE_P(OpGammaContrastTensorUnalignedU8,
+                  test::Combine(test::ValueList<int>{2, 4}, test::ValueList<int>{0, 1, 2}, test::ValueList<int>{0, 1},
+                                test::ValueList<bool>{false, true}));
+
+TEST_P(OpGammaContrastTensorUnalignedU8, byte_aligned_pixels_match_independent_gold)
+{
+    const int  channels      = GetParamValue<0>();
+    const int  parameterMode = GetParamValue<1>();
+    const int  storageMode   = GetParamValue<2>();
+    const bool unbatched     = GetParamValue<3>();
+    ASSERT_NO_FATAL_FAILURE(
+        RunGammaU8GoldCase(unbatched ? 1 : 2, channels, 3, 17, unbatched, storageMode, parameterMode));
+}
+
+namespace {
+
+std::array<uint8_t, 256> MakeGammaRgbVarShapeGoldTable(float gamma)
+{
+    if (std::isfinite(gamma) && gamma != 0.f)
+    {
+        return MakeGammaU8GoldTable(gamma, 1.f, NVCV_ROUND_NEAREST);
+    }
+
+    // RGB8 VarShape uses exp2(gamma * log2(x)) through __powf. Unlike std::pow,
+    // its zero-times-infinity endpoints produce NaN, which saturates to byte zero.
+    std::array<uint8_t, 256> gold{};
+    if (std::isnan(gamma) || gamma > 0.f)
+    {
+        gold.fill(0);
+    }
+    else if (std::isinf(gamma))
+    {
+        gold.fill(255);
+        gold[255] = 0;
+    }
+    else
+    {
+        gold.fill(255);
+        gold[0] = 0;
+    }
+    return gold;
+}
+
+struct GammaRgbVarShapeOptions
+{
+    bool perChannel;
+    bool paddedSource;
+    bool inPlace;
+    bool rejectHeight;
+};
+
+struct GammaRgbVarShapeState
+{
+    std::vector<GammaU8Storage> src;
+    std::vector<GammaU8Storage> dst;
+    std::vector<nvcv::Image>    srcImages;
+    std::vector<nvcv::Image>    dstImages;
+    nvcv::ImageBatchVarShape    srcBatch;
+    nvcv::ImageBatchVarShape    dstBatch;
+    nvcv::Tensor                gammaTensor;
+    cvcuda::GammaContrast       op;
+
+    GammaRgbVarShapeState(int samples, bool perChannel)
+        : src(samples)
+        , dst(samples)
+        , srcBatch(samples)
+        , dstBatch(samples)
+        , gammaTensor({{samples * (perChannel ? 3 : 1)}, "N"}, nvcv::TYPE_F32)
+        , op(samples, 3)
+    {
+    }
+};
+
+void MakeGammaRgbVarShapeImage(nvcv::Image &image, const GammaU8Storage &storage, nvcv::Size2D size, int sample)
+{
+    ASSERT_LE(storage.rowStride, std::numeric_limits<int32_t>::max());
+    ASSERT_GE(storage.rowStride, 0);
+    const auto data = storage.tensor.exportData<nvcv::TensorDataStridedCuda>();
+    ASSERT_TRUE(data);
+    nvcv::ImageDataStridedCuda::Buffer buffer{};
+    buffer.numPlanes           = 1;
+    buffer.planes[0].width     = size.w;
+    buffer.planes[0].height    = size.h;
+    buffer.planes[0].rowStride = static_cast<int32_t>(storage.rowStride);
+    buffer.planes[0].basePtr   = reinterpret_cast<NVCVByte *>(data->basePtr() + sample * storage.sampleStride);
+    image                      = nvcv::ImageWrapData(nvcv::ImageDataStridedCuda{nvcv::FMT_RGB8, buffer});
+}
+
+void AppendGammaRgbVarShapeImages(const GammaU8Storage &src, const GammaU8Storage &dst, nvcv::Size2D size, int sample,
+                                  std::vector<nvcv::Image> &srcImages, std::vector<nvcv::Image> &dstImages)
+{
+    nvcv::Image srcImage;
+    nvcv::Image dstImage;
+    ASSERT_NO_FATAL_FAILURE(MakeGammaRgbVarShapeImage(srcImage, src, size, sample));
+    ASSERT_NO_FATAL_FAILURE(MakeGammaRgbVarShapeImage(dstImage, dst, size, sample));
+    srcImages.push_back(srcImage);
+    dstImages.push_back(dstImage);
+}
+
+void InitializeGammaRgbVarShapeSample(GammaRgbVarShapeState &state, int n, nvcv::Size2D size,
+                                      const GammaRgbVarShapeOptions &options)
+{
+    ASSERT_NO_FATAL_FAILURE(MakeGammaU8Storage(state.src[n], 1, 3, size.h, size.w, true, options.paddedSource, 0xa5));
+    if (!options.inPlace)
+    {
+        ASSERT_NO_FATAL_FAILURE(
+            MakeGammaU8Storage(state.dst[n], 1, 3, size.h, size.w, true, !options.paddedSource, 0xcd));
+    }
+    const GammaU8Case config{1, 3, size.h, size.w, options.perChannel ? 0 : 1};
+    FillGammaU8Input(state.src[n], config);
+    ASSERT_NO_FATAL_FAILURE(AppendGammaRgbVarShapeImages(state.src[n], options.inPlace ? state.src[n] : state.dst[n],
+                                                         size, 0, state.srcImages, state.dstImages));
+}
+
+void UploadGammaRgbVarShapeSample(const GammaU8Storage &src, const GammaU8Storage &output, bool inPlace)
+{
+    const auto srcData = src.tensor.exportData<nvcv::TensorDataStridedCuda>();
+    const auto dstData = output.tensor.exportData<nvcv::TensorDataStridedCuda>();
+    ASSERT_EQ(cudaSuccess,
+              cudaMemcpy(srcData->basePtr() - src.offset, src.host.data(), src.host.size(), cudaMemcpyHostToDevice));
+    if (!inPlace)
+    {
+        ASSERT_EQ(cudaSuccess, cudaMemcpy(dstData->basePtr() - output.offset, output.host.data(), output.host.size(),
+                                          cudaMemcpyHostToDevice));
+    }
+}
+
+std::vector<uint8_t> MakeGammaRgbVarShapeExpected(const GammaU8Storage &src, const GammaU8Storage &output,
+                                                  nvcv::Size2D size, const std::vector<float> &gammaValues, int n,
+                                                  const GammaRgbVarShapeOptions &options)
+{
+    auto expected = output.host;
+    if (!options.rejectHeight)
+    {
+        const GammaU8Case config{1, 3, size.h, size.w, options.perChannel ? 0 : 1};
+        for (int c = 0; c < 3; ++c)
+        {
+            const float gamma = gammaValues[options.perChannel ? n * 3 + c : n];
+            const auto  gold  = MakeGammaRgbVarShapeGoldTable(gamma);
+            FillGammaU8ExpectedPlane(expected, src, output, config, 0, c, gold);
+        }
+    }
+    return expected;
+}
+
+void CheckGammaRgbVarShapeSample(const GammaU8Storage &src, const GammaU8Storage &output, nvcv::Size2D size,
+                                 const std::vector<float> &gammaValues, int n, const GammaRgbVarShapeOptions &options)
+{
+    SCOPED_TRACE(n);
+    const auto           expected = MakeGammaRgbVarShapeExpected(src, output, size, gammaValues, n, options);
+    const auto           data     = output.tensor.exportData<nvcv::TensorDataStridedCuda>();
+    std::vector<uint8_t> actual(output.host.size());
+    ASSERT_EQ(cudaSuccess,
+              cudaMemcpy(actual.data(), data->basePtr() - output.offset, actual.size(), cudaMemcpyDeviceToHost));
+    EXPECT_EQ(expected, actual);
+    if (!options.inPlace)
+    {
+        const auto sourceData = src.tensor.exportData<nvcv::TensorDataStridedCuda>();
+        actual.resize(src.host.size());
+        ASSERT_EQ(cudaSuccess,
+                  cudaMemcpy(actual.data(), sourceData->basePtr() - src.offset, actual.size(), cudaMemcpyDeviceToHost));
+        EXPECT_EQ(src.host, actual);
+    }
+}
+
+constexpr std::array<float, 11> kGammaRgbVarShapeCoefficients{0.5f,
+                                                              0.75f,
+                                                              1.f,
+                                                              1.5f,
+                                                              2.f,
+                                                              0.f,
+                                                              -0.f,
+                                                              -1.f,
+                                                              std::numeric_limits<float>::infinity(),
+                                                              std::numeric_limits<float>::quiet_NaN(),
+                                                              -std::numeric_limits<float>::infinity()};
+
+void CaptureGammaLegacyHeightRejection(int height, NVCVStatus &status,
+                                       std::array<char, NVCV_MAX_STATUS_MESSAGE_LENGTH> &message)
+{
+    // CUDA runtimes report different errors for the same rejected legacy grid.
+    // The aligned four-channel path provides an unchanged control for the RGB fallback.
+    nvcv::Image              src({1, height}, nvcv::FMT_RGBA8);
+    nvcv::Image              dst({1, height}, nvcv::FMT_RGBA8);
+    nvcv::ImageBatchVarShape srcBatch(1);
+    nvcv::ImageBatchVarShape dstBatch(1);
+    srcBatch.pushBack(src);
+    dstBatch.pushBack(dst);
+    nvcv::Tensor          gammas({{4}, "N"}, nvcv::TYPE_F32);
+    cvcuda::GammaContrast op(1, 4);
+    ASSERT_NO_FATAL_FAILURE(UploadGammaTensor(gammas, {0.5f, 0.75f, 1.f, 1.5f}));
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(nullptr));
+    ASSERT_EQ(cudaSuccess, cudaGetLastError());
+    status = nvcv::ProtectCall([&op, &srcBatch, &dstBatch, &gammas] { op(nullptr, srcBatch, dstBatch, gammas); });
+    ASSERT_NE(NVCV_SUCCESS, status);
+    ASSERT_EQ(status, nvcvGetLastErrorMessage(message.data(), message.size()));
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(nullptr));
+}
+
+void RunGammaRgbVarShapeGoldUpdate(GammaRgbVarShapeState &state, const std::vector<nvcv::Size2D> &sizes,
+                                   const GammaRgbVarShapeOptions &options, int update)
+{
+    SCOPED_TRACE(::testing::Message() << "perChannel=" << options.perChannel << " paddedSource=" << options.paddedSource
+                                      << " inPlace=" << options.inPlace << " update=" << update);
+    const auto &coefficients = kGammaRgbVarShapeCoefficients;
+    const auto  samples      = static_cast<int>(sizes.size());
+    auto        gammaValues  = std::vector<float>(samples * (options.perChannel ? 3 : 1));
+    for (size_t g = 0; g < gammaValues.size(); ++g)
+    {
+        // These rotations cover every coefficient and channel over the exhaustive byte-domain images.
+        constexpr std::array<size_t, 3> offsets{0, 3, 7};
+        gammaValues[g] = coefficients[(g + offsets[update]) % coefficients.size()];
+    }
+    ASSERT_NO_FATAL_FAILURE(UploadGammaTensor(state.gammaTensor, gammaValues));
+    for (int n = 0; n < samples; ++n)
+    {
+        ASSERT_NO_FATAL_FAILURE(
+            UploadGammaRgbVarShapeSample(state.src[n], options.inPlace ? state.src[n] : state.dst[n], options.inPlace));
+    }
+    if (options.rejectHeight)
+    {
+        NVCVStatus                                       expectedStatus{};
+        std::array<char, NVCV_MAX_STATUS_MESSAGE_LENGTH> expectedMessage{};
+        ASSERT_NO_FATAL_FAILURE(CaptureGammaLegacyHeightRejection(sizes.front().h, expectedStatus, expectedMessage));
+        ASSERT_EQ(cudaSuccess, cudaGetLastError());
+        EXPECT_EQ(expectedStatus,
+                  nvcv::ProtectCall([&] { state.op(nullptr, state.srcBatch, state.dstBatch, state.gammaTensor); }));
+        std::array<char, NVCV_MAX_STATUS_MESSAGE_LENGTH> message{};
+        EXPECT_EQ(expectedStatus, nvcvGetLastErrorMessage(message.data(), message.size()));
+        EXPECT_STREQ(expectedMessage.data(), message.data());
+    }
+    else
+    {
+        ASSERT_NO_THROW(state.op(nullptr, state.srcBatch, state.dstBatch, state.gammaTensor));
+    }
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(nullptr));
+    for (int n = 0; n < samples; ++n)
+    {
+        ASSERT_NO_FATAL_FAILURE(CheckGammaRgbVarShapeSample(state.src[n], options.inPlace ? state.src[n] : state.dst[n],
+                                                            sizes[n], gammaValues, n, options));
+    }
+}
+
+void RunGammaRgbVarShapeGoldCase(const std::vector<nvcv::Size2D> &sizes, bool perChannel, bool paddedSource,
+                                 bool inPlace, bool rejectHeight = false)
+{
+    const auto                    samples = static_cast<int>(sizes.size());
+    auto                          state   = GammaRgbVarShapeState(samples, perChannel);
+    const GammaRgbVarShapeOptions options{perChannel, paddedSource, inPlace, rejectHeight};
+    for (int n = 0; n < samples; ++n)
+    {
+        ASSERT_NO_FATAL_FAILURE(InitializeGammaRgbVarShapeSample(state, n, sizes[n], options));
+    }
+    state.srcBatch.pushBack(state.srcImages.begin(), state.srcImages.end());
+    state.dstBatch.pushBack(state.dstImages.begin(), state.dstImages.end());
+    const int updates = rejectHeight ? 1 : 3;
+    for (int update = 0; update < updates; ++update)
+    {
+        ASSERT_NO_FATAL_FAILURE(RunGammaRgbVarShapeGoldUpdate(state, sizes, options, update));
+    }
+}
+
+} // namespace
+
+TEST(OpGammaContrastVarShape, rgb_u8_exhaustive_values_parameters_and_storage_match_independent_gold)
+{
+    // Odd coprime input steps cover every byte value in each channel of the wider images.
+    // The final ragged image also requires repeated grid-stride ownership in a bounded persistent launch.
+    const std::vector<nvcv::Size2D> sizes{
+        {   1,   1},
+        {  17,   2},
+        { 255,   3},
+        { 256,   4},
+        { 257,   5},
+        { 513,   6},
+        {1025, 257}
+    };
+    for (bool perChannel : {false, true})
+        for (bool paddedSource : {false, true})
+            for (bool inPlace : {false, true})
+                ASSERT_NO_FATAL_FAILURE(RunGammaRgbVarShapeGoldCase(sizes, perChannel, paddedSource, inPlace));
+}
+
+TEST(OpGammaContrastVarShape, rgb_u8_last_legacy_launchable_height_matches_independent_gold)
+{
+    ASSERT_NO_FATAL_FAILURE(RunGammaRgbVarShapeGoldCase(
+        {
+            {1, 65535 * 8}
+    },
+        true, true, false));
+}
+
+TEST(OpGammaContrastVarShape, rgb_u8_above_legacy_height_limit_preserves_invalid_launch)
+{
+    ASSERT_NO_FATAL_FAILURE(RunGammaRgbVarShapeGoldCase(
+        {
+            {1, 65535 * 8 + 1}
+    },
+        true, true, false, true));
+}
+
+TEST(OpGammaContrastVarShape, rgb_u8_large_batch_matches_independent_gold)
+{
+    constexpr int     kSamples = 4097;
+    constexpr int     kWidth   = 1;
+    const GammaU8Case config{kSamples, 3, 1, kWidth, 0};
+    GammaU8Storage    src;
+    GammaU8Storage    dst;
+    ASSERT_NO_FATAL_FAILURE(MakeGammaU8Storage(src, kSamples, 3, 1, kWidth, false, false, 0xa5));
+    ASSERT_NO_FATAL_FAILURE(MakeGammaU8Storage(dst, kSamples, 3, 1, kWidth, false, true, 0xcd));
+    FillGammaU8Input(src, config);
+    const auto srcData = src.tensor.exportData<nvcv::TensorDataStridedCuda>();
+    const auto dstData = dst.tensor.exportData<nvcv::TensorDataStridedCuda>();
+    ASSERT_TRUE(srcData && dstData);
+    std::vector<nvcv::Image> srcImages;
+    std::vector<nvcv::Image> dstImages;
+    for (int n = 0; n < kSamples; ++n)
+    {
+        ASSERT_NO_FATAL_FAILURE(AppendGammaRgbVarShapeImages(src, dst, {kWidth, 1}, n, srcImages, dstImages));
+    }
+    nvcv::ImageBatchVarShape srcBatch(kSamples);
+    nvcv::ImageBatchVarShape dstBatch(kSamples);
+    srcBatch.pushBack(srcImages.begin(), srcImages.end());
+    dstBatch.pushBack(dstImages.begin(), dstImages.end());
+    nvcv::Tensor gammaTensor({{kSamples * 3}, "N"}, nvcv::TYPE_F32);
+    const auto   parameters = MakeGammaU8Parameters(kSamples * 3, 0, 0);
+    ASSERT_NO_FATAL_FAILURE(UploadGammaTensor(gammaTensor, parameters.gammaValues));
+    const auto srcAllocation = srcData->basePtr() - src.offset;
+    const auto dstAllocation = dstData->basePtr() - dst.offset;
+    ASSERT_EQ(cudaSuccess, cudaMemcpy(srcAllocation, src.host.data(), src.host.size(), cudaMemcpyHostToDevice));
+    ASSERT_EQ(cudaSuccess, cudaMemcpy(dstAllocation, dst.host.data(), dst.host.size(), cudaMemcpyHostToDevice));
+    cvcuda::GammaContrast op(kSamples, 3);
+    ASSERT_NO_THROW(op(nullptr, srcBatch, dstBatch, gammaTensor));
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(nullptr));
+    const auto           expected = MakeGammaU8Expected(src, dst, config, parameters);
+    std::vector<uint8_t> actual(dst.host.size());
+    ASSERT_EQ(cudaSuccess, cudaMemcpy(actual.data(), dstAllocation, actual.size(), cudaMemcpyDeviceToHost));
+    EXPECT_EQ(expected, actual);
+    actual.resize(src.host.size());
+    ASSERT_EQ(cudaSuccess, cudaMemcpy(actual.data(), srcAllocation, actual.size(), cudaMemcpyDeviceToHost));
+    EXPECT_EQ(src.host, actual);
 }

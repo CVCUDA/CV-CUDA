@@ -21,6 +21,11 @@ add_subdirectory(priv)
 set(CV_CUDA_LIB_FILES Operator.cpp Types.cpp)
 
 set(CV_CUDA_OP_FILES
+    OpDebayer.cpp
+    OpLUT.cpp
+    OpAlphaComposite.cpp
+    OpPaste.cpp
+    OpElastic.cpp
     OpMerge.cpp
     OpSplit.cpp
     OpTvResize.cpp

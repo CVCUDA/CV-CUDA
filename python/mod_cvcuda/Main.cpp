@@ -606,6 +606,11 @@ NB_MODULE(_cvcuda, m)
 
         // doctag: Operators
         // CV-CUDA Operators
+        ExportOpDebayer(m);
+        ExportOpLUT(m);
+        ExportOpAlphaComposite(m);
+        ExportOpPaste(m);
+        ExportOpElastic(m);
         ExportOpMerge(m);
         ExportOpSplit(m);
         ExportOpTvResize(m);

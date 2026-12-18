@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2024-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -31,6 +31,21 @@ else()
 endif()
 
 include(GNUInstallDirs)
+
+# CMake derives CMAKE_LIBRARY_ARCHITECTURE from the compiler's implicit link directories. GCC on the
+# RHEL-based manylinux images yields none (plain lib/) and Debian toolchains yield the multiarch
+# tuple, but the prebuilt LLVM toolchain reports its own target triple (x86_64-unknown-linux-gnu),
+# which would move the installed libraries and CMake package files to a directory no consumer
+# searches. Map such a triple back to what the host's GCC would give.
+if(CMAKE_LIBRARY_ARCHITECTURE MATCHES "-unknown-")
+    string(REPLACE "-unknown" "" _nvcv_multiarch "${CMAKE_LIBRARY_ARCHITECTURE}")
+    if(IS_DIRECTORY "/usr/lib/${_nvcv_multiarch}")
+        set(CMAKE_LIBRARY_ARCHITECTURE "${_nvcv_multiarch}")
+    else()
+        set(CMAKE_LIBRARY_ARCHITECTURE "")
+    endif()
+    unset(_nvcv_multiarch)
+endif()
 
 set(CMAKE_INSTALL_LIBDIR "lib/${CMAKE_LIBRARY_ARCHITECTURE}")
 set(CMAKE_INSTALL_RPATH ${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_LIBDIR})
@@ -120,7 +135,13 @@ function(setup_dso target version)
     # Reduce executable size ==========================
 
     # Configure the library linker to remove unused code
-    target_link_options(${target} PRIVATE -Wl,--exclude-libs,ALL -Wl,--no-undefined -Wl,--gc-sections -Wl,--as-needed)
+    target_link_options(${target} PRIVATE -Wl,--exclude-libs,ALL -Wl,--gc-sections -Wl,--as-needed)
+    # Clang links its sanitizer runtimes only into executables: an instrumented shared library leaves
+    # the __asan_*/__ubsan_* symbols to the executable that loads it, so it cannot demand
+    # --no-undefined. GCC links the runtimes into the library and keeps the check.
+    if(NOT (ENABLE_SANITIZER AND CMAKE_CXX_COMPILER_ID MATCHES "Clang"))
+        target_link_options(${target} PRIVATE -Wl,--no-undefined)
+    endif()
     # Put each function and it's data into separate linker sections
     target_compile_options(${target} PRIVATE -ffunction-sections -fdata-sections)
 

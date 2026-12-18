@@ -72,9 +72,9 @@ def main() -> None:
     # Layout "HWC" matches the (H, W, 2) shape; the operator sees 2 channels of F32.
     map_tensor = cvcuda.Tensor(map_np.shape, cvcuda.Type.F32, "HWC")
     upload_tensor(map_np, map_tensor)
-    # docs_tag: end_remap_setup
+    # End of the remap setup sample.
 
-    # docs_tag: begin_remap
+    # Begin the remap operator call sample.
     # Apply the remap operator.
     # map_type=ABSOLUTE means map values are absolute source-pixel coordinates.
     # src_interp=LINEAR gives smooth results on continuous displacement fields.
@@ -88,7 +88,7 @@ def main() -> None:
         border=cvcuda.Border.REPLICATE,
     )
     write_image(output_image, args.output)
-    # docs_tag: end_remap
+    # End of the remap sample.
     # docs_tag: end_main
 
 

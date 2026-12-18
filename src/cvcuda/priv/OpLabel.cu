@@ -332,70 +332,133 @@ __global__ void XLabelReduction2D(DstWrap dst, SrcWrap src, ArgWrap<ST> minThres
     }
 }
 
-template<typename DstWrap>
-__global__ void ResolveLabels2D(DstWrap dst, int2 size)
+template<typename Shape>
+__device__ auto LabelGridCoords()
 {
-    int3 gc;
-    gc.x = blockIdx.x * blockDim.x + threadIdx.x;
-    gc.y = blockIdx.y * blockDim.y + threadIdx.y;
-    gc.z = blockIdx.z;
+    if constexpr (std::is_same_v<Shape, int2>)
+    {
+        int3 gc;
+        gc.x = blockIdx.x * blockDim.x + threadIdx.x;
+        gc.y = blockIdx.y * blockDim.y + threadIdx.y;
+        gc.z = blockIdx.z;
+        return gc;
+    }
+    else
+    {
+        int4 gc;
+        gc.x = blockIdx.x * blockDim.x + threadIdx.x;
+        gc.y = blockIdx.y * blockDim.y + threadIdx.y;
+        gc.z = blockIdx.z * blockDim.z + threadIdx.z;
+        gc.w = 0;
+        return gc;
+    }
+}
 
-    if (gc.x >= size.x || gc.y >= size.y)
+template<typename Shape, typename Coord>
+__device__ bool LabelOutside(Coord gc, Shape shape)
+{
+    if constexpr (std::is_same_v<Shape, int2>)
+    {
+        return gc.y >= shape.y || gc.x >= shape.x;
+    }
+    else
+    {
+        return gc.x >= shape.x || gc.y >= shape.y || gc.z >= shape.z;
+    }
+}
+
+template<typename DstWrap, typename Shape>
+__global__ void ResolveLabels(DstWrap dst, Shape shape)
+{
+    auto gc = LabelGridCoords<Shape>();
+
+    if (LabelOutside(gc, shape))
     {
         return;
     }
 
-    dst[gc] = FindRoot(dst.ptr(gc.z), dst[gc]);
+    int batchCount = 1;
+    if constexpr (std::is_same_v<Shape, int4>)
+    {
+        batchCount = shape.w;
+    }
+
+    for (int batch = 0; batch < batchCount; batch++)
+    {
+        int batchIndex = gc.z;
+        if constexpr (std::is_same_v<Shape, int4>)
+        {
+            gc.w       = batch;
+            batchIndex = gc.w;
+        }
+
+        dst[gc] = FindRoot(dst.ptr(batchIndex), dst[gc]);
+    }
 }
 
-template<typename DstWrap, typename SrcWrap, typename ST = typename SrcWrap::ValueType>
-__global__ void ReplaceBgLabels2D(DstWrap dst, SrcWrap src, ArgWrap<ST> bgLabel, ArgWrap<ST> minThresh,
-                                  ArgWrap<ST> maxThresh, int2 size)
+template<typename DstWrap, typename SrcWrap, typename Shape, typename ST = typename SrcWrap::ValueType>
+__global__ void ReplaceBgLabels(DstWrap dst, SrcWrap src, ArgWrap<ST> bgLabel, ArgWrap<ST> minThresh,
+                                ArgWrap<ST> maxThresh, Shape shape)
 {
-    using DT = typename DstWrap::ValueType;
+    using DT              = typename DstWrap::ValueType;
+    using BackgroundLabel = std::conditional_t<std::is_same_v<Shape, int2>, ST, DT>;
 
-    int3 gc;
-    gc.x = blockIdx.x * blockDim.x + threadIdx.x;
-    gc.y = blockIdx.y * blockDim.y + threadIdx.y;
-    gc.z = blockIdx.z;
+    auto gc = LabelGridCoords<Shape>();
 
-    if (gc.x >= size.x || gc.y >= size.y)
+    if (LabelOutside(gc, shape))
     {
         return;
     }
 
     bool hasMinThresh = (minThresh.ptr(0) != nullptr);
     bool hasMaxThresh = (maxThresh.ptr(0) != nullptr);
-    ST   minThreshold = hasMinThresh ? minThresh[gc.z] : 0;
-    ST   maxThreshold = hasMaxThresh ? maxThresh[gc.z] : 0;
 
-    ST pyx = src[gc];
-
-    if (hasMinThresh && hasMaxThresh)
+    int batchCount = 1;
+    if constexpr (std::is_same_v<Shape, int4>)
     {
-        pyx = pyx < minThreshold || pyx > maxThreshold ? 0 : 1;
-    }
-    else if (hasMinThresh)
-    {
-        pyx = pyx < minThreshold ? 0 : 1;
-    }
-    else if (hasMaxThresh)
-    {
-        pyx = pyx > maxThreshold ? 0 : 1;
+        batchCount = shape.w;
     }
 
-    ST backgroundLabel = bgLabel[gc.z];
-
-    // If src has bg label, put it in dst; if dst has bg label, it means a wrong label was assigned to a region,
-    // replace its label by a label never assigned, the stride zero meaning one-element-after-the-end stride
-
-    if (pyx == backgroundLabel)
+    for (int batch = 0; batch < batchCount; batch++)
     {
-        dst[gc] = backgroundLabel;
-    }
-    else if (dst[gc] == (DT)backgroundLabel)
-    {
-        dst[gc] = dst.strides()[0] / sizeof(DT);
+        int batchIndex = gc.z;
+        if constexpr (std::is_same_v<Shape, int4>)
+        {
+            gc.w       = batch;
+            batchIndex = gc.w;
+        }
+
+        ST minThreshold = hasMinThresh ? minThresh[batchIndex] : 0;
+        ST maxThreshold = hasMaxThresh ? maxThresh[batchIndex] : 0;
+
+        ST pixel = src[gc];
+
+        if (hasMinThresh && hasMaxThresh)
+        {
+            pixel = pixel < minThreshold || pixel > maxThreshold ? 0 : 1;
+        }
+        else if (hasMinThresh)
+        {
+            pixel = pixel < minThreshold ? 0 : 1;
+        }
+        else if (hasMaxThresh)
+        {
+            pixel = pixel > maxThreshold ? 0 : 1;
+        }
+
+        BackgroundLabel backgroundLabel = bgLabel[batchIndex];
+
+        // If src has bg label, put it in dst; if dst has bg label, it means a wrong label was assigned to a region,
+        // replace its label by a label never assigned, the stride zero meaning one-element-after-the-end stride
+
+        if (pixel == backgroundLabel)
+        {
+            dst[gc] = backgroundLabel;
+        }
+        else if (dst[gc] == (DT)backgroundLabel)
+        {
+            dst[gc] = dst.strides()[0] / sizeof(DT);
+        }
     }
 }
 
@@ -1075,80 +1138,6 @@ __global__ void XLabelReduction3D(DstWrap dst, SrcWrap src, ArgWrap<ST> minThres
     }
 }
 
-template<typename DstWrap>
-__global__ void ResolveLabels3D(DstWrap dst, int4 shape)
-{
-    int4 gc;
-    gc.x = blockIdx.x * blockDim.x + threadIdx.x;
-    gc.y = blockIdx.y * blockDim.y + threadIdx.y;
-    gc.z = blockIdx.z * blockDim.z + threadIdx.z;
-
-    if (gc.x >= shape.x || gc.y >= shape.y || gc.z >= shape.z)
-    {
-        return;
-    }
-
-    for (gc.w = 0; gc.w < shape.w; gc.w++)
-    {
-        dst[gc] = FindRoot(dst.ptr(gc.w), dst[gc]);
-    }
-}
-
-template<typename DstWrap, typename SrcWrap, typename ST = typename SrcWrap::ValueType>
-__global__ void ReplaceBgLabels3D(DstWrap dst, SrcWrap src, ArgWrap<ST> bgLabel, ArgWrap<ST> minThresh,
-                                  ArgWrap<ST> maxThresh, int4 shape)
-{
-    using DT = typename DstWrap::ValueType;
-
-    int4 gc;
-    gc.x = blockIdx.x * blockDim.x + threadIdx.x;
-    gc.y = blockIdx.y * blockDim.y + threadIdx.y;
-    gc.z = blockIdx.z * blockDim.z + threadIdx.z;
-
-    if (gc.x >= shape.x || gc.y >= shape.y || gc.z >= shape.z)
-    {
-        return;
-    }
-
-    bool hasMinThresh = (minThresh.ptr(0) != nullptr);
-    bool hasMaxThresh = (maxThresh.ptr(0) != nullptr);
-
-    for (gc.w = 0; gc.w < shape.w; gc.w++)
-    {
-        ST minThreshold = hasMinThresh ? minThresh[gc.w] : 0;
-        ST maxThreshold = hasMaxThresh ? maxThresh[gc.w] : 0;
-
-        ST pzyx = src[gc];
-
-        if (hasMinThresh && hasMaxThresh)
-        {
-            pzyx = pzyx < minThreshold || pzyx > maxThreshold ? 0 : 1;
-        }
-        else if (hasMinThresh)
-        {
-            pzyx = pzyx < minThreshold ? 0 : 1;
-        }
-        else if (hasMaxThresh)
-        {
-            pzyx = pzyx > maxThreshold ? 0 : 1;
-        }
-
-        DT backgroundLabel = bgLabel[gc.w];
-
-        // If src has bg label, put it in dst; if dst has bg label, it means a wrong label was assigned to a
-        // region, replace its label by a label never assigned, i.e. one-element-after-the-end stride
-
-        if (pzyx == backgroundLabel)
-        {
-            dst[gc] = backgroundLabel;
-        }
-        else if (dst[gc] == (DT)backgroundLabel)
-        {
-            dst[gc] = dst.strides()[0] / sizeof(DT);
-        }
-    }
-}
-
 template<typename StatsWrap, typename DstWrap, typename ST, typename DT = typename DstWrap::ValueType>
 __global__ void CountLabels3D(ArgWrap<DT> count, StatsWrap stats, DstWrap dst, ArgWrap<ST> bgLabel, int4 shape,
                               int maxCapacity)
@@ -1604,12 +1593,12 @@ inline void RunLabelForType(cudaStream_t stream, const nvcv::TensorDataStridedCu
         XLabelReduction2D<<<redBlocksX, larThreads, 0, stream>>>(dstWrap, srcWrap, minThreshWrap, maxThreshWrap,
                                                                  sizeWH);
 
-        ResolveLabels2D<<<labBlocks, larThreads, 0, stream>>>(dstWrap, sizeWH);
+        ResolveLabels<<<labBlocks, larThreads, 0, stream>>>(dstWrap, sizeWH);
 
         if (bgLabel && !count)
         {
-            ReplaceBgLabels2D<<<labBlocks, larThreads, 0, stream>>>(dstWrap, srcWrap, bgLabelWrap, minThreshWrap,
-                                                                    maxThreshWrap, sizeWH);
+            ReplaceBgLabels<<<labBlocks, larThreads, 0, stream>>>(dstWrap, srcWrap, bgLabelWrap, minThreshWrap,
+                                                                  maxThreshWrap, sizeWH);
         }
         if (count)
         {
@@ -1671,12 +1660,12 @@ inline void RunLabelForType(cudaStream_t stream, const nvcv::TensorDataStridedCu
         XLabelReduction3D<<<redBlocksX, larThreads, 0, stream>>>(dstWrap, srcWrap, minThreshWrap, maxThreshWrap,
                                                                  shapeWHDN);
 
-        ResolveLabels3D<<<labBlocks, larThreads, 0, stream>>>(dstWrap, shapeWHDN);
+        ResolveLabels<<<labBlocks, larThreads, 0, stream>>>(dstWrap, shapeWHDN);
 
         if (bgLabel)
         {
-            ReplaceBgLabels3D<<<labBlocks, larThreads, 0, stream>>>(dstWrap, srcWrap, bgLabelWrap, minThreshWrap,
-                                                                    maxThreshWrap, shapeWHDN);
+            ReplaceBgLabels<<<labBlocks, larThreads, 0, stream>>>(dstWrap, srcWrap, bgLabelWrap, minThreshWrap,
+                                                                  maxThreshWrap, shapeWHDN);
         }
         if (count)
         {

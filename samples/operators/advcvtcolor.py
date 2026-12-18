@@ -56,7 +56,7 @@ def main() -> None:
     )
 
     write_image(output_image, args.output)
-    # docs_tag: end_advcvtcolor
+    # End of the advcvtcolor sample.
     # docs_tag: end_main
 
 

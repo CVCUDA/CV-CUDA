@@ -856,8 +856,14 @@ private:
     {
         const float fsx1 = GetElement<kCoordMap.id[0]>(c) * m_scaleX;
         const float fsy1 = GetElement<kCoordMap.id[1]>(c) * m_scaleY;
+        // Preserve endpoint rounding when an edge predicate recomputes the coordinate.
+#ifdef __CUDA_ARCH__
+        const float fsx2 = __fadd_rn(fsx1, m_scaleX);
+        const float fsy2 = __fadd_rn(fsy1, m_scaleY);
+#else
         const float fsx2 = fsx1 + m_scaleX;
         const float fsy2 = fsy1 + m_scaleY;
+#endif
 
         return {fsx1,
                 fsy1,

@@ -1199,7 +1199,7 @@ TYPED_TEST(BorderWrapFullTensorWrap3DTest, correct_fill)
 
     std::vector<uint8_t> srcVec(srcSizeBytes);
 
-    std::default_random_engine             randEng{0};
+    std::default_random_engine             randEng{0}; // NOSONAR: test data only.
     std::uniform_int_distribution<uint8_t> srcRand{0u, 255u};
     std::ranges::generate(srcVec, [&srcRand, &randEng]() { return srcRand(randEng); });
 
@@ -1320,7 +1320,7 @@ TYPED_TEST(BorderWrapFullTensorWrap4DTest, correct_fill)
 
     std::vector<uint8_t> srcVec(srcSizeBytes);
 
-    std::default_random_engine             randEng{0};
+    std::default_random_engine             randEng{0}; // NOSONAR: test data only.
     std::uniform_int_distribution<uint8_t> srcRand{0u, 255u};
     std::ranges::generate(srcVec, [&srcRand, &randEng]() { return srcRand(randEng); });
 

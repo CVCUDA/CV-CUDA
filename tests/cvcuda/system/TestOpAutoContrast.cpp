@@ -555,7 +555,7 @@ TYPED_TEST(OpAutoContrast, tensor_correct_output)
     std::vector<uint8_t> refVec(bufSize, uint8_t{0});
     std::vector<uint8_t> dstVec(bufSize, uint8_t{0});
 
-    std::mt19937_64 rng(12345);
+    std::mt19937_64 rng(12345); // NOSONAR: test data only.
     for (int s = 0; s < numSamples; ++s)
     {
         FillRandomSample<T>(srcVec.data() + s * sampleStride, width, height, rowStride, rng);
@@ -605,7 +605,7 @@ TYPED_TEST(OpAutoContrast, varshape_correct_output)
 
     std::uniform_int_distribution randW(baseW / 2 + 1, baseW * 3 / 2 + 1);
     std::uniform_int_distribution randH(baseH / 2 + 1, baseH * 3 / 2 + 1);
-    std::mt19937_64               rng(12345);
+    std::mt19937_64               rng(12345); // NOSONAR: test data only.
 
     ASSERT_EQ(sizeof(T), fmt.planePixelStrideBytes(0));
 
@@ -740,7 +740,7 @@ TEST(OpAutoContrast, single_channel_stretch)
     std::vector<uint8_t> refVec(bufSize, uint8_t{0});
     std::vector<uint8_t> dstVec(bufSize, uint8_t{0});
 
-    std::mt19937_64 rng(7);
+    std::mt19937_64 rng(7); // NOSONAR: test data only.
     for (int s = 0; s < 2; ++s)
     {
         // Narrow input range so auto-contrast meaningfully stretches it.

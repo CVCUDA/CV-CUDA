@@ -58,7 +58,7 @@ def test_a_quiet_drift_inside_the_committed_band_is_reported():
     outcome = _series(steady + drifted)
 
     assert outcome is not None
-    baseline, recent, shift_pct, spread_pct, sigmas = outcome
+    _, _, shift_pct, spread_pct, sigmas = outcome
     # Well inside the +/-10% gate, so CI would say nothing about it.
     assert 4.0 < shift_pct < 6.0
     assert spread_pct < 1.0

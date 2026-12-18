@@ -37,7 +37,14 @@ An optimization MR is not ready unless all four hold.
    default. Up to **10 MB** of peak attributable growth is
    automatically allowed if no new runtime CUDA allocation/free path is added.
    Anything larger, or any new allocation/free path, requires explicit human
-   review before submission.
+   review before submission. The memory collector retains raw unattributed byte
+   totals and compares their allocation-event multisets by memory kind, size,
+   and count. Identical events (including module/static toolchain events) do not
+   require review; any multiset change does, even when byte totals match. Legacy
+   records without event multisets remain conservative: nonzero unattributed
+   bytes require review and must be recollected for an automatic pass. SQLite
+   exports must include `CUDA_GPU_MEMORY_USAGE_EVENTS.memKind`; otherwise the
+   collector rejects the report and requests a current Nsight Systems export.
 
 ## Definitions
 
@@ -69,8 +76,10 @@ An optimization MR is not ready unless all four hold.
 - **Noise band**: the per-config noise/parity gate reported by the benchmark
   harness; see [bench/README.md](../../bench/README.md). A benchmark change is real
   only when it clears this band. A regression is a slowdown beyond this band.
-- **At ridge**: profiled near the hardware limit, typically about 90% or higher
-  `BWUtil` / SOL for memory-bound kernels, with no meaningful headroom left.
+- **At ridge**: profiled near the measured practical ceiling for the relevant
+  GPU and access pattern, with no meaningful headroom under the stated traffic
+  model. Declared `BWUtil` or aggregate SOL alone is insufficient; reconcile
+  actual DRAM traffic and alternatives with [Model SOL](../skills/op-tools/reference/optimize-op-sol.md).
 - **Triaged**: left unoptimized for a measurement-backed reason, never for an
   unprofiled "low ROI" estimate.
 
@@ -322,6 +331,12 @@ that section only when the gate reports `GAP` or `MANUAL`.
 Formatting-only C++/CUDA implementation edits do not require a `perf:` subject;
 ODO-6 detects a conservative token-equivalent subset. New files, mode changes,
 and semantic edits keep the normal requirement.
+
+A single-parent commit that restores every private operator implementation file
+it touches byte-for-byte to the commit parent's merge-base with the target
+branch is a rollback, not a kept optimization. ODO-6 accepts that restoration
+without a `perf:` subject; any other implementation change still needs the
+normal subject and evidence.
 
 If a correctness bug in the operator kernel is fixed during the campaign,
 preserve the bug-fix workflow as an immediate `test(<operator>):` then

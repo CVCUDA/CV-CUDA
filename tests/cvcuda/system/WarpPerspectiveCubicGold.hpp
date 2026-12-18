@@ -40,9 +40,9 @@ inline uint8_t QuantizeCubicNumerator(int64_t numerator)
     {
         return 255;
     }
-    int64_t       rounded   = numerator / denominator;
-    const int64_t remainder = numerator % denominator;
-    if (remainder > denominator / 2 || (remainder == denominator / 2 && rounded % 2 != 0))
+    int64_t rounded = numerator / denominator;
+    if (const int64_t remainder = numerator % denominator;
+        remainder > denominator / 2 || (remainder == denominator / 2 && rounded % 2 != 0))
     {
         ++rounded;
     }

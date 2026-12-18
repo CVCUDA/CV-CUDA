@@ -44,7 +44,10 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import review_op  # noqa: E402  (sibling module, same tools/ dir)
+import review_op  # noqa: E402
+
+
+RUN_MKOP_SH_TEXT = "Run mkop.sh."
 
 MAKE_OP_GUIDE = ".agents/guidance/MAKE_OP_GUIDELINES.md"
 PASS, GAP, NA, MANUAL, REC = (
@@ -136,6 +139,7 @@ def bench_dtype_canon(name, exact=False):
         ("float16", "f16"),
         ("double", "f64"),
         ("float64", "f64"),
+        ("float32", "f32"),
         ("float", "f32"),
     ]
     for stem, canon in table:
@@ -153,6 +157,8 @@ def fmt_channels(text):
         numbered = re.fullmatch(r"FMT_([2-4])[USF]\d+", tok)
         if numbered:
             chans.add(int(numbered.group(1)))
+        elif tok in {"FMT_LA8", "FMT_LA8p"}:
+            chans.add(2)
         elif "RGBA" in tok or "BGRA" in tok:
             chans.add(4)
         elif "RGB" in tok or "BGR" in tok:
@@ -165,13 +171,13 @@ def fmt_channels(text):
 
 
 # --------------------------------------------------------------------- extra operator paths
-def extra_paths(P):
+def extra_paths(operator_paths):
     """Scaffold paths not on review_op.OpPaths."""
     return {
-        "capi_impl": REPO / f"src/cvcuda/Op{P.Op}.cpp",
-        "priv_hpp": REPO / f"src/cvcuda/priv/Op{P.Op}.hpp",
-        "priv_cpp": REPO / f"src/cvcuda/priv/Op{P.Op}.cpp",
-        "priv_cu": REPO / f"src/cvcuda/priv/Op{P.Op}.cu",
+        "capi_impl": REPO / f"src/cvcuda/Op{operator_paths.Op}.cpp",
+        "priv_hpp": REPO / f"src/cvcuda/priv/Op{operator_paths.Op}.hpp",
+        "priv_cpp": REPO / f"src/cvcuda/priv/Op{operator_paths.Op}.cpp",
+        "priv_cu": REPO / f"src/cvcuda/priv/Op{operator_paths.Op}.cu",
         "cml_lib": REPO / "src/cvcuda/CMakeLists.txt",
         "cml_priv": REPO / "src/cvcuda/priv/CMakeLists.txt",
         "cml_test": REPO / "tests/cvcuda/system/CMakeLists.txt",
@@ -206,10 +212,10 @@ def exists_f(p):
 STUB_BRIEF = "Defines types and functions to handle the"
 
 
-def check_spec(P, bare):
+def check_spec(operator_paths, bare):
     out = []
     g = ".agents/guidance/MAKE_OP_GUIDELINES.md#spec / Part 0"
-    htext = read(P.header) or ""
+    htext = read(operator_paths.header) or ""
 
     def spec_finding(fid, ok, summary_ok, summary_bad, evidence, fix):
         if bare:
@@ -239,7 +245,7 @@ def check_spec(P, bare):
             bool(htext) and not brief_stub,
             "Header @brief authored (real semantics)",
             "Header @brief is still the mkop stub",
-            f"{rel(P.header)}",
+            f"{rel(operator_paths.header)}",
             "Author the @brief with the operator's real semantics (Part 0).",
         )
     )
@@ -258,7 +264,7 @@ def check_spec(P, bare):
             oracle,
             "Reference oracle cited (or explicitly waived)",
             "No reference-oracle citation/waiver in the header",
-            f"{rel(P.header)}",
+            f"{rel(operator_paths.header)}",
             "Cite a reference oracle (e.g. 'Reference: torchvision invert') or record a waiver.",
         )
     )
@@ -277,7 +283,7 @@ def check_spec(P, bare):
             matrix_ok,
             "Limitations matrix declared (no TODO rows)",
             "Limitations matrix not declared / still has TODO rows",
-            f"{rel(P.header)}",
+            f"{rel(operator_paths.header)}",
             "Fill the Doxygen Limitations table with the approved support matrix.",
         )
     )
@@ -297,29 +303,46 @@ def check_spec(P, bare):
 
 
 # ============================================================================ SCAFFOLD domain
-def check_scaffold(P, X):
-    out = []
-    g = ".agents/guidance/MAKE_OP_GUIDELINES.md#scaffold / make_operator.rst"
-
-    def present(fid, path, desc, fix):
-        ok = path.exists()
-        return Finding(
-            fid,
-            "scaffold",
-            PASS if ok else GAP,
-            desc + (" present" if ok else " MISSING"),
-            rel(path) + ("" if ok else " (missing)"),
-            g,
-            "" if ok else fix,
-        )
-
-    out.append(
-        present("SCF-1", P.header, "Public C API header", "Run tools/mkop/mkop.sh.")
+def _scaffold_present(fid, path, desc, fix, guidance):
+    ok = path.exists()
+    return Finding(
+        fid,
+        "scaffold",
+        PASS if ok else GAP,
+        desc + (" present" if ok else " MISSING"),
+        rel(path) + ("" if ok else " (missing)"),
+        guidance,
+        "" if ok else fix,
     )
-    out.append(present("SCF-2", P.hpp, "Public C++ header", "Run mkop.sh."))
-    out.append(present("SCF-3", X["capi_impl"], "C API implementation", "Run mkop.sh."))
+
+
+def _scaffold_file_findings(operator_paths, scaffold_paths, guidance):
+    out = []
+    out.append(
+        _scaffold_present(
+            "SCF-1",
+            operator_paths.header,
+            "Public C API header",
+            "Run tools/mkop/mkop.sh.",
+            guidance,
+        )
+    )
+    out.append(
+        _scaffold_present(
+            "SCF-2", operator_paths.hpp, "Public C++ header", RUN_MKOP_SH_TEXT, guidance
+        )
+    )
+    out.append(
+        _scaffold_present(
+            "SCF-3",
+            scaffold_paths["capi_impl"],
+            "C API implementation",
+            RUN_MKOP_SH_TEXT,
+            guidance,
+        )
+    )
     # SCF-4 priv impl: .cpp or .cu (author's choice)
-    priv_ok = X["priv_cpp"].exists() or X["priv_cu"].exists()
+    priv_ok = scaffold_paths["priv_cpp"].exists() or scaffold_paths["priv_cu"].exists()
     out.append(
         Finding(
             "SCF-4",
@@ -330,25 +353,62 @@ def check_scaffold(P, X):
                 if priv_ok
                 else "Private implementation MISSING"
             ),
-            rel(X["priv_cu"]) if X["priv_cu"].exists() else rel(X["priv_cpp"]),
-            g,
-            "" if priv_ok else "Run mkop.sh.",
+            (
+                rel(scaffold_paths["priv_cu"])
+                if scaffold_paths["priv_cu"].exists()
+                else rel(scaffold_paths["priv_cpp"])
+            ),
+            guidance,
+            "" if priv_ok else RUN_MKOP_SH_TEXT,
         )
     )
-    out.append(present("SCF-5", X["priv_hpp"], "Private header", "Run mkop.sh."))
-    out.append(present("SCF-6", P.test_cpp, "C++ system test", "Run mkop.sh."))
     out.append(
-        present(
+        _scaffold_present(
+            "SCF-5",
+            scaffold_paths["priv_hpp"],
+            "Private header",
+            RUN_MKOP_SH_TEXT,
+            guidance,
+        )
+    )
+    out.append(
+        _scaffold_present(
+            "SCF-6",
+            operator_paths.test_cpp,
+            "C++ system test",
+            RUN_MKOP_SH_TEXT,
+            guidance,
+        )
+    )
+    out.append(
+        _scaffold_present(
             "SCF-7",
-            P.pybind,
+            operator_paths.pybind,
             "Python binding (under operators/)",
             "Run mkop.sh (binding lives in operators/).",
+            guidance,
         )
     )
-    out.append(present("SCF-8", P.test_py, "Python test", "Run mkop.sh."))
+    out.append(
+        _scaffold_present(
+            "SCF-8", operator_paths.test_py, "Python test", RUN_MKOP_SH_TEXT, guidance
+        )
+    )
     # SCF-9 bench files
-    bench_ok = P.bench_cpp.exists() and P.bench_py.exists() and P.bench_cfg.exists()
-    miss = [rel(p) for p in (P.bench_cpp, P.bench_py, P.bench_cfg) if not p.exists()]
+    bench_ok = (
+        operator_paths.bench_cpp.exists()
+        and operator_paths.bench_py.exists()
+        and operator_paths.bench_cfg.exists()
+    )
+    miss = [
+        rel(path)
+        for path in (
+            operator_paths.bench_cpp,
+            operator_paths.bench_py,
+            operator_paths.bench_cfg,
+        )
+        if not path.exists()
+    ]
     out.append(
         Finding(
             "SCF-9",
@@ -360,29 +420,30 @@ def check_scaffold(P, X):
                 else "Bench files MISSING: " + ", ".join(miss)
             ),
             "bench cpp/py/json present" if bench_ok else ", ".join(miss),
-            g,
+            guidance,
             "" if bench_ok else "Run mkop.sh (emits bench stubs).",
         )
     )
+    return out
 
-    # wiring
-    def wired(fid, path, pattern, desc, fix):
-        txt = read(path)
-        ok = bool(grep(pattern, txt))
-        return Finding(
-            fid,
-            "scaffold",
-            PASS if ok else GAP,
-            desc + (" wired" if ok else " NOT wired"),
-            f"{rel(path)}: /{pattern}/" + ("" if ok else " (not found)"),
-            g,
-            "" if ok else fix,
+
+def _scaffold_cpp_wiring_findings(operator_paths, scaffold_paths, guidance):
+    out = []
+    lib = bool(
+        grep(rf"Op{re.escape(operator_paths.Op)}\.cpp", read(scaffold_paths["cml_lib"]))
+    )
+    privc = bool(
+        grep(
+            rf"Op{re.escape(operator_paths.Op)}\.c(pp|u)",
+            read(scaffold_paths["cml_priv"]),
         )
-
-    # SCF-10 lib/priv/test cmake
-    lib = bool(grep(rf"Op{re.escape(P.Op)}\.cpp", read(X["cml_lib"])))
-    privc = bool(grep(rf"Op{re.escape(P.Op)}\.c(pp|u)", read(X["cml_priv"])))
-    testc = bool(grep(rf"TestOp{re.escape(P.Op)}\.cpp", read(X["cml_test"])))
+    )
+    testc = bool(
+        grep(
+            rf"TestOp{re.escape(operator_paths.Op)}\.cpp",
+            read(scaffold_paths["cml_test"]),
+        )
+    )
     scf10_ok = lib and privc and testc
     out.append(
         Finding(
@@ -395,14 +456,33 @@ def check_scaffold(P, X):
                 else "Lib/priv/test CMake wiring incomplete"
             ),
             f"lib={lib} priv={privc} test={testc}",
-            g,
+            guidance,
             "" if scf10_ok else "Ensure Op/TestOp entries are in the three CMakeLists.",
         )
     )
-    # SCF-11 python module wiring
-    pm = bool(grep(rf"ExportOp{re.escape(P.Op)}\b", read(X["py_main"])))
-    ph = bool(grep(rf"ExportOp{re.escape(P.Op)}\b", read(X["py_ops_hpp"])))
-    pc = bool(grep(rf"operators/Op{re.escape(P.Op)}\.cpp", read(X["cml_py"])))
+    return out
+
+
+def _scaffold_python_wiring_findings(operator_paths, scaffold_paths, guidance):
+    out = []
+    pm = bool(
+        grep(
+            rf"ExportOp{re.escape(operator_paths.Op)}\b",
+            read(scaffold_paths["py_main"]),
+        )
+    )
+    ph = bool(
+        grep(
+            rf"ExportOp{re.escape(operator_paths.Op)}\b",
+            read(scaffold_paths["py_ops_hpp"]),
+        )
+    )
+    pc = bool(
+        grep(
+            rf"operators/Op{re.escape(operator_paths.Op)}\.cpp",
+            read(scaffold_paths["cml_py"]),
+        )
+    )
     scf11_ok = pm and ph and pc
     out.append(
         Finding(
@@ -415,7 +495,7 @@ def check_scaffold(P, X):
                 else "Python module wiring incomplete"
             ),
             f"Main={pm} Operators.hpp={ph} CMake(operators/)={pc}",
-            g,
+            guidance,
             (
                 ""
                 if scf11_ok
@@ -423,11 +503,25 @@ def check_scaffold(P, X):
             ),
         )
     )
-    # SCF-12 bench wiring
-    bc = bool(grep(rf"ops/Bench{re.escape(P.Op)}\.cpp", read(X["cml_bench_cpp"])))
-    bp = bool(grep(rf"ops/bench_{re.escape(P.op)}\.py", read(X["cml_bench_py"])))
-    manifest = review_op.load_bench_cfg(X["bench_params"]) or {}
-    bm = P.op in (manifest.get("operators") or {})
+    return out
+
+
+def _scaffold_bench_wiring_findings(operator_paths, scaffold_paths, guidance):
+    out = []
+    bc = bool(
+        grep(
+            rf"ops/Bench{re.escape(operator_paths.Op)}\.cpp",
+            read(scaffold_paths["cml_bench_cpp"]),
+        )
+    )
+    bp = bool(
+        grep(
+            rf"ops/bench_{re.escape(operator_paths.op)}\.py",
+            read(scaffold_paths["cml_bench_py"]),
+        )
+    )
+    manifest = review_op.load_bench_cfg(scaffold_paths["bench_params"]) or {}
+    bm = operator_paths.op in (manifest.get("operators") or {})
     scf12_ok = bc and bp and bm
     out.append(
         Finding(
@@ -436,7 +530,7 @@ def check_scaffold(P, X):
             PASS if scf12_ok else GAP,
             "Bench wiring present" if scf12_ok else "Bench wiring incomplete",
             f"cpp_cmake={bc} py_cmake={bp} manifest={bm}",
-            g,
+            guidance,
             (
                 ""
                 if scf12_ok
@@ -444,19 +538,34 @@ def check_scaffold(P, X):
             ),
         )
     )
-    # SCF-13 docs rows
+    return out
+
+
+def _scaffold_doc_findings(operator_paths, guidance):
+    out = []
     oplist = read(REPO / "docs/sphinx/operator_list.rst") or ""
     ops = read(REPO / "docs/sphinx/modules/python/operators.rst") or ""
-    rel_row = bool(grep(rf":py:func:`cvcuda\.{re.escape(P.pyname)}`", oplist))
-    af = bool(grep(rf"cvcuda-autofunction::\s*cvcuda\.{re.escape(P.pyname)}\b", ops))
+    rel_row = bool(
+        grep(rf":py:func:`cvcuda\.{re.escape(operator_paths.pyname)}`", oplist)
+    )
+    af = bool(
+        grep(
+            rf"cvcuda-autofunction::\s*cvcuda\.{re.escape(operator_paths.pyname)}\b",
+            ops,
+        )
+    )
     af_into = bool(
-        grep(rf"cvcuda-autofunction::\s*cvcuda\.{re.escape(P.pyname)}_into\b", ops)
+        grep(
+            rf"cvcuda-autofunction::\s*cvcuda\.{re.escape(operator_paths.pyname)}_into\b",
+            ops,
+        )
     )
     relnote = latest_relnote()
     rn = bool(
         relnote
         and re.search(
-            rf"``{re.escape(P.Op)}``|\b{re.escape(P.Op)}\b", read(relnote) or ""
+            rf"``{re.escape(operator_paths.Op)}``|\b{re.escape(operator_paths.Op)}\b",
+            read(relnote) or "",
         )
     )
     scf13_ok = rel_row and af and af_into and rn
@@ -467,7 +576,7 @@ def check_scaffold(P, X):
             PASS if scf13_ok else GAP,
             "Docs rows present" if scf13_ok else "Docs rows incomplete",
             f"operator_list={rel_row} autofunction={af} autofunction_into={af_into} relnote={rn}",
-            g,
+            guidance,
             (
                 ""
                 if scf13_ok
@@ -475,24 +584,31 @@ def check_scaffold(P, X):
             ),
         )
     )
-    # SCF-14 SPDX
+    return out
+
+
+def _scaffold_spdx_findings(
+    operator_paths,
+    scaffold_paths,
+):
+    out = []
     spdx_missing = []
-    for p in (
-        P.header,
-        P.hpp,
-        X["capi_impl"],
-        X["priv_hpp"],
-        P.test_cpp,
-        P.pybind,
-        P.test_py,
-        P.bench_cpp,
-        P.bench_py,
+    for path in (
+        operator_paths.header,
+        operator_paths.hpp,
+        scaffold_paths["capi_impl"],
+        scaffold_paths["priv_hpp"],
+        operator_paths.test_cpp,
+        operator_paths.pybind,
+        operator_paths.test_py,
+        operator_paths.bench_cpp,
+        operator_paths.bench_py,
     ):
-        if p.suffix == ".json":
+        if path.suffix == ".json":
             continue
-        t = read(p)
-        if t is not None and "SPDX-License-Identifier" not in t[:600]:
-            spdx_missing.append(rel(p))
+        text = read(path)
+        if text is not None and "SPDX-License-Identifier" not in text[:600]:
+            spdx_missing.append(rel(path))
     out.append(
         Finding(
             "SCF-14",
@@ -515,23 +631,45 @@ def check_scaffold(P, X):
     return out
 
 
+def check_scaffold(operator_paths, X):
+    out = []
+    g = ".agents/guidance/MAKE_OP_GUIDELINES.md#scaffold / make_operator.rst"
+
+    out.extend(_scaffold_file_findings(operator_paths, X, g))
+
+    # wiring
+
+    # SCF-10 lib/priv/test cmake
+    out.extend(_scaffold_cpp_wiring_findings(operator_paths, X, g))
+
+    # SCF-11 python module wiring
+    out.extend(_scaffold_python_wiring_findings(operator_paths, X, g))
+
+    # SCF-12 bench wiring
+    out.extend(_scaffold_bench_wiring_findings(operator_paths, X, g))
+
+    # SCF-13 docs rows
+    out.extend(_scaffold_doc_findings(operator_paths, g))
+
+    # SCF-14 SPDX
+    out.extend(
+        _scaffold_spdx_findings(
+            operator_paths,
+            X,
+        )
+    )
+
+    return out
+
+
 # ====================================================================== IMPLEMENTATION domain
 STUB_MARKERS = (
     r"\bTODO\b|t\.fail\(|\bno-?op\b|std::generate\(goldVec|Test failed intentionally"
 )
 
 
-def check_impl(P, X):
+def _stub_implementation_findings(blobs, guidance):
     out = []
-    g = ".agents/guidance/MAKE_OP_GUIDELINES.md#implementation"
-    priv = X["priv_cu"] if X["priv_cu"].exists() else X["priv_cpp"]
-    blobs = {
-        "priv": read(priv),
-        "capi": read(X["capi_impl"]),
-        "test_cpp": read(P.test_cpp),
-        "test_py": read(P.test_py),
-        "pybind": read(P.pybind),
-    }
     stub_hits = []
     for name, txt in blobs.items():
         for ln, line in grep(STUB_MARKERS, txt):
@@ -551,7 +689,7 @@ def check_impl(P, X):
                 if stub_hits
                 else "no TODO/t.fail/noop/placeholder markers"
             ),
-            g,
+            guidance,
             (
                 ""
                 if not stub_hits
@@ -559,32 +697,38 @@ def check_impl(P, X):
             ),
         )
     )
+    return out
 
-    # IMP-2 Limitations no TODO (shares SPEC-MATRIX intent)
-    htext = read(P.header) or ""
-    m = re.search(r"Limitations:(.*?)\*/", htext, re.S)
-    has_todo = bool(m and "TODO" in m.group(1))
+
+def _limitations_implementation_findings(operator_paths, guidance):
+    out = []
+    htext = read(operator_paths.header) or ""
+    match = re.search(r"Limitations:(.*?)\*/", htext, re.S)
+    has_todo = bool(match and "TODO" in match.group(1))
     out.append(
         Finding(
             "IMP-2",
             "implementation",
-            GAP if (has_todo or not m) else PASS,
+            GAP if (has_todo or not match) else PASS,
             (
                 "Limitations table filled"
-                if (m and not has_todo)
+                if (match and not has_todo)
                 else "Limitations table missing/has TODO rows"
             ),
-            rel(P.header),
-            g,
+            rel(operator_paths.header),
+            guidance,
             (
                 ""
-                if (m and not has_todo)
+                if (match and not has_todo)
                 else "Fill the Limitations table (no TODO rows)."
             ),
         )
     )
+    return out
 
-    # IMP-3 multi-GPU safety if device alloc
+
+def _multi_gpu_implementation_findings(priv, blobs, guidance):
+    out = []
     priv_txt = blobs["priv"] or ""
     if re.search(r"\bcudaMalloc\b", priv_txt):
         pdr = bool(re.search(r"PerDeviceResource", priv_txt))
@@ -615,62 +759,63 @@ def check_impl(P, X):
                 NA,
                 "No device allocation -> multi-GPU wrapper N-A",
                 "",
-                g,
+                guidance,
             )
         )
+    return out
 
-    # NVTX-1 always-on NVTX submit marker present, per submit entry. The marker test
-    # (tests/cvcuda/python/test_nvtx_markers.py) has no registry to edit: it scans every Op*.h
-    # submit declaration for a CVCUDA_DEFINE_API definition whose body opens with the matching
-    # CVCUDA_NVTX_RANGE (and every Python binding for its NvtxTrace). Mirror the per-submit
-    # source check here so a GAP surfaces before that test fails.
-    htext_nvtx = read(P.header) or ""
+
+def _submit_definition_marked(capi_txt, name):
+    # Definition-scoped, like the test: every CVCUDA_DEFINE_API definition of this
+    # submit must open its body with the matching range as the first statement. A
+    # marker elsewhere in the file (or a missing definition) does not count.
+    definitions = list(
+        re.finditer(
+            rf"CVCUDA_DEFINE_API\(\s*[^,]+,\s*[^,]+,\s*NVCVStatus\s*,\s*{re.escape(name)}\s*,",
+            capi_txt,
+        )
+    )
+    entry_range = re.compile(rf'\s*CVCUDA_NVTX_RANGE\(\s*"{re.escape(name)}"\s*\)\s*;')
+    if not definitions:
+        return False
+    for match in definitions:
+        body_start = capi_txt.find("{", match.end())
+        if body_start < 0 or not entry_range.match(capi_txt, body_start + 1):
+            return False
+    return True
+
+
+def _nvtx_implementation_findings(operator_paths, scaffold_paths, blobs, guidance):
+    out = []
+    htext_nvtx = read(operator_paths.header) or ""
     capi_txt = blobs["capi"] or ""
     declared_submits = re.findall(
-        rf"CVCUDA_PUBLIC\s+NVCVStatus\s+(cvcuda{re.escape(P.Op)}\w*Submit)\s*\(",
+        rf"CVCUDA_PUBLIC\s+NVCVStatus\s+(cvcuda{re.escape(operator_paths.Op)}\w*Submit)\s*\(",
         htext_nvtx,
     )
 
-    def _submit_definition_marked(name):
-        # Definition-scoped, like the test: every CVCUDA_DEFINE_API definition of this
-        # submit must open its body with the matching range as the first statement. A
-        # marker elsewhere in the file (or a missing definition) does not count.
-        definitions = list(
-            re.finditer(
-                rf"CVCUDA_DEFINE_API\(\s*[^,]+,\s*[^,]+,\s*NVCVStatus\s*,\s*{re.escape(name)}\s*,",
-                capi_txt,
-            )
-        )
-        entry_range = re.compile(
-            rf'\s*CVCUDA_NVTX_RANGE\(\s*"{re.escape(name)}"\s*\)\s*;'
-        )
-        if not definitions:
-            return False
-        for match in definitions:
-            body_start = capi_txt.find("{", match.end())
-            if body_start < 0 or not entry_range.match(capi_txt, body_start + 1):
-                return False
-        return True
-
     unmarked_submits = [
-        name for name in declared_submits if not _submit_definition_marked(name)
+        name
+        for name in declared_submits
+        if not _submit_definition_marked(capi_txt, name)
     ]
     marker_hits = grep(
-        rf'CVCUDA_NVTX_RANGE\("cvcuda{re.escape(P.Op)}\w*Submit"', blobs["capi"]
+        rf'CVCUDA_NVTX_RANGE\("cvcuda{re.escape(operator_paths.Op)}\w*Submit"',
+        blobs["capi"],
     )
     nvtx_ok = bool(declared_submits) and not unmarked_submits
     if nvtx_ok:
         nvtx_msg = f"all {len(declared_submits)} submit entries carry their matching NVTX range"
-        nvtx_ev = first_evidence(X["capi_impl"], marker_hits)
+        nvtx_ev = first_evidence(scaffold_paths["capi_impl"], marker_hits)
     elif not declared_submits:
-        nvtx_msg = f"no cvcuda{P.Op}...Submit declaration found in the public header"
-        nvtx_ev = rel(P.header)
+        nvtx_msg = f"no cvcuda{operator_paths.Op}...Submit declaration found in the public header"
+        nvtx_ev = rel(operator_paths.header)
     else:
         nvtx_msg = (
             "submit entries missing their matching CVCUDA_NVTX_RANGE: "
             + ", ".join(unmarked_submits)
         )
-        nvtx_ev = rel(X["capi_impl"])
+        nvtx_ev = rel(scaffold_paths["capi_impl"])
     out.append(
         Finding(
             "NVTX-1",
@@ -678,12 +823,13 @@ def check_impl(P, X):
             PASS if nvtx_ok else GAP,
             nvtx_msg,
             nvtx_ev,
-            g,
+            guidance,
             (
                 ""
                 if nvtx_ok
                 else (
-                    f'Open every cvcuda{P.Op}*Submit definition body with CVCUDA_NVTX_RANGE("<exact '
+                    f"Open every cvcuda{operator_paths.Op}*Submit definition body "
+                    'with CVCUDA_NVTX_RANGE("<exact '
                     'submit name>") (the scaffold template emits it); '
                     "tests/cvcuda/python/test_nvtx_markers.py enforces the same by scanning sources."
                 )
@@ -693,21 +839,38 @@ def check_impl(P, X):
     return out
 
 
-# ============================================================================ COVERAGE domain
-def check_coverage(P, support_info):
+def check_impl(operator_paths, X):
     out = []
-    g = ".agents/guidance/MAKE_OP_GUIDELINES.md#coverage"
-    t = read(P.test_cpp) or ""
-    lim = support_info.get("limitations") or {}
-    declared_dtypes = lim.get("dtypes") or set()
-    declared_channels = lim.get("channels") or set()
-    has_vs = support_info.get("has_vs")
-    planar_declared = support_info.get("planar_declared")
-    planar_not_applicable = support_info.get("planar_not_applicable", False)
-    planar_reason = support_info.get("planar_reason", "")
+    g = ".agents/guidance/MAKE_OP_GUIDELINES.md#implementation"
+    priv = X["priv_cu"] if X["priv_cu"].exists() else X["priv_cpp"]
+    blobs = {
+        "priv": read(priv),
+        "capi": read(X["capi_impl"]),
+        "test_cpp": read(operator_paths.test_cpp),
+        "test_py": read(operator_paths.test_py),
+        "pybind": read(operator_paths.pybind),
+    }
+    out.extend(_stub_implementation_findings(blobs, g))
 
-    # COV-GOLD
-    gold = grep(r"Gold|gold|[Rr]eference|naive|CPU[Rr]ef|RefImpl", t)
+    # IMP-2 Limitations no TODO (shares SPEC-MATRIX intent)
+    out.extend(_limitations_implementation_findings(operator_paths, g))
+
+    # IMP-3 multi-GPU safety if device alloc
+    out.extend(_multi_gpu_implementation_findings(priv, blobs, g))
+
+    # NVTX-1 always-on NVTX submit marker present, per submit entry. The marker test
+    # (tests/cvcuda/python/test_nvtx_markers.py) has no registry to edit: it scans every Op*.h
+    # submit declaration for a CVCUDA_DEFINE_API definition whose body opens with the matching
+    # CVCUDA_NVTX_RANGE (and every Python binding for its NvtxTrace). Mirror the per-submit
+    # source check here so a GAP surfaces before that test fails.
+    out.extend(_nvtx_implementation_findings(operator_paths, X, blobs, g))
+    return out
+
+
+# ============================================================================ COVERAGE domain
+def _gold_coverage_findings(operator_paths, text, guidance):
+    out = []
+    gold = grep(r"Gold|gold|[Rr]eference|naive|CPU[Rr]ef|RefImpl", text)
     out.append(
         Finding(
             "COV-GOLD",
@@ -718,8 +881,9 @@ def check_coverage(P, support_info):
                 if gold
                 else "No CPU gold reference found"
             ),
-            first_evidence(P.test_cpp, gold) or "no Gold/Reference/naive symbol",
-            g,
+            first_evidence(operator_paths.test_cpp, gold)
+            or "no Gold/Reference/naive symbol",
+            guidance,
             (
                 ""
                 if gold
@@ -727,10 +891,13 @@ def check_coverage(P, support_info):
             ),
         )
     )
+    return out
 
-    # COV-BITEXACT
-    near = grep(r"EXPECT_NEAR|ASSERT_NEAR", t)
-    eq = grep(r"EXPECT_EQ|ASSERT_EQ", t)
+
+def _bit_exact_coverage_findings(operator_paths, text, guidance):
+    out = []
+    near = grep(r"EXPECT_NEAR|ASSERT_NEAR", text)
+    eq = grep(r"EXPECT_EQ|ASSERT_EQ", text)
     if near:
         out.append(
             Finding(
@@ -738,8 +905,8 @@ def check_coverage(P, support_info):
                 "coverage",
                 GAP,
                 f"{len(near)} EXPECT_NEAR/ASSERT_NEAR site(s) - bit-exact is the default",
-                first_evidence(P.test_cpp, near),
-                g,
+                first_evidence(operator_paths.test_cpp, near),
+                guidance,
                 "Make the gold bit-exact and use EXPECT_EQ/ASSERT_EQ; never loosen tolerance silently.",
             )
         )
@@ -754,13 +921,16 @@ def check_coverage(P, support_info):
                     if eq
                     else "No bit-exact comparison found"
                 ),
-                first_evidence(P.test_cpp, eq) or "no EXPECT_EQ/ASSERT_EQ",
-                g,
+                first_evidence(operator_paths.test_cpp, eq) or "no EXPECT_EQ/ASSERT_EQ",
+                guidance,
                 "" if eq else "Compare gold vs result with EXPECT_EQ/ASSERT_EQ.",
             )
         )
+    return out
 
-    # COV-1 declared dtypes tested
+
+def _dtype_test_coverage_findings(operator_paths, text, declared_dtypes, guidance):
+    out = []
     if not declared_dtypes:
         out.append(
             Finding(
@@ -768,15 +938,15 @@ def check_coverage(P, support_info):
                 "coverage",
                 MANUAL,
                 "No declared dtype matrix parsed -> verify dtype coverage",
-                rel(P.header),
-                g,
+                rel(operator_paths.header),
+                guidance,
             )
         )
     else:
         missing = [
-            d
-            for d in sorted(declared_dtypes)
-            if not re.search(DTYPE_TEST_RE.get(d, d), t)
+            dtype
+            for dtype in sorted(declared_dtypes)
+            if not re.search(DTYPE_TEST_RE.get(dtype, dtype), text)
         ]
         out.append(
             Finding(
@@ -789,7 +959,7 @@ def check_coverage(P, support_info):
                     else "Declared dtype(s) not tested: " + ", ".join(missing)
                 ),
                 f"declared={sorted(declared_dtypes)}",
-                g,
+                guidance,
                 (
                     ""
                     if not missing
@@ -797,8 +967,11 @@ def check_coverage(P, support_info):
                 ),
             )
         )
+    return out
 
-    # COV-CHAN declared channels tested
+
+def _channel_test_coverage_findings(operator_paths, text, declared_channels, guidance):
+    out = []
     if not declared_channels:
         out.append(
             Finding(
@@ -806,13 +979,15 @@ def check_coverage(P, support_info):
                 "coverage",
                 MANUAL,
                 "No declared channel set parsed -> verify channel coverage",
-                rel(P.header),
-                g,
+                rel(operator_paths.header),
+                guidance,
             )
         )
     else:
-        tested_ch = fmt_channels(t)
-        missing_ch = sorted(c for c in declared_channels if c not in tested_ch)
+        tested_ch = fmt_channels(text)
+        missing_ch = sorted(
+            config for config in declared_channels if config not in tested_ch
+        )
         out.append(
             Finding(
                 "COV-CHAN",
@@ -825,7 +1000,7 @@ def check_coverage(P, support_info):
                     + ", ".join(map(str, missing_ch))
                 ),
                 f"declared={sorted(declared_channels)} tested={sorted(tested_ch)}",
-                g,
+                guidance,
                 (
                     ""
                     if not missing_ch
@@ -833,15 +1008,22 @@ def check_coverage(P, support_info):
                 ),
             )
         )
+    return out
 
-    # COV-2 declared dtypes benched
-    cfg = review_op.load_bench_cfg(P.bench_cfg) or {}
+
+def _collect_coverage_bench_dtypes(cfg):
     benched = set()
-    for c in (cfg.get("configs") or {}).values():
-        for d in c.get("dtypes", []):
-            canon = bench_dtype_canon(d)
+    for config in (cfg.get("configs") or {}).values():
+        for dtype in config.get("dtypes", []):
+            canon = bench_dtype_canon(dtype)
             if canon:
                 benched.add(canon)
+    return benched
+
+
+def _bench_dtype_coverage_findings(operator_paths, cfg, declared_dtypes, guidance):
+    out = []
+    benched = _collect_coverage_bench_dtypes(cfg)
     if not declared_dtypes:
         out.append(
             Finding(
@@ -849,12 +1031,12 @@ def check_coverage(P, support_info):
                 "coverage",
                 MANUAL,
                 "No declared dtype matrix -> verify bench dtype coverage",
-                rel(P.bench_cfg),
-                g,
+                rel(operator_paths.bench_cfg),
+                guidance,
             )
         )
     else:
-        missing_b = [d for d in sorted(declared_dtypes) if d not in benched]
+        missing_b = [dtype for dtype in sorted(declared_dtypes) if dtype not in benched]
         out.append(
             Finding(
                 "COV-2",
@@ -866,7 +1048,7 @@ def check_coverage(P, support_info):
                     else "Declared dtype(s) not benched: " + ", ".join(missing_b)
                 ),
                 f"benched={sorted(benched)}",
-                g,
+                guidance,
                 (
                     ""
                     if not missing_b
@@ -874,13 +1056,16 @@ def check_coverage(P, support_info):
                 ),
             )
         )
+    return out
 
-    # BEN-DRV: the bench *drivers* must be implemented, not the mkop NHWC-only stub. The structural
-    # BEN-* checks (files/config/baselines) pass on a skip-everything stub, so this guards that the
-    # C++ and Python drivers actually exercise the declared layouts/containers (no TODO(make-op) /
-    # planar+varshape state.skip stubs).
+
+def _bench_driver_coverage_findings(operator_paths, guidance):
+    out = []
     stub_drivers = []
-    for label, path in (("C++", P.bench_cpp), ("Python", P.bench_py)):
+    for label, path in (
+        ("C++", operator_paths.bench_cpp),
+        ("Python", operator_paths.bench_py),
+    ):
         txt = read(path)
         if txt is None:
             continue  # absence is already a GAP in BEN-1/2
@@ -901,7 +1086,7 @@ def check_coverage(P, support_info):
                 if not stub_drivers
                 else f"TODO(make-op) stub in {', '.join(stub_drivers)} driver"
             ),
-            g,
+            guidance,
             (
                 ""
                 if not stub_drivers
@@ -910,19 +1095,26 @@ def check_coverage(P, support_info):
             ),
         )
     )
+    return out
 
-    # COV-3 containers tested + benched
-    tensor_test = bool(grep(rf"tensor_correct|TEST(_P)?\(\s*Op{re.escape(P.Op)}\b", t))
+
+def _container_coverage_findings(operator_paths, text, cfg, has_vs, guidance):
+    out = []
+    tensor_test = bool(
+        grep(rf"tensor_correct|TEST(_P)?\(\s*Op{re.escape(operator_paths.Op)}\b", text)
+    )
     benched_kinds = set()
-    for c in (cfg.get("configs") or {}).values():
-        benched_kinds.update(c.get("string_axes", {}).get("inputKind", []))
+    for config in (cfg.get("configs") or {}).values():
+        benched_kinds.update(config.get("string_axes", {}).get("inputKind", []))
     missing_c = []
     if not tensor_test:
         missing_c.append("Tensor positive test")
     if "Tensor" not in benched_kinds:
         missing_c.append("Tensor bench")
     if has_vs:
-        if not grep(r"[Vv]ar[Ss]hape.*correct|varshape_correct|ImageBatchVarShape", t):
+        if not grep(
+            r"[Vv]ar[Ss]hape.*correct|varshape_correct|ImageBatchVarShape", text
+        ):
             missing_c.append("VarShape positive test")
         if "VarShape" not in benched_kinds:
             missing_c.append("VarShape bench")
@@ -937,20 +1129,85 @@ def check_coverage(P, support_info):
                 else "Container coverage gaps: " + ", ".join(missing_c)
             ),
             f"tensor_test={tensor_test} has_vs={has_vs} benched_kinds={sorted(benched_kinds)}",
-            g,
+            guidance,
             "" if not missing_c else "Add the missing container test/bench coverage.",
         )
     )
+    return out
 
-    # COV-PARITY + COV-5 (image layouts are complete by default)
-    parity = bool(grep(r"PlanarParityUtils|matches_interleaved", t)) or bool(
-        grep(r"[Rr]eformat", t)
-        and grep(r"NCHW|planar|Planar", t)
-        and grep(r"EXPECT_EQ|ASSERT_EQ", t)
+
+def _applicable_layout_coverage_findings(
+    operator_paths, text, planar_declared, parity, bench_layouts
+):
+    out = []
+    out.append(
+        Finding(
+            "COV-PARITY",
+            "coverage",
+            PASS if parity else GAP,
+            (
+                "Equivalent image-layout parity test present"
+                if parity
+                else "Equivalent image-layout parity test MISSING"
+            ),
+            first_evidence(
+                operator_paths.test_cpp,
+                grep(r"PlanarParityUtils|matches_interleaved", text),
+            )
+            or "no parity helper / reformat+EQ",
+            MAKE_OP_GUIDE,
+            (
+                ""
+                if parity
+                else "Add bit-exact planar == reformat->interleaved-op->reformat parity."
+            ),
+        )
+    )
+    miss5 = []
+    if not planar_declared:
+        miss5.append("planar not declared in header")
+    if not parity:
+        miss5.append("no equivalent image-layout parity test")
+    if "NCHW" not in bench_layouts:
+        miss5.append("no NCHW bench")
+    if "NCHW_FAKE" not in bench_layouts:
+        miss5.append("no NCHW_FAKE bench")
+    out.append(
+        Finding(
+            "COV-5",
+            "coverage",
+            PASS if not miss5 else GAP,
+            (
+                "Image-layout coverage complete (declared+parity+bench)"
+                if not miss5
+                else "Image-layout coverage incomplete: " + "; ".join(miss5)
+            ),
+            f"declared={planar_declared} parity={parity} layouts={sorted(bench_layouts)}",
+            MAKE_OP_GUIDE,
+            (
+                ""
+                if not miss5
+                else (
+                    "Add complete planar layout coverage or declare in the C-API header why "
+                    "planar image layouts are not applicable."
+                )
+            ),
+        )
+    )
+    return out
+
+
+def _layout_coverage_findings(operator_paths, text, cfg, layout_flags):
+    planar_declared, planar_not_applicable, planar_reason = layout_flags
+    out = []
+    parity = bool(grep(r"PlanarParityUtils|matches_interleaved", text)) or bool(
+        grep(r"[Rr]eformat", text)
+        and grep(r"NCHW|planar|Planar", text)
+        and grep(r"EXPECT_EQ|ASSERT_EQ", text)
     )
     bench_layouts = set()
-    for c in (cfg.get("configs") or {}).values():
-        bench_layouts.update(c.get("string_axes", {}).get("layout", []))
+    for config in (cfg.get("configs") or {}).values():
+        bench_layouts.update(config.get("string_axes", {}).get("layout", []))
     if planar_not_applicable:
         out.append(
             Finding(
@@ -973,63 +1230,20 @@ def check_coverage(P, support_info):
             )
         )
     else:
-        out.append(
-            Finding(
-                "COV-PARITY",
-                "coverage",
-                PASS if parity else GAP,
-                (
-                    "Equivalent image-layout parity test present"
-                    if parity
-                    else "Equivalent image-layout parity test MISSING"
-                ),
-                first_evidence(
-                    P.test_cpp, grep(r"PlanarParityUtils|matches_interleaved", t)
-                )
-                or "no parity helper / reformat+EQ",
-                MAKE_OP_GUIDE,
-                (
-                    ""
-                    if parity
-                    else "Add bit-exact planar == reformat->interleaved-op->reformat parity."
-                ),
+        out.extend(
+            _applicable_layout_coverage_findings(
+                operator_paths, text, planar_declared, parity, bench_layouts
             )
         )
-        miss5 = []
-        if not planar_declared:
-            miss5.append("planar not declared in header")
-        if not parity:
-            miss5.append("no equivalent image-layout parity test")
-        if "NCHW" not in bench_layouts:
-            miss5.append("no NCHW bench")
-        if "NCHW_FAKE" not in bench_layouts:
-            miss5.append("no NCHW_FAKE bench")
-        out.append(
-            Finding(
-                "COV-5",
-                "coverage",
-                PASS if not miss5 else GAP,
-                (
-                    "Image-layout coverage complete (declared+parity+bench)"
-                    if not miss5
-                    else "Image-layout coverage incomplete: " + "; ".join(miss5)
-                ),
-                f"declared={planar_declared} parity={parity} layouts={sorted(bench_layouts)}",
-                MAKE_OP_GUIDE,
-                (
-                    ""
-                    if not miss5
-                    else (
-                        "Add complete planar layout coverage or declare in the C-API header why "
-                        "planar image layouts are not applicable."
-                    )
-                ),
-            )
-        )
+    return out
 
-    # COV-NEG complement
-    neg_suite = bool(grep(rf"Op{re.escape(P.Op)}_Negative|_Negative", t))
-    neg_err = bool(grep(r"ERROR_INVALID_ARGUMENT", t))
+
+def _negative_coverage_findings(operator_paths, text, guidance):
+    out = []
+    neg_suite = bool(
+        grep(rf"Op{re.escape(operator_paths.Op)}_Negative|_Negative", text)
+    )
+    neg_err = bool(grep(r"ERROR_INVALID_ARGUMENT", text))
     neg_ok = neg_suite and neg_err
     out.append(
         Finding(
@@ -1042,7 +1256,7 @@ def check_coverage(P, support_info):
                 else "Negative/complement coverage MISSING"
             ),
             f"negative_suite={neg_suite} error_invalid_argument={neg_err}",
-            g,
+            guidance,
             (
                 ""
                 if neg_ok
@@ -1057,17 +1271,69 @@ def check_coverage(P, support_info):
             "coverage",
             MANUAL,
             "Per-dtype x per-container exhaustiveness (each declared variant has its own bit-exact case)",
-            f"inspect {rel(P.test_cpp)}",
-            g,
+            f"inspect {rel(operator_paths.test_cpp)}",
+            guidance,
         )
     )
-
-    # DOC-REL relnote
-    out.append(check_doc_rel(P))
     return out
 
 
-def check_doc_rel(P):
+def check_coverage(operator_paths, support_info):
+    out = []
+    g = ".agents/guidance/MAKE_OP_GUIDELINES.md#coverage"
+    t = read(operator_paths.test_cpp) or ""
+    lim = support_info.get("limitations") or {}
+    declared_dtypes = lim.get("dtypes") or set()
+    declared_channels = lim.get("channels") or set()
+    has_vs = support_info.get("has_vs")
+    planar_declared = support_info.get("planar_declared")
+    planar_not_applicable = support_info.get("planar_not_applicable", False)
+    planar_reason = support_info.get("planar_reason", "")
+
+    # COV-GOLD
+    out.extend(_gold_coverage_findings(operator_paths, t, g))
+
+    # COV-BITEXACT
+    out.extend(_bit_exact_coverage_findings(operator_paths, t, g))
+
+    # COV-1 declared dtypes tested
+    out.extend(_dtype_test_coverage_findings(operator_paths, t, declared_dtypes, g))
+
+    # COV-CHAN declared channels tested
+    out.extend(_channel_test_coverage_findings(operator_paths, t, declared_channels, g))
+
+    # COV-2 declared dtypes benched
+    cfg = review_op.load_bench_cfg(operator_paths.bench_cfg) or {}
+    out.extend(_bench_dtype_coverage_findings(operator_paths, cfg, declared_dtypes, g))
+
+    # BEN-DRV: the bench *drivers* must be implemented, not the mkop NHWC-only stub. The structural
+    # BEN-* checks (files/config/baselines) pass on a skip-everything stub, so this guards that the
+    # C++ and Python drivers actually exercise the declared layouts/containers (no TODO(make-op) /
+    # planar+varshape state.skip stubs).
+    out.extend(_bench_driver_coverage_findings(operator_paths, g))
+
+    # COV-3 containers tested + benched
+    out.extend(_container_coverage_findings(operator_paths, t, cfg, has_vs, g))
+
+    # COV-PARITY + COV-5 (image layouts are complete by default)
+    out.extend(
+        _layout_coverage_findings(
+            operator_paths,
+            t,
+            cfg,
+            (planar_declared, planar_not_applicable, planar_reason),
+        )
+    )
+
+    # COV-NEG complement
+    out.extend(_negative_coverage_findings(operator_paths, t, g))
+
+    # DOC-REL relnote
+    out.append(check_doc_rel(operator_paths))
+    return out
+
+
+def check_doc_rel(operator_paths):
     g = ".agents/guidance/MAKE_OP_GUIDELINES.md#docs (DOC-REL)"
     relnote = latest_relnote()
     if relnote is None:
@@ -1080,7 +1346,9 @@ def check_doc_rel(P):
             g,
         )
     txt = read(relnote) or ""
-    hit = re.search(rf"``{re.escape(P.Op)}``|\b{re.escape(P.Op)}\b", txt)
+    hit = re.search(
+        rf"``{re.escape(operator_paths.Op)}``|\b{re.escape(operator_paths.Op)}\b", txt
+    )
     return Finding(
         "DOC-REL",
         "docs",
@@ -1092,7 +1360,11 @@ def check_doc_rel(P):
         ),
         rel(relnote),
         g,
-        "" if hit else f"Add a New-Features bullet for {P.Op} to {rel(relnote)}.",
+        (
+            ""
+            if hit
+            else f"Add a New-Features bullet for {operator_paths.Op} to {rel(relnote)}."
+        ),
     )
 
 
@@ -1108,7 +1380,106 @@ def find_build_dir():
     return None
 
 
-def check_exec(P, do_run):
+def _check_cpp_execution(operator_paths, build_dir, guidance):
+    out = []
+    # C++: build the system test target and run this op's filter
+    try:
+        build_result = subprocess.run(
+            ["cmake", "--build", str(build_dir), "--target", "cvcuda_test_system"],
+            capture_output=True,
+            text=True,
+            cwd=str(REPO),
+        )
+        if build_result.returncode != 0:
+            out.append(
+                Finding(
+                    "EXEC-1",
+                    "execution",
+                    GAP,
+                    "C++ system-test build failed",
+                    (build_result.stderr or build_result.stdout)[-300:],
+                    guidance,
+                    "Fix the build.",
+                )
+            )
+        else:
+            executable = build_dir / "bin" / "cvcuda_test_system"
+            test_result = subprocess.run(
+                [
+                    str(executable),
+                    f"--gtest_filter=Op{operator_paths.Op}*:*{operator_paths.Op}*",
+                ],
+                capture_output=True,
+                text=True,
+                cwd=str(REPO),
+            )
+            ok = test_result.returncode == 0 and "FAILED" not in test_result.stdout
+            out.append(
+                Finding(
+                    "EXEC-1",
+                    "execution",
+                    PASS if ok else GAP,
+                    "C++ tests pass" if ok else "C++ tests failed",
+                    (test_result.stdout or "")[-300:],
+                    guidance,
+                    "" if ok else "Fix failing C++ tests.",
+                )
+            )
+    except (OSError, subprocess.SubprocessError) as exception:
+        out.append(
+            Finding(
+                "EXEC-1",
+                "execution",
+                MANUAL,
+                f"Could not run C++ tests ({exception})",
+                "",
+                guidance,
+            )
+        )
+    return out
+
+
+def _check_python_execution(operator_paths, guidance):
+    out = []
+    # Python
+    try:
+        test_result = subprocess.run(
+            [sys.executable, "-m", "pytest", str(operator_paths.test_py), "-q"],
+            capture_output=True,
+            text=True,
+            cwd=str(REPO),
+        )
+        ok = test_result.returncode == 0
+        out.append(
+            Finding(
+                "EXEC-2",
+                "execution",
+                PASS if ok else GAP,
+                "Python tests pass" if ok else "Python tests failed",
+                (test_result.stdout or "")[-300:],
+                guidance,
+                (
+                    ""
+                    if ok
+                    else "Fix failing Python tests (needs the built module on PYTHONPATH)."
+                ),
+            )
+        )
+    except (OSError, subprocess.SubprocessError) as exception:
+        out.append(
+            Finding(
+                "EXEC-2",
+                "execution",
+                MANUAL,
+                f"Could not run Python tests ({exception})",
+                "",
+                guidance,
+            )
+        )
+    return out
+
+
+def check_exec(operator_paths, do_run):
     g = ".agents/guidance/MAKE_OP_GUIDELINES.md#execution"
     if not do_run:
         return [
@@ -1155,92 +1526,13 @@ def check_exec(P, do_run):
             )
         )
         return out
-    # C++: build the system test target and run this op's filter
-    try:
-        b = subprocess.run(
-            ["cmake", "--build", str(bd), "--target", "cvcuda_test_system"],
-            capture_output=True,
-            text=True,
-            cwd=str(REPO),
-        )
-        if b.returncode != 0:
-            out.append(
-                Finding(
-                    "EXEC-1",
-                    "execution",
-                    GAP,
-                    "C++ system-test build failed",
-                    (b.stderr or b.stdout)[-300:],
-                    g,
-                    "Fix the build.",
-                )
-            )
-        else:
-            binp = bd / "bin" / "cvcuda_test_system"
-            r = subprocess.run(
-                [str(binp), f"--gtest_filter=Op{P.Op}*:*{P.Op}*"],
-                capture_output=True,
-                text=True,
-                cwd=str(REPO),
-            )
-            ok = r.returncode == 0 and "FAILED" not in r.stdout
-            out.append(
-                Finding(
-                    "EXEC-1",
-                    "execution",
-                    PASS if ok else GAP,
-                    "C++ tests pass" if ok else "C++ tests failed",
-                    (r.stdout or "")[-300:],
-                    g,
-                    "" if ok else "Fix failing C++ tests.",
-                )
-            )
-    except (OSError, subprocess.SubprocessError) as e:
-        out.append(
-            Finding(
-                "EXEC-1", "execution", MANUAL, f"Could not run C++ tests ({e})", "", g
-            )
-        )
-    # Python
-    try:
-        r = subprocess.run(
-            [sys.executable, "-m", "pytest", str(P.test_py), "-q"],
-            capture_output=True,
-            text=True,
-            cwd=str(REPO),
-        )
-        ok = r.returncode == 0
-        out.append(
-            Finding(
-                "EXEC-2",
-                "execution",
-                PASS if ok else GAP,
-                "Python tests pass" if ok else "Python tests failed",
-                (r.stdout or "")[-300:],
-                g,
-                (
-                    ""
-                    if ok
-                    else "Fix failing Python tests (needs the built module on PYTHONPATH)."
-                ),
-            )
-        )
-    except (OSError, subprocess.SubprocessError) as e:
-        out.append(
-            Finding(
-                "EXEC-2",
-                "execution",
-                MANUAL,
-                f"Could not run Python tests ({e})",
-                "",
-                g,
-            )
-        )
+    out.extend(_check_cpp_execution(operator_paths, bd, g))
+    out.extend(_check_python_execution(operator_paths, g))
     return out
 
 
 # =========================================================================== READINESS domain
-def check_readiness(P, do_run):
+def check_readiness(operator_paths):
     g = ".agents/guidance/MAKE_OP_GUIDELINES.md#readiness / .agents/guidance/OPTIMIZATION_GUIDELINES.md"
     opt = Path(__file__).resolve().parent / "optimize_op.py"
     if not opt.exists():
@@ -1259,7 +1551,7 @@ def check_readiness(P, do_run):
             [
                 sys.executable,
                 str(opt),
-                P.Op,
+                operator_paths.Op,
                 "--phase",
                 "preflight",
                 "--format",
@@ -1313,7 +1605,7 @@ def check_readiness(P, do_run):
 
 
 # ================================================================================= driver
-def check_bench_guidelines(P):
+def check_bench_guidelines():
     """BEN-GUIDE: run the static RGB-benchmark-guideline tests the CI burn-in legs run.
 
     These (bench/tests/test_bench_rgb_guidelines.py + test_run_bench_config_key.py) are
@@ -1388,37 +1680,66 @@ def check_bench_guidelines(P):
     ]
 
 
-def run_scaffold(P, X, bare):
+def run_scaffold(operator_paths, X, bare):
     # Scaffold phase is structural-only: it gates wiring (SCF) + the approved contract (SPEC).
     # Implementation/coverage/bench-guideline checks belong to --phase done, so a freshly
     # scaffolded (not-yet-implemented) op stays scaffold-green with IMP/COV/EXEC outstanding.
-    return check_spec(P, bare) + check_scaffold(P, X)
+    return check_spec(operator_paths, bare) + check_scaffold(operator_paths, X)
 
 
-def run_done(P, X, bare, do_run):
+def run_done(operator_paths, X, bare, do_run):
     findings = []
     curated = review_op.load_curated()
-    sup, support_info = review_op.check_support(P, curated)
+    sup, support_info = review_op.check_support(operator_paths, curated)
     # make-op-specific groups
-    findings += check_spec(P, bare)
-    findings += check_scaffold(P, X)
-    findings += check_impl(P, X)
-    findings += check_coverage(P, support_info)
-    findings += check_bench_guidelines(P)
+    findings += check_spec(operator_paths, bare)
+    findings += check_scaffold(operator_paths, X)
+    findings += check_impl(operator_paths, X)
+    findings += check_coverage(operator_paths, support_info)
+    findings += check_bench_guidelines()
     # reuse review_op for the four standard domains (support already computed)
     findings += sup
-    findings += review_op.check_test(P, support_info)
-    findings += review_op.check_bench(P, support_info, do_run)
-    findings += review_op.check_docs(P, support_info)
+    findings += review_op.check_test(operator_paths, support_info)
+    findings += review_op.check_bench(operator_paths, support_info)
+    findings += review_op.check_docs(operator_paths)
     # execution + readiness
-    findings += check_exec(P, do_run)
-    findings += check_readiness(P, do_run)
+    findings += check_exec(operator_paths, do_run)
+    findings += check_readiness(operator_paths)
     return findings
 
 
-def render_md(P, findings, domains, phase):
+def _render_domain_findings(lines, domain, domain_findings, counts, seen, icons):
+    for finding in domain_findings:
+        counts[finding.status] = counts.get(finding.status, 0) + 1
+        seen.add(id(finding))
+        lines.append(
+            f"- {icons.get(finding.status, '?')} **{finding.status}** `{finding.id}` — {finding.summary}"
+        )
+        if finding.evidence:
+            lines.append(f"    - evidence: {finding.evidence}")
+        if finding.status == GAP and finding.fix:
+            lines.append(f"    - fix: {finding.fix}")
+        if finding.guideline:
+            lines.append(f"    - ref: {finding.guideline}")
+    gaps = sum(1 for finding in domain_findings if finding.status == GAP)
+    man = sum(1 for finding in domain_findings if finding.status == MANUAL)
+    if gaps == 0 and man == 0:
+        verdict = "PASS"
+    elif gaps:
+        verdict = "GAPS"
+    else:
+        verdict = "NEEDS-REVIEW"
+    lines.append(f"  → **{domain} verdict: {verdict}** ({gaps} GAP, {man} MANUAL)")
+    lines.append("")
+
+
+def render_md(operator_paths, findings, domains, phase):
     icon = {PASS: "✅", GAP: "❌", NA: "➖", MANUAL: "🔍", REC: "💡"}
-    lines = [f"# make-op ({phase}): {P.Op}  (op={P.op}, py=cvcuda.{P.pyname})", ""]
+    lines = [
+        f"# make-op ({phase}): {operator_paths.Op}  "
+        f"(op={operator_paths.op}, py=cvcuda.{operator_paths.pyname})",
+        "",
+    ]
     counts = {}
     seen = set()
     for dom in domains:
@@ -1426,32 +1747,15 @@ def render_md(P, findings, domains, phase):
         if not df:
             continue
         lines.append(f"## {dom}")
-        for f in df:
-            counts[f.status] = counts.get(f.status, 0) + 1
-            seen.add(id(f))
-            lines.append(
-                f"- {icon.get(f.status, '?')} **{f.status}** `{f.id}` — {f.summary}"
-            )
-            if f.evidence:
-                lines.append(f"    - evidence: {f.evidence}")
-            if f.status == GAP and f.fix:
-                lines.append(f"    - fix: {f.fix}")
-            if f.guideline:
-                lines.append(f"    - ref: {f.guideline}")
-        gaps = sum(1 for f in df if f.status == GAP)
-        man = sum(1 for f in df if f.status == MANUAL)
-        verdict = (
-            "PASS" if gaps == 0 and man == 0 else ("GAPS" if gaps else "NEEDS-REVIEW")
-        )
-        lines.append(f"  → **{dom} verdict: {verdict}** ({gaps} GAP, {man} MANUAL)")
-        lines.append("")
+        _render_domain_findings(lines, dom, df, counts, seen, icon)
     total_gap = counts.get(GAP, 0)
     total_man = counts.get(MANUAL, 0)
-    overall = (
-        "PASS"
-        if total_gap == 0 and total_man == 0
-        else ("GAPS" if total_gap else "NEEDS-REVIEW")
-    )
+    if total_gap == 0 and total_man == 0:
+        overall = "PASS"
+    elif total_gap:
+        overall = "GAPS"
+    else:
+        overall = "NEEDS-REVIEW"
     lines.append("## verdict")
     lines.append(
         f"**{overall}** — " + ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))
@@ -1469,15 +1773,15 @@ def render_md(P, findings, domains, phase):
     return "\n".join(lines)
 
 
-def render_json(P, findings, domains, phase):
+def render_json(operator_paths, findings, phase):
     counts = {}
     for f in findings:
         counts[f.status] = counts.get(f.status, 0) + 1
     return json.dumps(
         {
-            "operator": P.Op,
-            "op": P.op,
-            "pyname": P.pyname,
+            "operator": operator_paths.Op,
+            "op": operator_paths.op,
+            "pyname": operator_paths.pyname,
             "phase": phase,
             "findings": [vars(f) for f in findings],
             "counts": counts,
@@ -1521,7 +1825,7 @@ def main(argv=None):
     report = (
         render_md(P, findings, domains, args.phase)
         if args.format == "md"
-        else render_json(P, findings, domains, args.phase)
+        else render_json(P, findings, args.phase)
     )
     print(report)
     if args.out:

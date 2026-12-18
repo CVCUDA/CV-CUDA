@@ -85,7 +85,7 @@ static void GetSetTensor(const nvcv::Tensor &tensor)
     auto                          ac          = nvcv::TensorDataAccessStrided::Create(tensor.exportData());
     auto                          numElements = static_cast<int>(ac->sampleStride() / sizeof(DT));
     std::vector<DT>               vec(numElements);
-    std::default_random_engine    rng;
+    std::default_random_engine    rng; // NOSONAR: test data only.
     std::uniform_int_distribution rand;
     std::ranges::generate(vec, [&rng, &rand] { return rand(rng); });
 
@@ -107,7 +107,7 @@ static void setGetTensorImage(const nvcv::Tensor &tensor)
     int                           numElements     = ac->numCols() * ac->numRows() * ac->numChannels();
     auto                          numElementsFull = static_cast<int>(ac->sampleStride() / sizeof(DT));
     std::vector<DT>               vec(numElements, 0);
-    std::default_random_engine    rng;
+    std::default_random_engine    rng; // NOSONAR: test data only.
     std::uniform_int_distribution rand;
     std::ranges::generate(vec, [&rng, &rand] { return rand(rng); });
     std::vector<DT> vecOutImage(numElements, 0);
@@ -252,7 +252,7 @@ TEST_P(TensorDataUtils, SetGetTensorToFromByteVector)
     }
     nvcv::Tensor tensor(number, {width, height}, fmt);
 
-    std::default_random_engine    randEng(0);
+    std::default_random_engine    randEng(0); // NOSONAR: test data only.
     std::uniform_int_distribution rand(0u, 255u);
 
     // Test the CHW/HWC tensors

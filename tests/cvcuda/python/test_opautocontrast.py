@@ -26,41 +26,41 @@ RNG = np.random.default_rng(0)
 @pytest.mark.parametrize(
     "input_spec",
     [
-        (((5, 16, 23, 4), cvcuda.Type.U8, "NHWC")),
-        (((2, 33, 21, 3), cvcuda.Type.U16, "NHWC")),
-        (((16, 23, 3), cvcuda.Type.F32, "HWC")),
-        (((2, 16, 23, 3), cvcuda.Type.F16, "NHWC")),
-        (((3, 4, 12, 10), cvcuda.Type.U8, "NCHW")),
-        (((1, 460, 640, 1), cvcuda.Type.U8, "NHWC")),
+        ((5, 16, 23, 4), cvcuda.Type.U8, "NHWC"),
+        ((2, 33, 21, 3), cvcuda.Type.U16, "NHWC"),
+        ((16, 23, 3), cvcuda.Type.F32, "HWC"),
+        ((2, 16, 23, 3), cvcuda.Type.F16, "NHWC"),
+        ((3, 4, 12, 10), cvcuda.Type.U8, "NCHW"),
+        ((1, 460, 640, 1), cvcuda.Type.U8, "NHWC"),
     ],
 )
 def test_op_autocontrast(input_spec):
 
-    inputTensor = cvcuda.Tensor(*input_spec)
+    input_tensor = cvcuda.Tensor(*input_spec)
 
-    out = cvcuda.autocontrast(inputTensor)
-    assert out.layout == inputTensor.layout
-    assert out.shape == inputTensor.shape
-    assert out.dtype == inputTensor.dtype
+    out = cvcuda.autocontrast(input_tensor)
+    assert out.layout == input_tensor.layout
+    assert out.shape == input_tensor.shape
+    assert out.dtype == input_tensor.dtype
 
-    out = cvcuda.Tensor(inputTensor.shape, inputTensor.dtype, inputTensor.layout)
-    tmp = cvcuda.autocontrast_into(out, inputTensor)
+    out = cvcuda.Tensor(input_tensor.shape, input_tensor.dtype, input_tensor.layout)
+    tmp = cvcuda.autocontrast_into(out, input_tensor)
     assert tmp is out
-    assert out.layout == inputTensor.layout
-    assert out.shape == inputTensor.shape
-    assert out.dtype == inputTensor.dtype
+    assert out.layout == input_tensor.layout
+    assert out.shape == input_tensor.shape
+    assert out.dtype == input_tensor.dtype
 
     stream = cvcuda.Stream()
-    out = cvcuda.autocontrast(src=inputTensor, stream=stream)
-    assert out.layout == inputTensor.layout
-    assert out.shape == inputTensor.shape
-    assert out.dtype == inputTensor.dtype
+    out = cvcuda.autocontrast(src=input_tensor, stream=stream)
+    assert out.layout == input_tensor.layout
+    assert out.shape == input_tensor.shape
+    assert out.dtype == input_tensor.dtype
 
-    tmp = cvcuda.autocontrast_into(dst=out, src=inputTensor, stream=stream)
+    tmp = cvcuda.autocontrast_into(dst=out, src=input_tensor, stream=stream)
     assert tmp is out
-    assert out.layout == inputTensor.layout
-    assert out.shape == inputTensor.shape
-    assert out.dtype == inputTensor.dtype
+    assert out.layout == input_tensor.layout
+    assert out.shape == input_tensor.shape
+    assert out.dtype == input_tensor.dtype
 
 
 @pytest.mark.parametrize(

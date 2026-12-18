@@ -15,6 +15,7 @@
 
 """Tests for the pre-import baseline stability check."""
 
+import math
 import json
 import os
 import subprocess
@@ -202,10 +203,10 @@ def test_stable_wave_flags_an_optimistic_under_sampled_baseline(tmp_path):
     assert report.issues == []
     assert len(report.rows) == 2
     assert row.mean_us == pytest.approx(100.2)
-    assert row.committed_us == 98.0
+    assert math.isclose(row.committed_us, 98.0, rel_tol=0.0, abs_tol=0.0)
     assert row.stable and row.optimistic and row.under_sampled
     assert py_row.mean_us == pytest.approx(101.2)
-    assert py_row.committed_us == 99.0
+    assert math.isclose(py_row.committed_us, 99.0, rel_tol=0.0, abs_tol=0.0)
     assert py_row.stable and py_row.optimistic and py_row.under_sampled
     assert len(report.under_sampled_rows) == 1
     assert "under-sampled committed rows: 1" in baseline_stability.format_report(report)
@@ -927,10 +928,16 @@ def test_report_renders_statistics_nodes_findings_and_json(tmp_path):
     assert f"| 2 | {SKU} | `{CONFIG}` |" in under_sampled
     assert "| Lang |" not in under_sampled
     payload = json.loads(json_out.read_text())
-    assert payload["rows"][0]["minimum_us"] == 100.0
-    assert payload["rows"][0]["median_us"] == 100.2
+    assert math.isclose(
+        payload["rows"][0]["minimum_us"], 100.0, rel_tol=0.0, abs_tol=0.0
+    )
+    assert math.isclose(
+        payload["rows"][0]["median_us"], 100.2, rel_tol=0.0, abs_tol=0.0
+    )
     assert payload["rows"][0]["mean_us"] == pytest.approx(100.2)
-    assert payload["rows"][0]["maximum_us"] == 100.4
+    assert math.isclose(
+        payload["rows"][0]["maximum_us"], 100.4, rel_tol=0.0, abs_tol=0.0
+    )
     assert len(payload["rows"]) == 2
 
 

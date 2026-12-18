@@ -370,7 +370,7 @@ TEST_P(OpPadAndStack, correct_output)
 
     std::vector<std::vector<uint8_t>> batchSrcVec;
 
-    std::default_random_engine randEng{0};
+    std::default_random_engine randEng{0}; // NOSONAR: test data only.
 
     int srcStride    = 0;
     int srcRowStride = 0;

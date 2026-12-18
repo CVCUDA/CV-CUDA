@@ -65,7 +65,7 @@ public:
     static constexpr int  kMaxSize            = 0; // maximum size in bytes of a single point stored by this class
     static constexpr bool kPackedHammingWords = false;
 
-    __device__ PointT() = default;
+    PointT() = default; // defaulted special members are host+device already; nvcc warns on __device__ here
 
     inline __device__ void load(cuda::Tensor3DWrap<T> set, int sampleIdx, int setIdx, int numDim)
     {
@@ -97,7 +97,7 @@ public:
     static constexpr int  kMaxDims            = NB / sizeof(T);  // maximum number of dimensions a single point may have
     static constexpr bool kPackedHammingWords = false;
 
-    __device__ PointT() = default;
+    PointT() = default;
 
     inline __device__ void load(cuda::Tensor3DWrap<T> set, int sampleIdx, int setIdx, int numDim)
     {
@@ -125,7 +125,7 @@ public:
     static constexpr int  kNumElem            = 8;
     static constexpr bool kPackedHammingWords = true;
 
-    __device__ PackedU8Point32() = default;
+    PackedU8Point32() = default;
 
     inline __device__ void load(cuda::Tensor3DWrap<const uint8_t> set, int sampleIdx, int setIdx, int)
     {

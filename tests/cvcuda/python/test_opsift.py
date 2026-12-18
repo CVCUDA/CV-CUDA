@@ -29,35 +29,35 @@ def gold_max_features(in_tensor):
 @pytest.mark.parametrize(
     "in_args",
     [
-        (((3, 13, 24, 1), np.uint8, "NHWC")),
-        (((3, 1, 13, 24), np.uint8, "NCHW")),
-        (((23, 34, 1), np.uint8, "HWC")),
-        (((1, 23, 34), np.uint8, "CHW")),
+        ((3, 13, 24, 1), np.uint8, "NHWC"),
+        ((3, 1, 13, 24), np.uint8, "NCHW"),
+        ((23, 34, 1), np.uint8, "HWC"),
+        ((1, 23, 34), np.uint8, "CHW"),
     ],
 )
 def test_op_sift_api(in_args):
-    input = cvcuda.Tensor(*in_args)
-    num_samples = input.shape[0] if input.ndim == 4 else 1
+    input_tensor = cvcuda.Tensor(*in_args)
+    num_samples = input_tensor.shape[0] if input_tensor.ndim == 4 else 1
 
-    outs = cvcuda.sift(input)
+    outs = cvcuda.sift(input_tensor)
     feat_coords, feat_metadata, feat_descriptors, num_features = outs
     assert feat_coords.shape[0] == num_samples
-    assert feat_coords.shape[1] == gold_max_features(input)
+    assert feat_coords.shape[1] == gold_max_features(input_tensor)
     assert feat_coords.shape[2] == 4
     assert feat_coords.dtype == cvcuda.Type.F32
     assert feat_metadata.shape[0] == num_samples
-    assert feat_metadata.shape[1] == gold_max_features(input)
+    assert feat_metadata.shape[1] == gold_max_features(input_tensor)
     assert feat_metadata.shape[2] == 3
     assert feat_metadata.dtype == cvcuda.Type.F32
     assert feat_descriptors.shape[0] == num_samples
-    assert feat_descriptors.shape[1] == gold_max_features(input)
+    assert feat_descriptors.shape[1] == gold_max_features(input_tensor)
     assert feat_descriptors.shape[2] == 128
     assert feat_descriptors.dtype == cvcuda.Type.U8
     assert num_features.shape[0] == num_samples
     assert num_features.dtype == cvcuda.Type.S32
 
     rets = cvcuda.sift_into(
-        feat_coords, feat_metadata, feat_descriptors, num_features, input
+        feat_coords, feat_metadata, feat_descriptors, num_features, input_tensor
     )
     for ret, out in zip(rets, outs):
         assert ret is out
@@ -65,7 +65,7 @@ def test_op_sift_api(in_args):
     stream = cvcuda.Stream()
 
     outs = cvcuda.sift(
-        src=input,
+        src=input_tensor,
         max_features=123,
         num_octave_layers=2,
         contrast_threshold=0.25,
@@ -95,7 +95,7 @@ def test_op_sift_api(in_args):
         feat_metadata=feat_metadata,
         feat_descriptors=feat_descriptors,
         num_features=num_features,
-        src=input,
+        src=input_tensor,
         num_octave_layers=1,
         contrast_threshold=0.13,
         edge_threshold=23.0,

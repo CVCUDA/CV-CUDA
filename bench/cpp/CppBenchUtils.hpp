@@ -39,6 +39,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <iostream>
 #include <limits>
@@ -221,6 +222,7 @@ inline nvcv::DataType GetDataType()
     CVCUDA_BENCH_GET_DATA_TYPE(uint8_t, nvcv::TYPE_U8);
     CVCUDA_BENCH_GET_DATA_TYPE(uint16_t, nvcv::TYPE_U16);
     CVCUDA_BENCH_GET_DATA_TYPE(uint32_t, nvcv::TYPE_U32);
+    CVCUDA_BENCH_GET_DATA_TYPE(int32_t, nvcv::TYPE_S32);
     CVCUDA_BENCH_GET_DATA_TYPE(uint3, nvcv::TYPE_3U32);
     CVCUDA_BENCH_GET_DATA_TYPE(uint4, nvcv::TYPE_4U32);
     CVCUDA_BENCH_GET_DATA_TYPE(signed char, nvcv::TYPE_S8);
@@ -379,9 +381,11 @@ inline RT &ValueAt(VecType &vec, const ST &strides, const ST &coord)
     return *reinterpret_cast<RT *>(&vec[nvcv::cuda::dot(coord, strides)]);
 }
 
-static std::default_random_engine DefaultGenerator(unsigned long int seed = 0)
+static std::default_random_engine DefaultGenerator(unsigned long int seed // NOSONAR: benchmark data only.
+                                                   = 0)
 {
-    static std::default_random_engine defaultRandomGenerator{std::random_device{}()};
+    static std::default_random_engine defaultRandomGenerator{// NOSONAR: benchmark data only.
+                                                             std::random_device{}()};
 
     defaultRandomGenerator.seed(seed);
 
@@ -754,7 +758,11 @@ inline nvcv::ImageFormat GetPlanarFormat()
     using BT        = typename nvcv::cuda::BaseType<T>;
     constexpr int C = nvcv::cuda::NumElements<T>;
 
-    if constexpr (std::is_same_v<BT, uint8_t> && C == 3)
+    if constexpr (std::is_same_v<BT, uint8_t> && C == 2)
+    {
+        return nvcv::FMT_LA8p;
+    }
+    else if constexpr (std::is_same_v<BT, uint8_t> && C == 3)
     {
         return nvcv::FMT_RGB8p;
     }
@@ -800,13 +808,13 @@ inline nvcv::ImageFormat GetPlanarFormat()
 // images differ in size from the sources (e.g. Resize/PillowResize) and cannot be built "like" the
 // source batch.
 template<typename T>
-inline void FillPlanarImageBatch(nvcv::ImageBatchVarShape &imageBatch, long2 size, long2 varSize, bool checker = true)
+inline void FillPlanarImageBatch(nvcv::ImageBatchVarShape &imageBatch, long2 size, long2 varSize, bool checker = true,
+                                 nvcv::ImageFormat format = GetPlanarFormat<T>())
 {
     using BT = typename nvcv::cuda::BaseType<T>;
 
-    nvcv::ImageFormat format       = GetPlanarFormat<T>();
-    auto              randomWidth  = LcgValues<int>(static_cast<int>(size.x - varSize.x), static_cast<int>(size.x));
-    auto              randomHeight = LcgValues<int>(static_cast<int>(size.y - varSize.y), static_cast<int>(size.y));
+    auto randomWidth  = LcgValues<int>(static_cast<int>(size.x - varSize.x), static_cast<int>(size.x));
+    auto randomHeight = LcgValues<int>(static_cast<int>(size.y - varSize.y), static_cast<int>(size.y));
 
     const BT   hi = DefaultRangeMax<BT>();
     const auto lo = static_cast<BT>(0);
@@ -978,16 +986,41 @@ inline void exec_with_sync(nvbench::state &state, Func &&func)
  * @param state The nvbench state object
  * @param warmup_iterations Number of warmup iterations (0 = disabled)
  * @param func The operator invocation lambda, taking cudaStream_t as parameter
+ * @param tags Execution tags; use no_batch only for an audited asynchronous launcher
  *
  * Example:
  *   benchutils::warmup_and_exec(state, BENCH_COMPOSITE_WARMUP_ITERATIONS,
  *       [&op, &fg, &bg, &mask, &dst](cudaStream_t s) { op(s, fg, bg, mask, dst); });
  */
-template<typename Func>
-inline void warmup_and_exec(nvbench::state &state, int warmup_iterations, Func &&func)
+template<typename Func, typename ExecTags = decltype(nvbench::exec_tag::sync)>
+inline void warmup_and_exec(nvbench::state &state, int warmup_iterations, Func &&func,
+                            ExecTags tags = nvbench::exec_tag::sync)
 {
     warmup(warmup_iterations, func);
-    exec_with_sync(state, [&func](nvbench::launch &launch) { func(launch.get_stream()); });
+    const int verifiedExpectedMHz = verifyExpectedSmClock();
+    // The public sync tag also contains no_batch, so an any-bit intersection is insufficient.
+    if constexpr (decltype(ExecTags{} & nvbench::exec_tag::sync)::flags != decltype(nvbench::exec_tag::sync)::flags)
+    {
+        if (verifiedExpectedMHz != 0)
+        {
+            try
+            {
+                if (!state.get_device())
+                    throw std::invalid_argument("GPU device unavailable");
+                // NVBench compares to the advertised clock even when the harness verified a lower fixed bin.
+                state.set_throttle_threshold(
+                    blockedColdThrottleThreshold(state.get_throttle_threshold(), verifiedExpectedMHz,
+                                                 static_cast<double>(state.get_device()->get_sm_default_clock_rate())));
+            }
+            catch (const std::exception &error)
+            {
+                std::cerr << "SM clock verification error: blocked measurement clock setup failed: " << error.what()
+                          << std::endl;
+                std::_Exit(EXIT_FAILURE);
+            }
+        }
+    }
+    state.exec(tags, [&func](nvbench::launch &launch) { func(launch.get_stream()); });
 }
 
 } // namespace benchutils

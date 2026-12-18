@@ -929,7 +929,7 @@ void TestTensor(bool antialias, bool exactOutput = false)
     auto samples = MakeTensor2DTestSamples<InBT, OutBT>(*inData, *outData, inShape, outShape, numSamples, numChannels);
 
     RandomValues<InBT> rand;
-    std::mt19937_64    rng(12345);
+    std::mt19937_64    rng(12345); // NOSONAR: test data only.
 
     for (int sampleIdx = 0; sampleIdx < numSamples; sampleIdx++)
     {
@@ -1141,6 +1141,35 @@ std::vector<OutT> Run(bool planar, int numSamples, int2 inWH, int2 outWH, int ch
 
 } // namespace planar_parity
 
+namespace planar_reference {
+
+template<typename InT, typename OutT>
+void CompareToCpuReference(const std::vector<InT> &input, const std::vector<OutT> &output, int numSamples, int2 inWH,
+                           int2 outWH, int channels, NVCVInterpolationType interp, bool antialias)
+{
+    const long3 inStrides{static_cast<int64_t>(sizeof(InT)) * channels,
+                          static_cast<int64_t>(sizeof(InT)) * channels * inWH.x,
+                          static_cast<int64_t>(sizeof(InT)) * channels * inWH.x * inWH.y};
+    const long3 outStrides{static_cast<int64_t>(sizeof(OutT)) * channels,
+                           static_cast<int64_t>(sizeof(OutT)) * channels * outWH.x,
+                           static_cast<int64_t>(sizeof(OutT)) * channels * outWH.x * outWH.y};
+    ASSERT_EQ(input.size(), static_cast<size_t>(numSamples) * inWH.x * inWH.y * channels);
+    ASSERT_EQ(output.size(), static_cast<size_t>(numSamples) * outWH.x * outWH.y * channels);
+
+    baseline::CpuSample<InT, 2>  inCpu(inStrides.z * numSamples, inStrides, numSamples, inWH, channels);
+    baseline::CpuSample<OutT, 2> outCpu(outStrides.z * numSamples, outStrides, numSamples, outWH, channels);
+    baseline::CpuSample<OutT, 2> refCpu(outStrides.z * numSamples, outStrides, numSamples, outWH, channels);
+    std::memcpy(inCpu.data(), input.data(), input.size() * sizeof(InT));
+    std::memcpy(outCpu.data(), output.data(), output.size() * sizeof(OutT));
+    baseline::Resize(refCpu, inCpu, interp, interp, antialias);
+    if (interp == NVCV_INTERP_NEAREST)
+        baseline::CompareExact(outCpu, refCpu);
+    else
+        baseline::Compare<InT>(outCpu, refCpu, antialias);
+}
+
+} // namespace planar_reference
+
 template<typename TypeParam>
 void TestTensorPlanarParity()
 {
@@ -1182,6 +1211,27 @@ NVCV_TYPED_TEST_SUITE(
 TYPED_TEST(OpHQResizeTensor2DPlanarParity, planar_matches_interleaved)
 {
     TestTensorPlanarParity<TypeParam>();
+}
+
+TYPED_TEST(OpHQResizeTensor2DPlanarParity, planar_matches_cpu_reference)
+{
+    const int  numSamples              = ttype::GetValue<TypeParam, 0>;
+    const int2 inShape                 = ttype::GetValue<TypeParam, 1>;
+    const int2 outShape                = ttype::GetValue<TypeParam, 2>;
+    const int  channels                = ttype::GetValue<TypeParam, 3>;
+    using InBT                         = ttype::GetType<TypeParam, 4>;
+    using OutBT                        = ttype::GetType<TypeParam, 5>;
+    const NVCVInterpolationType interp = ttype::GetValue<TypeParam, 6>;
+
+    std::vector<InBT> input(static_cast<size_t>(numSamples) * inShape.x * inShape.y * channels);
+    planar_parity::FillPattern(input, 777);
+    for (bool antialias : {false, true})
+    {
+        auto output
+            = planar_parity::Run<InBT, OutBT>(true, numSamples, inShape, outShape, channels, interp, antialias, input);
+        planar_reference::CompareToCpuReference(input, output, numSamples, inShape, outShape, channels, interp,
+                                                antialias);
+    }
 }
 
 using HQResizeU8CubicExpandC1
@@ -1753,7 +1803,7 @@ TYPED_TEST(OpHQResizeTensor3D, correct_output_with_antialias)
                                                numChannels);
 
     RandomValues<InBT> rand;
-    std::mt19937_64    rng(12345);
+    std::mt19937_64    rng(12345); // NOSONAR: test data only.
 
     for (int sampleIdx = 0; sampleIdx < numSamples; sampleIdx++)
     {
@@ -1938,7 +1988,7 @@ TYPED_TEST(OpHQResizeBatch, tensor_batch_2d_correct_output)
     ASSERT_EQ(cudaSuccess, cudaStreamCreate(&stream));
 
     RandomValues<InBT> rand;
-    std::mt19937_64    rng(12345);
+    std::mt19937_64    rng(12345); // NOSONAR: test data only.
 
     std::vector<baseline::CpuSample<InBT, 2>>  inBatchCpu;
     std::vector<baseline::CpuSample<OutBT, 2>> outBatchCpu;
@@ -2078,7 +2128,7 @@ TYPED_TEST(OpHQResizeBatch, tensor_batch_3d_correct_output)
     ASSERT_EQ(cudaSuccess, cudaStreamCreate(&stream));
 
     RandomValues<InBT> rand;
-    std::mt19937_64    rng(12345);
+    std::mt19937_64    rng(12345); // NOSONAR: test data only.
 
     std::vector<baseline::CpuSample<InBT, 3>>  inBatchCpu;
     std::vector<baseline::CpuSample<OutBT, 3>> outBatchCpu;
@@ -2234,7 +2284,7 @@ void TestImageBatch(int numSamples, std::vector<HQResizeTensorShapeI> &inShapes,
     ASSERT_EQ(cudaSuccess, cudaStreamCreate(&stream));
 
     RandomValues<InBT> rand;
-    std::mt19937_64    rng(12345);
+    std::mt19937_64    rng(12345); // NOSONAR: test data only.
 
     std::vector<nvcv::Image>                   imgSrc;
     std::vector<nvcv::Image>                   imgDst;
@@ -2630,6 +2680,32 @@ TEST(OpHQResizeImageBatch, planar_matches_interleaved)
                             {1404, 896}
     },
                         std::vector<int2>{{351, 224}});
+}
+
+TEST(OpHQResizeImageBatch, planar_matches_cpu_reference)
+{
+    const std::vector<int2> inWH{
+        { 64, 48},
+        { 31, 97},
+        {128, 33}
+    };
+    const std::vector<int2> outWH{
+        { 40,  40},
+        {120,  50},
+        { 33, 128}
+    };
+    std::vector<std::vector<uchar>> input(inWH.size());
+    for (size_t index = 0; index < inWH.size(); ++index)
+    {
+        input[index].resize(static_cast<size_t>(inWH[index].x) * inWH[index].y * 3);
+        planar_parity::FillPattern(input[index], 909 + index);
+    }
+
+    auto output = planar_parity_vs::Run<uchar, uchar>(true, nvcv::FMT_RGB8p, nvcv::FMT_RGB8p, 3, inWH, outWH,
+                                                      NVCV_INTERP_CUBIC, true, input);
+    for (size_t index = 0; index < inWH.size(); ++index)
+        planar_reference::CompareToCpuReference(input[index], output[index], 1, inWH[index], outWH[index], 3,
+                                                NVCV_INTERP_CUBIC, true);
 }
 
 // =============================================================================

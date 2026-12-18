@@ -35,39 +35,82 @@ import math
 import os
 from pathlib import Path
 import platform
+import resource
 import statistics
 import subprocess
 import sys
 import time
 from typing import Any
 
+
+PYTHON_NOOP_TEXT = "python.noop"
+CONSTRUCTION_TENSOR_LAYOUT_STRING_TEXT = "construction.tensor.layout_string"
+CONSTRUCTION_TENSOR_LAYOUT_OBJECT_TEXT = "construction.tensor.layout_object"
+CONSTRUCTION_RESHAPE_METHOD_LAYOUT_STRING_TEXT = (
+    "construction.reshape.method.layout_string"
+)
+CONSTRUCTION_RESHAPE_METHOD_LAYOUT_OBJECT_TEXT = (
+    "construction.reshape.method.layout_object"
+)
+CONSTRUCTION_RESHAPE_MODULE_LAYOUT_STRING_TEXT = (
+    "construction.reshape.module.layout_string"
+)
+CONSTRUCTION_RESHAPE_MODULE_LAYOUT_OBJECT_TEXT = (
+    "construction.reshape.module.layout_object"
+)
+INTEROP_AS_TENSOR_CAI_LAYOUT_STRING_TEXT = "interop.as_tensor.cai.layout_string"
+INTEROP_AS_TENSOR_CAI_LAYOUT_OBJECT_TEXT = "interop.as_tensor.cai.layout_object"
+INTEROP_AS_TENSOR_DLPACK_LAYOUT_STRING_TEXT = "interop.as_tensor.dlpack.layout_string"
+INTEROP_AS_TENSOR_DLPACK_LAYOUT_OBJECT_TEXT = "interop.as_tensor.dlpack.layout_object"
+WORKFLOW_FLIP_AS_TENSOR_CAI_EXPLICIT_SERIAL_TEXT = (
+    "workflow.flip.as_tensor.cai.explicit.serial"
+)
+WORKFLOW_FLIP_AS_TENSOR_CAI_EXPLICIT_QUEUED_TEXT = (
+    "workflow.flip.as_tensor.cai.explicit.queued"
+)
+SUBMISSION_FLIP_TENSOR_DEFAULT_TEXT = "submission.flip.tensor.default"
+SUBMISSION_FLIP_TENSOR_EXPLICIT_TEXT = "submission.flip.tensor.explicit"
+SUBMISSION_THRESHOLD_TENSOR_EXPLICIT_TEXT = "submission.threshold.tensor.explicit"
+SUBMISSION_CVTCOLOR_VARSHAPE_DEFAULT_TEXT = "submission.cvtcolor.varshape.default"
+SUBMISSION_CVTCOLOR_VARSHAPE_EXPLICIT_TEXT = "submission.cvtcolor.varshape.explicit"
+SUBMISSION_CVTCOLOR_VARSHAPE_BATCH_EXPLICIT_TEXT = (
+    "submission.cvtcolor.varshape.batch1.explicit"
+)
+SUBMISSION_THRESHOLD_VARSHAPE_EXPLICIT_TEXT = "submission.threshold.varshape.explicit"
+RESOURCEGUARD_EMPTY_TO_FIRST_EXPLICIT_TEXT = "resourceguard.empty_to_first.explicit"
+INTEROP_IMAGE_CUDA_WRAPPED_WRITER_TEXT = "interop.image.cuda.wrapped_writer"
+INTEROP_DLPACK_LEGACY_STREAM_TEXT = "interop.dlpack.legacy.stream0"
+INTEROP_DLPACK_VERSIONED_STREAM_TEXT = "interop.dlpack.versioned.stream0"
+INTEROP_DLPACK_CROSS_STREAM_TEXT = "interop.dlpack.cross_stream"
+LIFECYCLE_DRAIN_PENDING_RELEASES_EMPTY_TEXT = "lifecycle.drain_pending_releases.empty"
+
 CASES = (
-    "python.noop",
-    "construction.tensor.layout_string",
-    "construction.tensor.layout_object",
-    "construction.reshape.method.layout_string",
-    "construction.reshape.method.layout_object",
-    "construction.reshape.module.layout_string",
-    "construction.reshape.module.layout_object",
-    "interop.as_tensor.cai.layout_string",
-    "interop.as_tensor.cai.layout_object",
-    "interop.as_tensor.dlpack.layout_string",
-    "interop.as_tensor.dlpack.layout_object",
-    "workflow.flip.as_tensor.cai.explicit.serial",
-    "workflow.flip.as_tensor.cai.explicit.queued",
-    "submission.flip.tensor.default",
-    "submission.flip.tensor.explicit",
-    "submission.threshold.tensor.explicit",
-    "submission.cvtcolor.varshape.default",
-    "submission.cvtcolor.varshape.explicit",
-    "submission.cvtcolor.varshape.batch1.explicit",
-    "submission.threshold.varshape.explicit",
-    "resourceguard.empty_to_first.explicit",
-    "interop.image.cuda.wrapped_writer",
-    "interop.dlpack.legacy.stream0",
-    "interop.dlpack.versioned.stream0",
-    "interop.dlpack.cross_stream",
-    "lifecycle.drain_pending_releases.empty",
+    PYTHON_NOOP_TEXT,
+    CONSTRUCTION_TENSOR_LAYOUT_STRING_TEXT,
+    CONSTRUCTION_TENSOR_LAYOUT_OBJECT_TEXT,
+    CONSTRUCTION_RESHAPE_METHOD_LAYOUT_STRING_TEXT,
+    CONSTRUCTION_RESHAPE_METHOD_LAYOUT_OBJECT_TEXT,
+    CONSTRUCTION_RESHAPE_MODULE_LAYOUT_STRING_TEXT,
+    CONSTRUCTION_RESHAPE_MODULE_LAYOUT_OBJECT_TEXT,
+    INTEROP_AS_TENSOR_CAI_LAYOUT_STRING_TEXT,
+    INTEROP_AS_TENSOR_CAI_LAYOUT_OBJECT_TEXT,
+    INTEROP_AS_TENSOR_DLPACK_LAYOUT_STRING_TEXT,
+    INTEROP_AS_TENSOR_DLPACK_LAYOUT_OBJECT_TEXT,
+    WORKFLOW_FLIP_AS_TENSOR_CAI_EXPLICIT_SERIAL_TEXT,
+    WORKFLOW_FLIP_AS_TENSOR_CAI_EXPLICIT_QUEUED_TEXT,
+    SUBMISSION_FLIP_TENSOR_DEFAULT_TEXT,
+    SUBMISSION_FLIP_TENSOR_EXPLICIT_TEXT,
+    SUBMISSION_THRESHOLD_TENSOR_EXPLICIT_TEXT,
+    SUBMISSION_CVTCOLOR_VARSHAPE_DEFAULT_TEXT,
+    SUBMISSION_CVTCOLOR_VARSHAPE_EXPLICIT_TEXT,
+    SUBMISSION_CVTCOLOR_VARSHAPE_BATCH_EXPLICIT_TEXT,
+    SUBMISSION_THRESHOLD_VARSHAPE_EXPLICIT_TEXT,
+    RESOURCEGUARD_EMPTY_TO_FIRST_EXPLICIT_TEXT,
+    INTEROP_IMAGE_CUDA_WRAPPED_WRITER_TEXT,
+    INTEROP_DLPACK_LEGACY_STREAM_TEXT,
+    INTEROP_DLPACK_VERSIONED_STREAM_TEXT,
+    INTEROP_DLPACK_CROSS_STREAM_TEXT,
+    LIFECYCLE_DRAIN_PENDING_RELEASES_EMPTY_TEXT,
 )
 
 EXPORT_SPECS = {
@@ -79,7 +122,7 @@ EXPORT_SPECS = {
     for dtype in dtypes
     for storage, rowalign in (("packed", 1), ("padded", 64))
 }
-SUITES = {"bindings": CASES, "export-metadata": ("python.noop", *EXPORT_SPECS)}
+SUITES = {"bindings": CASES, "export-metadata": (PYTHON_NOOP_TEXT, *EXPORT_SPECS)}
 
 
 def _percentile(values: Sequence[float], fraction: float) -> float:
@@ -134,6 +177,8 @@ def build_report(
         result.update(summarize(case["window_ns"], case["iterations"]))
         if "thread_cpu_window_ns" in case:
             result["thread_cpu_window_ns"] = list(case["thread_cpu_window_ns"])
+        if "interference" in case:
+            result["interference"] = dict(case["interference"])
         results.append(result)
     return {
         "schema_version": 1,
@@ -568,169 +613,169 @@ def _build_cases(
     cvcuda: Any, selected: Sequence[str], args: argparse.Namespace
 ) -> list[_BenchmarkCase]:
     factories = {
-        "python.noop": lambda: _BenchmarkCase(
-            "python.noop",
+        PYTHON_NOOP_TEXT: lambda: _BenchmarkCase(
+            PYTHON_NOOP_TEXT,
             "control",
             args.python_iterations,
             args.python_iterations,
             lambda: None,
             lambda: None,
         ),
-        "construction.tensor.layout_string": lambda: _make_tensor_construction_case(
+        CONSTRUCTION_TENSOR_LAYOUT_STRING_TEXT: lambda: _make_tensor_construction_case(
             cvcuda,
-            "construction.tensor.layout_string",
+            CONSTRUCTION_TENSOR_LAYOUT_STRING_TEXT,
             True,
             args.object_iterations,
         ),
-        "construction.tensor.layout_object": lambda: _make_tensor_construction_case(
+        CONSTRUCTION_TENSOR_LAYOUT_OBJECT_TEXT: lambda: _make_tensor_construction_case(
             cvcuda,
-            "construction.tensor.layout_object",
+            CONSTRUCTION_TENSOR_LAYOUT_OBJECT_TEXT,
             False,
             args.object_iterations,
         ),
-        "construction.reshape.method.layout_string": lambda: _make_reshape_case(
+        CONSTRUCTION_RESHAPE_METHOD_LAYOUT_STRING_TEXT: lambda: _make_reshape_case(
             cvcuda,
-            "construction.reshape.method.layout_string",
-            True,
-            True,
-            args.object_iterations,
-        ),
-        "construction.reshape.method.layout_object": lambda: _make_reshape_case(
-            cvcuda,
-            "construction.reshape.method.layout_object",
-            True,
-            False,
-            args.object_iterations,
-        ),
-        "construction.reshape.module.layout_string": lambda: _make_reshape_case(
-            cvcuda,
-            "construction.reshape.module.layout_string",
-            False,
-            True,
-            args.object_iterations,
-        ),
-        "construction.reshape.module.layout_object": lambda: _make_reshape_case(
-            cvcuda,
-            "construction.reshape.module.layout_object",
-            False,
-            False,
-            args.object_iterations,
-        ),
-        "interop.as_tensor.cai.layout_string": lambda: _make_as_tensor_case(
-            cvcuda,
-            "interop.as_tensor.cai.layout_string",
-            False,
-            True,
-            args.object_iterations,
-        ),
-        "interop.as_tensor.cai.layout_object": lambda: _make_as_tensor_case(
-            cvcuda,
-            "interop.as_tensor.cai.layout_object",
-            False,
-            False,
-            args.object_iterations,
-        ),
-        "interop.as_tensor.dlpack.layout_string": lambda: _make_as_tensor_case(
-            cvcuda,
-            "interop.as_tensor.dlpack.layout_string",
+            CONSTRUCTION_RESHAPE_METHOD_LAYOUT_STRING_TEXT,
             True,
             True,
             args.object_iterations,
         ),
-        "interop.as_tensor.dlpack.layout_object": lambda: _make_as_tensor_case(
+        CONSTRUCTION_RESHAPE_METHOD_LAYOUT_OBJECT_TEXT: lambda: _make_reshape_case(
             cvcuda,
-            "interop.as_tensor.dlpack.layout_object",
+            CONSTRUCTION_RESHAPE_METHOD_LAYOUT_OBJECT_TEXT,
             True,
             False,
             args.object_iterations,
         ),
-        "workflow.flip.as_tensor.cai.explicit.serial": lambda: _make_wrap_and_submit_case(
+        CONSTRUCTION_RESHAPE_MODULE_LAYOUT_STRING_TEXT: lambda: _make_reshape_case(
             cvcuda,
-            "workflow.flip.as_tensor.cai.explicit.serial",
+            CONSTRUCTION_RESHAPE_MODULE_LAYOUT_STRING_TEXT,
+            False,
+            True,
+            args.object_iterations,
+        ),
+        CONSTRUCTION_RESHAPE_MODULE_LAYOUT_OBJECT_TEXT: lambda: _make_reshape_case(
+            cvcuda,
+            CONSTRUCTION_RESHAPE_MODULE_LAYOUT_OBJECT_TEXT,
+            False,
+            False,
+            args.object_iterations,
+        ),
+        INTEROP_AS_TENSOR_CAI_LAYOUT_STRING_TEXT: lambda: _make_as_tensor_case(
+            cvcuda,
+            INTEROP_AS_TENSOR_CAI_LAYOUT_STRING_TEXT,
+            False,
+            True,
+            args.object_iterations,
+        ),
+        INTEROP_AS_TENSOR_CAI_LAYOUT_OBJECT_TEXT: lambda: _make_as_tensor_case(
+            cvcuda,
+            INTEROP_AS_TENSOR_CAI_LAYOUT_OBJECT_TEXT,
+            False,
+            False,
+            args.object_iterations,
+        ),
+        INTEROP_AS_TENSOR_DLPACK_LAYOUT_STRING_TEXT: lambda: _make_as_tensor_case(
+            cvcuda,
+            INTEROP_AS_TENSOR_DLPACK_LAYOUT_STRING_TEXT,
+            True,
+            True,
+            args.object_iterations,
+        ),
+        INTEROP_AS_TENSOR_DLPACK_LAYOUT_OBJECT_TEXT: lambda: _make_as_tensor_case(
+            cvcuda,
+            INTEROP_AS_TENSOR_DLPACK_LAYOUT_OBJECT_TEXT,
+            True,
+            False,
+            args.object_iterations,
+        ),
+        WORKFLOW_FLIP_AS_TENSOR_CAI_EXPLICIT_SERIAL_TEXT: lambda: _make_wrap_and_submit_case(
+            cvcuda,
+            WORKFLOW_FLIP_AS_TENSOR_CAI_EXPLICIT_SERIAL_TEXT,
             args.submission_iterations,
             1,
         ),
-        "workflow.flip.as_tensor.cai.explicit.queued": lambda: _make_wrap_and_submit_case(
+        WORKFLOW_FLIP_AS_TENSOR_CAI_EXPLICIT_QUEUED_TEXT: lambda: _make_wrap_and_submit_case(
             cvcuda,
-            "workflow.flip.as_tensor.cai.explicit.queued",
+            WORKFLOW_FLIP_AS_TENSOR_CAI_EXPLICIT_QUEUED_TEXT,
             args.submission_iterations,
             args.submission_chunk_size,
         ),
-        "submission.flip.tensor.default": lambda: _make_operator_case(
+        SUBMISSION_FLIP_TENSOR_DEFAULT_TEXT: lambda: _make_operator_case(
             cvcuda,
-            "submission.flip.tensor.default",
+            SUBMISSION_FLIP_TENSOR_DEFAULT_TEXT,
             False,
             args.submission_iterations,
             args.submission_chunk_size,
         ),
-        "submission.flip.tensor.explicit": lambda: _make_operator_case(
+        SUBMISSION_FLIP_TENSOR_EXPLICIT_TEXT: lambda: _make_operator_case(
             cvcuda,
-            "submission.flip.tensor.explicit",
+            SUBMISSION_FLIP_TENSOR_EXPLICIT_TEXT,
             True,
             args.submission_iterations,
             args.submission_chunk_size,
         ),
-        "submission.threshold.tensor.explicit": lambda: _make_threshold_tensor_case(
+        SUBMISSION_THRESHOLD_TENSOR_EXPLICIT_TEXT: lambda: _make_threshold_tensor_case(
             cvcuda,
-            "submission.threshold.tensor.explicit",
+            SUBMISSION_THRESHOLD_TENSOR_EXPLICIT_TEXT,
             args.submission_iterations,
             args.submission_chunk_size,
         ),
-        "submission.cvtcolor.varshape.default": lambda: _make_varshape_case(
+        SUBMISSION_CVTCOLOR_VARSHAPE_DEFAULT_TEXT: lambda: _make_varshape_case(
             cvcuda,
-            "submission.cvtcolor.varshape.default",
+            SUBMISSION_CVTCOLOR_VARSHAPE_DEFAULT_TEXT,
             False,
             args.varshape_iterations,
             args.submission_chunk_size,
             args.batch_size,
         ),
-        "submission.cvtcolor.varshape.explicit": lambda: _make_varshape_case(
+        SUBMISSION_CVTCOLOR_VARSHAPE_EXPLICIT_TEXT: lambda: _make_varshape_case(
             cvcuda,
-            "submission.cvtcolor.varshape.explicit",
+            SUBMISSION_CVTCOLOR_VARSHAPE_EXPLICIT_TEXT,
             True,
             args.varshape_iterations,
             args.submission_chunk_size,
             args.batch_size,
         ),
-        "submission.cvtcolor.varshape.batch1.explicit": lambda: _make_varshape_case(
+        SUBMISSION_CVTCOLOR_VARSHAPE_BATCH_EXPLICIT_TEXT: lambda: _make_varshape_case(
             cvcuda,
-            "submission.cvtcolor.varshape.batch1.explicit",
+            SUBMISSION_CVTCOLOR_VARSHAPE_BATCH_EXPLICIT_TEXT,
             True,
             args.varshape_iterations,
             args.submission_chunk_size,
             1,
         ),
-        "submission.threshold.varshape.explicit": lambda: _make_threshold_varshape_case(
+        SUBMISSION_THRESHOLD_VARSHAPE_EXPLICIT_TEXT: lambda: _make_threshold_varshape_case(
             cvcuda,
-            "submission.threshold.varshape.explicit",
+            SUBMISSION_THRESHOLD_VARSHAPE_EXPLICIT_TEXT,
             args.varshape_iterations,
             args.submission_chunk_size,
             args.batch_size,
         ),
-        "resourceguard.empty_to_first.explicit": lambda: _make_resourceguard_case(
+        RESOURCEGUARD_EMPTY_TO_FIRST_EXPLICIT_TEXT: lambda: _make_resourceguard_case(
             cvcuda,
-            "resourceguard.empty_to_first.explicit",
+            RESOURCEGUARD_EMPTY_TO_FIRST_EXPLICIT_TEXT,
             args.resource_iterations,
             args.submission_chunk_size,
         ),
-        "interop.image.cuda.wrapped_writer": lambda: _make_wrapped_image_case(
-            cvcuda, "interop.image.cuda.wrapped_writer", args.interop_iterations
+        INTEROP_IMAGE_CUDA_WRAPPED_WRITER_TEXT: lambda: _make_wrapped_image_case(
+            cvcuda, INTEROP_IMAGE_CUDA_WRAPPED_WRITER_TEXT, args.interop_iterations
         ),
-        "interop.dlpack.legacy.stream0": lambda: _make_dlpack_case(
-            cvcuda, "interop.dlpack.legacy.stream0", False, args.interop_iterations
+        INTEROP_DLPACK_LEGACY_STREAM_TEXT: lambda: _make_dlpack_case(
+            cvcuda, INTEROP_DLPACK_LEGACY_STREAM_TEXT, False, args.interop_iterations
         ),
-        "interop.dlpack.versioned.stream0": lambda: _make_dlpack_case(
-            cvcuda, "interop.dlpack.versioned.stream0", True, args.interop_iterations
+        INTEROP_DLPACK_VERSIONED_STREAM_TEXT: lambda: _make_dlpack_case(
+            cvcuda, INTEROP_DLPACK_VERSIONED_STREAM_TEXT, True, args.interop_iterations
         ),
-        "interop.dlpack.cross_stream": lambda: _make_cross_stream_dlpack_case(
+        INTEROP_DLPACK_CROSS_STREAM_TEXT: lambda: _make_cross_stream_dlpack_case(
             cvcuda,
-            "interop.dlpack.cross_stream",
+            INTEROP_DLPACK_CROSS_STREAM_TEXT,
             args.cross_stream_iterations,
             args.submission_chunk_size,
         ),
-        "lifecycle.drain_pending_releases.empty": lambda: _make_drain_case(
+        LIFECYCLE_DRAIN_PENDING_RELEASES_EMPTY_TEXT: lambda: _make_drain_case(
             cvcuda,
-            "lifecycle.drain_pending_releases.empty",
+            LIFECYCLE_DRAIN_PENDING_RELEASES_EMPTY_TEXT,
             args.maintenance_iterations,
         ),
     }
@@ -764,7 +809,12 @@ def _time_chunk(call: Callable[[], object], iterations: int) -> tuple[int, int]:
             gc.enable()
 
 
-def _measure_case(case: _BenchmarkCase, samples: int, warmups: int) -> dict[str, Any]:
+def _measure_case(
+    case: _BenchmarkCase,
+    samples: int,
+    warmups: int,
+    interference_telemetry: bool = False,
+) -> dict[str, Any]:
     def run_window() -> tuple[int, int]:
         remaining = case.iterations
         elapsed = 0
@@ -791,14 +841,31 @@ def _measure_case(case: _BenchmarkCase, samples: int, warmups: int) -> dict[str,
 
     for _ in range(warmups):
         run_window()
+    before = _interference_snapshot() if interference_telemetry else None
     windows = [run_window() for _ in range(samples)]
-    return {
+    after = _interference_snapshot() if interference_telemetry else None
+    result = {
         "name": case.name,
         "group": case.group,
         "iterations": case.iterations,
         "window_ns": [wall for wall, _ in windows],
         "thread_cpu_window_ns": [cpu for _, cpu in windows],
     }
+    if interference_telemetry:
+        result["interference"] = _interference_delta(before, after)
+    return result
+
+
+def _lscpu_model(inventory):
+    if not isinstance(inventory, dict) or not isinstance(inventory.get("lscpu"), list):
+        return None
+    for entry in inventory["lscpu"]:
+        if not isinstance(entry, dict) or entry.get("field") != "Model name:":
+            continue
+        model = entry.get("data")
+        if isinstance(model, str) and model.strip():
+            return model.strip()
+    return None
 
 
 def _cpu_model() -> str:
@@ -820,12 +887,9 @@ def _cpu_model() -> str:
             env={**os.environ, "LC_ALL": "C"},
         )
         inventory = json.loads(result.stdout)
-        if isinstance(inventory, dict) and isinstance(inventory.get("lscpu"), list):
-            for entry in inventory["lscpu"]:
-                if isinstance(entry, dict) and entry.get("field") == "Model name:":
-                    model = entry.get("data")
-                    if isinstance(model, str) and model.strip():
-                        return model.strip()
+        model = _lscpu_model(inventory)
+        if model:
+            return model
     except (OSError, subprocess.SubprocessError, ValueError):
         pass
     return platform.processor() or "unknown"
@@ -860,6 +924,205 @@ def _cpu_frequency_khz() -> int | None:
         return int(path.read_text(encoding="utf-8").strip())
     except (OSError, ValueError):
         return None
+
+
+def _read_optional(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+
+
+def _cpu_cgroup_membership(membership: str) -> tuple[str, str] | None:
+    for line in membership.splitlines():
+        hierarchy, controllers, group = line.split(":", 2)
+        if hierarchy == "0" and not controllers:
+            return "cgroup2", group
+        if "cpu" in controllers.split(","):
+            return "cgroup", group
+    return None
+
+
+def _resolve_cpu_cgroup_mount(mounts: str, version: str, group: str) -> Path | None:
+    for mount in mounts.splitlines():
+        fields, separator, filesystem = mount.partition(" - ")
+        details = filesystem.split()
+        if not separator or not details or details[0] != version:
+            continue
+        if version == "cgroup" and "cpu" not in details[-1].split(","):
+            continue
+        root, target = fields.split()[3:5]
+        try:
+            relative = Path(group).relative_to(root)
+        except ValueError:
+            continue
+        if ".." not in relative.parts:
+            return Path(target) / relative
+    return None
+
+
+def _cpu_cgroup_path() -> Path | None:
+    membership = _read_optional(Path("/proc/self/cgroup"))
+    mounts = _read_optional(Path("/proc/self/mountinfo"))
+    if membership is None or mounts is None:
+        return None
+    current = _cpu_cgroup_membership(membership)
+    return _resolve_cpu_cgroup_mount(mounts, *current) if current is not None else None
+
+
+def _cgroup_cpu_snapshot() -> dict[str, Any]:
+    path = _cpu_cgroup_path()
+    counters = {}
+    if path is not None:
+        text = _read_optional(path / "cpu.stat")
+        if text is not None:
+            for line in text.splitlines():
+                name, value = line.split()
+                counters[name] = int(value)
+    return {
+        "path": str(path) if path is not None else None,
+        "counters": counters,
+        "cpu_max": _read_optional(path / "cpu.max") if path is not None else None,
+        "quota_us": (
+            _read_optional(path / "cpu.cfs_quota_us") if path is not None else None
+        ),
+        "period_us": (
+            _read_optional(path / "cpu.cfs_period_us") if path is not None else None
+        ),
+    }
+
+
+def _interference_snapshot() -> dict[str, Any]:
+    usage = resource.getrusage(resource.RUSAGE_THREAD)
+    affinity = sorted(os.sched_getaffinity(0))
+    policy = Path(f"/sys/devices/system/cpu/cpu{affinity[0]}/cpufreq")
+    return {
+        "thread_counters": {
+            "voluntary_context_switches": usage.ru_nvcsw,
+            "involuntary_context_switches": usage.ru_nivcsw,
+            "minor_page_faults": usage.ru_minflt,
+            "major_page_faults": usage.ru_majflt,
+        },
+        "cpu_affinity": affinity,
+        "frequency_khz": _cpu_frequency_khz(),
+        "frequency_policy": {
+            name: _read_optional(policy / name)
+            for name in (
+                "scaling_driver",
+                "scaling_governor",
+                "scaling_min_freq",
+                "scaling_max_freq",
+            )
+        },
+        "cgroup_cpu": _cgroup_cpu_snapshot(),
+    }
+
+
+def _interference_delta(
+    before: Mapping[str, Any], after: Mapping[str, Any]
+) -> dict[str, Any]:
+    delta = {
+        name: after["thread_counters"][name] - value
+        for name, value in before["thread_counters"].items()
+    }
+    baseline, current = before["cgroup_cpu"], after["cgroup_cpu"]
+    cgroup_delta = None
+    if baseline["path"] is not None and baseline["path"] == current["path"]:
+        cgroup_delta = {
+            name: current["counters"][name] - value
+            for name, value in baseline["counters"].items()
+            if name in current["counters"]
+        }
+    return {
+        "scope": "timed windows plus excluded synchronization and boundary work; warmups excluded",
+        "cgroup_scope": "visible CPU cgroup, all threads; ancestor throttling may be unavailable",
+        "before": before,
+        "after": after,
+        "thread_counter_delta": delta,
+        "cgroup_counter_delta": cgroup_delta,
+    }
+
+
+def _parse_cpu_list(value: str) -> set[int]:
+    if not isinstance(value, str):
+        raise ValueError("CPU isolation requires string CPU masks")
+    cpus = set()
+    for item in value.split(",") if value else ():
+        bounds = item.split("-")
+        if len(bounds) > 2 or any(not bound.isdecimal() for bound in bounds):
+            raise ValueError(f"invalid CPU list: {value}")
+        first, last = int(bounds[0]), int(bounds[-1])
+        if first > last:
+            raise ValueError(f"invalid CPU range: {item}")
+        cpus.update(range(first, last + 1))
+    return cpus
+
+
+def _competing_cpu_allocations(state: Mapping[str, Any], pod_uid: str) -> set[int]:
+    competing = _parse_cpu_list(state["defaultCpuSet"])
+    if not competing:
+        raise ValueError("CPU isolation requires a nonempty shared CPU pool")
+    for identity, containers in state["entries"].items():
+        if (
+            not isinstance(identity, str)
+            or not identity
+            or not isinstance(containers, dict)
+            or not containers
+        ):
+            raise ValueError("CPU isolation requires complete container allocations")
+        for container, cpus in containers.items():
+            if (
+                not isinstance(container, str)
+                or not container
+                or not isinstance(cpus, str)
+                or not cpus
+            ):
+                raise ValueError("CPU isolation requires nonempty container CPU masks")
+            if (identity, container) != (pod_uid, "build-container"):
+                competing.update(_parse_cpu_list(cpus))
+    return competing
+
+
+def _verify_cpu_isolation(checkpoint: Path, cpu: int) -> dict[str, Any]:
+    pod_uid = os.environ.get("K8S_POD_UID")
+    state = json.loads(checkpoint.read_text(encoding="utf-8"))
+    if not pod_uid or state.get("policyName") != "static":
+        raise ValueError("CPU isolation requires pod UID and CPU Manager static policy")
+    assignments = state.get("entries", {})
+    if not isinstance(assignments, dict) or not isinstance(
+        state.get("defaultCpuSet"), str
+    ):
+        raise ValueError("CPU isolation requires a complete CPU Manager checkpoint")
+    competing = _competing_cpu_allocations(state, pod_uid)
+    allocation = _parse_cpu_list(
+        assignments.get(pod_uid, {}).get("build-container", "")
+    )
+    allowed = set(os.sched_getaffinity(0))
+    siblings = _parse_cpu_list(
+        Path(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")
+        .read_text(encoding="utf-8")
+        .strip()
+    )
+    if (
+        not siblings
+        or cpu not in siblings
+        or allowed != allocation
+        or not siblings <= allocation
+    ):
+        raise ValueError(
+            "CPU isolation requires the assigned cpuset and a complete physical core"
+        )
+    if allocation & competing:
+        raise ValueError(
+            "CPU isolation allocation overlaps the shared pool or another container"
+        )
+    return {
+        "policy": "static",
+        "allocated_cpus": sorted(allocation),
+        "benchmark_cpu": cpu,
+        "thread_siblings": sorted(siblings),
+        "proof": "kubelet checkpoint and runtime affinity; host daemons and IRQs are not excluded",
+    }
 
 
 def _sha256(path: Path) -> str:
@@ -1032,6 +1295,8 @@ Exit status:
         default=250.0,
         help="CPU preconditioning duration before measurement (default: 250)",
     )
+    parser.add_argument("--interference-telemetry", action="store_true")
+    parser.add_argument("--cpu-manager-state", type=Path)
     parser.add_argument(
         "--output", type=Path, default=Path("python-binding-benchmark.json")
     )
@@ -1071,6 +1336,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.warmups < 0:
         parser.error("--warmups must be non-negative")
+    if args.cpu_manager_state is not None and args.no_pin:
+        parser.error("CPU isolation requires pinning")
     args.output.unlink(missing_ok=True)
 
     import cvcuda
@@ -1079,13 +1346,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not set(selected) <= set(SUITES[args.suite]):
         parser.error("--case must belong to the selected --suite")
     cases = _build_cases(cvcuda, selected, args)
+    isolation = None
+    if args.cpu_manager_state is not None:
+        allowed = sorted(os.sched_getaffinity(0))
+        cpu = args.cpu if args.cpu is not None else allowed[0]
+        isolation = _verify_cpu_isolation(args.cpu_manager_state, cpu)
     # Pin only after CUDA initialization so runtime worker threads do not inherit
     # the benchmark thread's single-CPU affinity.
     _pin_benchmark_cpu(args, parser)
     _precondition_cpu(args.precondition_ms)
     cpu_frequency_before_khz = _cpu_frequency_khz()
-    raw_results = [_measure_case(case, args.samples, args.warmups) for case in cases]
+    raw_results = [
+        _measure_case(case, args.samples, args.warmups, args.interference_telemetry)
+        for case in cases
+    ]
     parameters = {
+        "interference_telemetry": args.interference_telemetry,
+        "require_cpu_isolation": args.cpu_manager_state is not None,
         "selected_cases": list(selected),
         "samples": args.samples,
         "warmups": args.warmups,
@@ -1116,9 +1393,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             "workflow_queued_chunk_size": args.submission_chunk_size,
         },
     }
-    report = build_report(
-        raw_results, parameters, _metadata(cvcuda, cpu_frequency_before_khz)
-    )
+    metadata = _metadata(cvcuda, cpu_frequency_before_khz)
+    if isolation is not None:
+        metadata["cpu_isolation"] = isolation
+    report = build_report(raw_results, parameters, metadata)
     _print_table(report)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(

@@ -526,6 +526,17 @@ bool HasRequiredCAIFields(const py::dict &iface)
     return iface.contains("shape") && iface.contains("typestr") && iface.contains("data") && iface.contains("version");
 }
 
+bool HasOpaqueV2Typestr(const py::object &interface)
+{
+    if (!py::isinstance<py::dict>(interface))
+        return false;
+    auto iface = py::cast<py::dict>(interface);
+    if (!iface.contains("typestr") || !py::isinstance<py::str>(iface["typestr"]))
+        return false;
+    const auto spelling = py::cast<std::string>(iface["typestr"]);
+    return spelling == "<V2" || spelling == "|V2" || spelling == "=V2";
+}
+
 struct CAIType
 {
     DLDataType dtype;
@@ -619,9 +630,10 @@ py::capsule RequestDLPackCapsule(const py::object &object)
 
 py::object ExternalBuffer::Create(DLPackTensor &&dlPackTensor, py::object wrappedObj,
                                   std::optional<cudaStream_t>              exportStream,
-                                  std::shared_ptr<const StreamHandleOwner> exportStreamOwner)
+                                  std::shared_ptr<const StreamHandleOwner> exportStreamOwner,
+                                  bool                                     trustedOwnedAllocation)
 {
-    auto buf = std::make_shared<ExternalBuffer>(std::move(dlPackTensor));
+    auto buf = std::make_shared<ExternalBuffer>(std::move(dlPackTensor), trustedOwnedAllocation);
 #ifdef NB_FREE_THREADED
     Resource *owner = nullptr;
     if (py::try_cast(wrappedObj, owner) && owner)
@@ -750,14 +762,14 @@ void ExternalBuffer::setExportStream(cudaStream_t handle, const std::shared_ptr<
 #endif
 }
 
-ExternalBuffer::ExternalBuffer(DLPackTensor &&dlTensor)
+ExternalBuffer::ExternalBuffer(DLPackTensor &&dlTensor, bool trustedOwnedAllocation)
 {
     if (!IsCudaAccessible(dlTensor->device.device_type))
     {
         throw ExternalBufferError("Only CUDA memory buffers can be wrapped");
     }
 
-    if (dlTensor->data != nullptr)
+    if (dlTensor->data != nullptr && !trustedOwnedAllocation)
     {
         CheckValidCUDABuffer(static_cast<const std::byte *>(dlTensor->data));
     }
@@ -793,7 +805,7 @@ py::tuple ExternalBuffer::strides() const
 
 py::object ExternalBuffer::dtype() const
 {
-    return ToDType(ToNVCVDataType(m_dlTensor->dtype));
+    return py::cast(ToNVCVDataType(m_dlTensor->dtype));
 }
 
 bool ExternalBuffer::load(PyObject *o)
@@ -807,9 +819,30 @@ bool ExternalBuffer::load(PyObject *o)
 
     // Fetch a CAI property once. A null default distinguishes a missing
     // attribute from a present None, which must be rejected by the CAI loader.
-    if (py::object iface = py::getattr(tmp, "__cuda_array_interface__", py::handle()); iface.is_valid())
+    py::object iface;
+    try
     {
-        return loadCudaArrayInterface(tmp, iface);
+        iface = py::getattr(tmp, "__cuda_array_interface__", py::handle());
+    }
+    catch (const py::python_error &error)
+    {
+        // PyTorch's BF16 CAI property raises TypeError. Restrict fallback to
+        // an actual BF16 DLPack buffer; malformed CAI on other dtypes stays an error.
+        if (!error.matches(PyExc_TypeError) || !hasattr(tmp, "__dlpack__"))
+            throw;
+        if (loadDLPack(tmp) && dlTensor().dtype.code == kDLBfloat)
+            return true;
+        throw;
+    }
+    if (iface.is_valid())
+    {
+        if (loadCudaArrayInterface(tmp, iface))
+            return true;
+        // Some producers advertise BF16 as opaque V2 instead of raising.
+        // Only a real BF16 DLPack dtype can disambiguate that spelling.
+        if (!HasOpaqueV2Typestr(iface) || !hasattr(tmp, "__dlpack__"))
+            return false;
+        return loadDLPack(tmp) && dlTensor().dtype.code == kDLBfloat;
     }
 
     // No equivalent double-fetch below: `__dlpack__` is a method, so looking it
@@ -1003,6 +1036,10 @@ std::optional<py::dict> ExternalBuffer::cudaArrayInterface() const
 #endif
     if (!m_cacheCudaArrayInterface)
     {
+        // CAI has no BF16 spelling. DLPack preserves its dtype without
+        // mislabeling it as IEEE half or unsigned storage.
+        if (m_dlTensor->dtype.code == kDLBfloat)
+            return std::nullopt;
         if (!IsCudaAccessible(m_dlTensor->device.device_type))
         {
             return std::nullopt;
@@ -1140,7 +1177,13 @@ void ExternalBuffer::Export(py::module_ &m)
 {
     py::class_<ExternalBuffer>(m, "ExternalBuffer", py::dynamic_attr(), py::is_weak_referenceable())
 #ifdef NB_FREE_THREADED
-        .def_prop_ro("__cuda_array_interface__", &ExternalBuffer::cudaArrayInterface)
+        .def_prop_ro("__cuda_array_interface__",
+                     [](ExternalBuffer &buffer)
+                     {
+                         if (buffer.dlTensor().dtype.code == kDLBfloat)
+                             throw py::attribute_error("BF16 requires DLPack; CUDA array interface has no BF16 dtype");
+                         return buffer.cudaArrayInterface();
+                     })
 #endif
         .def_prop_ro("shape", &ExternalBuffer::shape, "Get the shape of the buffer as an array")
         .def_prop_ro("strides", &ExternalBuffer::strides, "Get the strides of the buffer")

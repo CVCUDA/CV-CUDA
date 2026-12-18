@@ -85,7 +85,7 @@ Center Crop
 .. literalinclude:: ../../../../samples/operators/center_crop.py
    :language: python
    :start-after: docs_tag: begin_center_crop
-   :end-before: docs_tag: end_center_crop
+   :end-before: End of the center crop setup sample.
    :dedent:
 
 Key points:

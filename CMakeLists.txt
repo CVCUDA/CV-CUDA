@@ -15,9 +15,16 @@
 
 cmake_minimum_required(VERSION 3.20.1)
 
+# Select the host compiler BEFORE project() enables C/CXX. When no host
+# compiler is named, CV-CUDA defaults to the unversioned clang/clang++ pair on
+# PATH; any explicit cache (-D / preset), toolchain-file, or CC/CXX env
+# override wins. See cmake/HostCompilerPolicy.cmake for the full contract.
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/HostCompilerPolicy.cmake")
+cvcuda_select_host_compiler()
+
 project(cvcuda
         LANGUAGES C CXX
-        VERSION 0.19.0
+        VERSION 0.20.0
         DESCRIPTION "CUDA-accelerated Computer Vision algorithms"
 )
 
@@ -28,11 +35,11 @@ project(cvcuda
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CUDAArchitecturePolicy.cmake")
 cvcuda_detect_cuda_architecture_source()
 
-# Make sure the cuda host compiler agrees with what we're using,
-# unless user overwrites it (at their own risk).
-if(NOT CMAKE_CUDA_HOST_COMPILER)
-    set(CMAKE_CUDA_HOST_COMPILER "${CMAKE_CXX_COMPILER}")
-endif()
+# NVCC remains the CUDA compiler; its host compiler (-ccbin) follows the
+# selected C++ compiler unless the user overrode it via CMAKE_CUDA_HOST_COMPILER
+# (cache/-D/toolchain) or the CUDAHOSTCXX env var that enable_language(CUDA)
+# honors. Must run before enable_language(CUDA) sets CMAKE_CUDA_HOST_COMPILER.
+cvcuda_set_cuda_host_compiler()
 
 enable_language(CUDA)
 

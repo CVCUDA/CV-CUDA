@@ -39,9 +39,9 @@ namespace gt   = ::testing;
 namespace test = nvcv::test;
 using namespace cvcuda::priv;
 
-static std::mt19937 &Rng()
+static std::mt19937 &Rng() // NOSONAR: test data only.
 {
-    static std::mt19937 rng;
+    static std::mt19937 rng; // NOSONAR: test data only.
     return rng;
 }
 
@@ -2094,7 +2094,7 @@ TEST(OpOSD_Pixel, segment_empty_mask_unchanged)
     EXPECT_EQ(px(30, 30, 2), bgFill) << "box center: blue should equal background";
 
     // Full buffer should equal the input (bgFill everywhere)
-    EXPECT_TRUE(std::all_of(outData.begin(), outData.end(), [bgFill](uint8_t v) { return v == bgFill; }))
+    EXPECT_TRUE(std::all_of(outData.begin(), outData.end(), [](uint8_t v) { return v == bgFill; }))
         << "entire output should equal background when mask is all-zero";
 }
 

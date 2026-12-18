@@ -129,6 +129,7 @@ try
     const auto kind      = state.get_string("inputKind");
     const auto batchCase = state.get_string("batchCase");
     const auto mode      = state.get_string("interpolation");
+    const auto outType   = state.get_string("outDataType");
     const auto interpolation
         = mode == "NEAREST_FLOOR" ? NVCV_INTERP_NEAREST_FLOOR : benchutils::GetInterpolationType(mode);
     const auto antialias = state.get_int64("antialias") != 0;
@@ -137,19 +138,22 @@ try
     const bool planar    = layout == "NCHW" || fake;
     if ((layout != "NHWC" && !planar) || (kind != "Tensor" && kind != "VarShape")
         || (kind == "VarShape" && (layout != "NHWC" || channels != nvcv::cuda::NumElements<T>))
-        || (kind == "Tensor" && batchCase != "uniform") || (fake && channels > 4))
+        || (kind == "Tensor" && batchCase != "uniform") || (fake && channels > 4)
+        || (outType != "same" && outType != "float32") || (kind == "VarShape" && outType != "same"))
     {
         state.skip("Unsupported TvResize benchmark axis combination");
         return;
     }
-    auto srcSizes = TvResizeSizes(shape.x, shape.y, shape.z, batchCase, false);
-    auto dstSizes = TvResizeSizes(shape.x, output.x, output.y, batchCase, true);
-    long srcBytes = 0;
-    long dstBytes = 0;
+    auto       srcSizes = TvResizeSizes(shape.x, shape.y, shape.z, batchCase, false);
+    auto       dstSizes = TvResizeSizes(shape.x, output.x, output.y, batchCase, true);
+    const auto dtype    = benchutils::GetDataType<BT>();
+    const auto dstDtype = outType == "same" ? dtype : nvcv::TYPE_F32;
+    long       srcBytes = 0;
+    long       dstBytes = 0;
     for (int n = 0; n < shape.x; ++n)
     {
         srcBytes += static_cast<long>(srcSizes[n].x) * srcSizes[n].y * channels * sizeof(BT);
-        dstBytes += static_cast<long>(dstSizes[n].x) * dstSizes[n].y * channels * sizeof(BT);
+        dstBytes += static_cast<long>(dstSizes[n].x) * dstSizes[n].y * channels * dstDtype.strideBytes();
     }
     state.add_global_memory_reads(fake ? 2 * srcBytes + dstBytes : srcBytes);
     state.add_global_memory_writes(fake ? srcBytes + 2 * dstBytes : dstBytes);
@@ -183,14 +187,13 @@ try
         return;
     }
 
-    const auto dtype = benchutils::GetDataType<BT>();
-    auto       ws    = cvcuda::AllocateWorkspace(
-                 op.getWorkspaceRequirements(shape.x, shape.y, shape.z, output.x, output.y, channels, interpolation, antialias));
+    auto ws = cvcuda::AllocateWorkspace(
+        op.getWorkspaceRequirements(shape.x, shape.y, shape.z, output.x, output.y, channels, interpolation, antialias));
     // clang-format off
     nvcv::Tensor src = planar ? nvcv::Tensor({{shape.x, channels, shape.y, shape.z}, "NCHW"}, dtype)
                               : nvcv::Tensor({{shape.x, shape.y, shape.z, channels}, "NHWC"}, dtype);
-    nvcv::Tensor dst = planar ? nvcv::Tensor({{shape.x, channels, output.x, output.y}, "NCHW"}, dtype)
-                              : nvcv::Tensor({{shape.x, output.x, output.y, channels}, "NHWC"}, dtype);
+    nvcv::Tensor dst = planar ? nvcv::Tensor({{shape.x, channels, output.x, output.y}, "NCHW"}, dstDtype)
+                              : nvcv::Tensor({{shape.x, output.x, output.y, channels}, "NHWC"}, dstDtype);
     // clang-format on
     FillTvResizeTensor<BT>(src, planar, shape.z, channels);
     if (fake)
@@ -198,7 +201,7 @@ try
         // Regression reference: include both layout conversions in the timed region.
         // clang-format off
         nvcv::Tensor interSrc({{shape.x, shape.y, shape.z, channels}, "NHWC"}, dtype);
-        nvcv::Tensor interDst({{shape.x, output.x, output.y, channels}, "NHWC"}, dtype);
+        nvcv::Tensor interDst({{shape.x, output.x, output.y, channels}, "NHWC"}, dstDtype);
         // clang-format on
         cvcuda::Reformat reformat;
         benchutils::warmup_and_exec(

@@ -203,8 +203,18 @@ std::shared_ptr<ImageBatchVarShape> CvtColorVarShape(ImageBatchVarShape &input, 
     {
         throw CvtColorOpError("All images in input must have the same format");
     }
-    auto outFormat = GetOutputFormat(inFormat->planeDataType(0), code);
-    outFormat      = PreservePlanarVarShapeOutput(*inFormat, outFormat);
+    nvcv::ImageFormat outFormat;
+    if (code == NVCV_COLOR_RGBA2mRGBA || code == NVCV_COLOR_mRGBA2RGBA || code == NVCV_COLOR_LA2mLA
+        || code == NVCV_COLOR_mLA2LA)
+    {
+        const bool premultiply = code == NVCV_COLOR_RGBA2mRGBA || code == NVCV_COLOR_LA2mLA;
+        outFormat = inFormat->alphaType(premultiply ? nvcv::AlphaType::ASSOCIATED : nvcv::AlphaType::UNASSOCIATED);
+    }
+    else
+    {
+        outFormat = GetOutputFormat(inFormat->planeDataType(0), code);
+        outFormat = PreservePlanarVarShapeOutput(*inFormat, outFormat);
+    }
 
     auto output = CreateSameShapeImageBatch(input, outFormat);
 
@@ -222,6 +232,10 @@ void ExportOpCvtColor(py::module_ &m)
           R"pbdoc(
         Executes the CVT Color operation on the given cuda stream.
 
+        U8 alpha conversions RGBA2mRGBA/BGRA2mBGRA, mRGBA2RGBA/mBGRA2BGRA,
+        LA2mLA and mLA2LA match Pillow 12.3.0. Premultiplication rounds to nearest;
+        unpremultiplication truncates and saturates, preserving stored color at alpha zero.
+        Alpha is last and unchanged. Conversions are lossy; storage must not overlap.
 
         Args:
             src (cvcuda.Tensor): Input tensor containing one or more images.
@@ -231,12 +245,20 @@ void ExportOpCvtColor(py::module_ &m)
         Returns:
             cvcuda.Tensor: The output tensor.
 
+        Notes:
+            Codes ending in ``_BT601_LIMITED`` support U8 RGB/BGR/GRAY and YCbCr
+            conversions, using DALI v2.4.0 GPU float32 arithmetic and nearest-even
+            saturation. YCbCr is limited-range Y/Cb/Cr, not OpenCV Y/Cr/Cb.
+            The output preserves HWC/NHWC/CHW/NCHW layout and spatial dimensions.
+
     )pbdoc");
 
     m.def("cvtcolor_into", NvtxTrace("cvcuda.cvtcolor_into", &CvtColorInto), "dst"_a, "src"_a, "code"_a, py::kw_only(),
           "stream"_a = nullptr, py::return_value_policy::reference, R"pbdoc(
         Executes the CVT Color operation on the given cuda stream.
 
+        For alpha conversion semantics, see cvtcolor. Output shape must match the
+        selected conversion, layout must match the input, and storage must not overlap.
 
         Args:
             dst (cvcuda.Tensor): Output tensor to store the result of the operation.
@@ -246,12 +268,21 @@ void ExportOpCvtColor(py::module_ &m)
 
         Returns:
             cvcuda.Tensor: The output tensor (same as dst).
+
+        Notes:
+            ``_BT601_LIMITED`` conversions require U8, matching image layouts and
+            spatial dimensions, with one or three channels according to the code.
+            Positive padded strides are supported. Source/destination storage must
+            not overlap. Numerical compatibility targets DALI GPU, not CPU rounding.
     )pbdoc");
 
     m.def("cvtcolor", NvtxTrace("cvcuda.cvtcolor", &CvtColorVarShape), "src"_a, "code"_a, py::kw_only(),
           "stream"_a = nullptr, R"pbdoc(
         Executes the CVT Color operation on the given cuda stream.
 
+        For alpha conversion semantics, see the tensor cvtcolor overload. Packed and
+        planar outputs preserve channel order and set associated alpha
+        for premultiplication or unassociated alpha for unpremultiplication.
 
         Args:
             src (cvcuda.ImageBatchVarShape): Input image batch containing one or more images.
@@ -261,6 +292,12 @@ void ExportOpCvtColor(py::module_ &m)
         Returns:
             cvcuda.ImageBatchVarShape: The output image batch.
 
+        Notes:
+            ``_BT601_LIMITED`` conversions preserve image sizes and packed/planar
+            organization for 3-to-3 conversions. YCbCr outputs use YUV8/YUV8p;
+            grayscale uses full-range Y8_ER. Gray expansion defaults to packed YUV8;
+            use cvtcolor_into for planar YUV8p output. Batches must be uniform-format.
+
     )pbdoc");
 
     m.def("cvtcolor_into", NvtxTrace("cvcuda.cvtcolor_into", &CvtColorVarShapeInto), "dst"_a, "src"_a, "code"_a,
@@ -268,6 +305,9 @@ void ExportOpCvtColor(py::module_ &m)
           R"pbdoc(
         Executes the CVT Color operation on the given cuda stream.
 
+        For alpha conversion semantics, see cvtcolor. Paired images must match size,
+        plane organization and channel order; storage must not overlap.
+        Destination alpha metadata is not changed; supply the intended alpha format.
 
         Args:
             src (cvcuda.ImageBatchVarShape): Input image batch containing one or more images.
@@ -277,6 +317,12 @@ void ExportOpCvtColor(py::module_ &m)
 
         Returns:
             cvcuda.ImageBatchVarShape: The output image batch (same as dst).
+
+        Notes:
+            ``_BT601_LIMITED`` conversions require matching image sizes and U8
+            RGB8/RGB8p, BGR8/BGR8p, limited-range YUV8/YUV8p or full-range Y8_ER.
+            Gray expansion permits packed or planar output. Other three-channel
+            conversions preserve plane organization. Storage must not overlap.
     )pbdoc");
 }
 

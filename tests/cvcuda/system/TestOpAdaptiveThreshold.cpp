@@ -263,7 +263,7 @@ TEST_P(OpAdaptiveThreshold, correct_output)
 
     //Generate input
     std::vector<std::vector<uint8_t>> srcVec(batch);
-    std::default_random_engine        randEng;
+    std::default_random_engine        randEng; // NOSONAR: test data only.
     int                               rowStride = width * fmt.planePixelStrideBytes(0);
 
     for (int i = 0; i < batch; i++)
@@ -377,7 +377,7 @@ TEST_P(OpAdaptiveThreshold, varshape_correct_output)
     nvcv::ImageFormat fmt = nvcv::FMT_U8;
 
     // Create input varshape
-    std::default_random_engine    rng;
+    std::default_random_engine    rng; // NOSONAR: test data only.
     std::uniform_int_distribution udistWidth(ScaledSize(width, 0.8), ScaledSize(width, 1.1));
     std::uniform_int_distribution udistHeight(ScaledSize(height, 0.8), ScaledSize(height, 1.1));
 
@@ -1191,7 +1191,7 @@ TEST_P(OpAdaptiveThresholdVarshape_Negative, op)
     int maxBatch  = 5;
 
     // Create input varshape
-    std::default_random_engine    rng;
+    std::default_random_engine    rng; // NOSONAR: test data only.
     std::uniform_int_distribution udistWidth(ScaledSize(width, 0.8), ScaledSize(width, 1.1));
     std::uniform_int_distribution udistHeight(ScaledSize(height, 0.8), ScaledSize(height, 1.1));
 
@@ -1400,7 +1400,7 @@ TEST(OpAdaptiveThresholdVarshape_Negative, varshape_hasDifferentFormat)
         ASSERT_EQ(cudaSuccess, cudaStreamCreate(&stream));
 
         // Create input varshape
-        std::default_random_engine    rng;
+        std::default_random_engine    rng; // NOSONAR: test data only.
         std::uniform_int_distribution udistWidth(ScaledSize(width, 0.8), ScaledSize(width, 1.1));
         std::uniform_int_distribution udistHeight(ScaledSize(height, 0.8), ScaledSize(height, 1.1));
 

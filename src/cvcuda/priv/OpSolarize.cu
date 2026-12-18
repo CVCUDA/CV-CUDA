@@ -57,8 +57,8 @@ using cvcuda::priv::PhotometricUpperBound;
 // to the double-domain gold reference while the per-element FP64 disappears:
 //   - integer v:  (double)v >= threshold  <=>  (long long)v >= ceil(threshold)
 //   - float32 v:  (double)v >= threshold  <=>  v >= vmin, vmin = smallest float >= threshold
-// The element stream and scalar half kernels resolve the boundary on the host. Other paths
-// compute it in the thread before comparing the pixel components.
+// The element stream, scalar half, RGB8 VarShape and U16 VarShape kernels resolve the boundary on the
+// host. Other paths compute it in the thread before comparing the pixel components.
 // __half takes the float branch: every half value is exactly representable as float, so the
 // float32 boundary equivalence above holds for it too.
 // The integer branch would instead compare the value truncated to long long — wrong semantics.
@@ -181,9 +181,9 @@ inline __device__ BT SolarizeApply(BT v, BT bound, const SolarizeThreshold<BT> &
 // Scalar per-pixel path (multi-channel interleaved + planar fallback). For multi-channel INTEGER
 // pixels the FP64 threshold compares dominate (uchar3/uchar4 NHWC are ~36% BWUtil, FP64-bound), so
 // hoist the boundary once per pixel (one ceil amortized over 3-4 integer compares = net win). For
-// 1-channel integers (hoist would add a ceil with nothing to amortize) and float keep the original
-// double compare. Half pixels receive the exact float-domain boundary from the host, avoiding
-// per-pixel FP64 setup.
+// Other 1-channel integers (hoist would add a ceil with nothing to amortize) and float keep the original
+// double compare. Half pixels receive the exact float-domain boundary from the host; RGB8 and U16
+// VarShape receive their exact integer-domain boundary, avoiding the measured FP64 bottleneck.
 template<typename T, typename Threshold>
 inline __device__ T SolarizeElem(T pixel, Threshold threshold)
 {
@@ -191,9 +191,11 @@ inline __device__ T SolarizeElem(T pixel, Threshold threshold)
     static constexpr int numChannels = cuda::NumElements<T>;
     const BT             bound       = PhotometricUpperBound<BT>();
 
+    constexpr bool normalizedThreshold = std::is_same_v<Threshold, SolarizeThreshold<BT>>;
+    constexpr bool normalizePixel
+        = cuda::detail::IsHalfV<BT> || std::is_same_v<BT, double> || (numChannels > 1 && !std::is_floating_point_v<BT>);
     T out{};
-    if constexpr (cuda::detail::IsHalfV<
-                      BT> || std::is_same_v<BT, double> || (numChannels > 1 && !std::is_floating_point_v<BT>))
+    if constexpr (normalizedThreshold || normalizePixel)
     {
         const SolarizeThreshold<BT> th(threshold);
 #pragma unroll
@@ -294,6 +296,39 @@ struct SolarizeVec4Op
     inline __device__ BT operator()(BT v) const
     {
         return SolarizeApply<BT>(v, bound, th);
+    }
+};
+
+struct SolarizeU16VarShapeVec4Op
+{
+    using Param = SolarizeThreshold<unsigned short>;
+    Param th;
+
+    inline __device__ explicit SolarizeU16VarShapeVec4Op(Param threshold)
+        : th(threshold)
+    {
+    }
+
+    inline __device__ unsigned short operator()(unsigned short v) const
+    {
+        return SolarizeApply(v, PhotometricUpperBound<unsigned short>(), th);
+    }
+};
+
+struct SolarizeF16Vec4Op
+{
+    using Param = SolarizeThreshold<__half>;
+    Param th;
+
+    inline __device__ explicit SolarizeF16Vec4Op(Param threshold)
+        : th(threshold)
+    {
+    }
+
+    inline __device__ unsigned short operator()(unsigned short bits) const
+    {
+        // The shared wide carrier stores opaque half bits in ushort lanes, not integer values.
+        return __half_as_ushort(SolarizeApply(__ushort_as_half(bits), PhotometricUpperBound<__half>(), th));
     }
 };
 
@@ -438,16 +473,52 @@ struct SolarizeStreamCarrier<double>
     }
 };
 
+// Channel-independent U8 thresholds also apply to words crossing RGB pixel boundaries.
+template<typename ValueT>
+__global__ void SolarizeU8VarShapeWordKernel(cuda::ImageBatchVarShapeWrap<const ValueT>  src,
+                                             cuda::ImageBatchVarShapeWrap<ValueT>        dst,
+                                             SolarizeStreamCarrier<unsigned char>::Param param)
+{
+    using Carrier           = SolarizeStreamCarrier<unsigned char>;
+    const int      batch    = blockIdx.z;
+    const int      y        = blockIdx.y * blockDim.y + threadIdx.y;
+    const uint32_t byte     = 4u * (blockIdx.x * blockDim.x + threadIdx.x);
+    const uint32_t rowBytes = cuda::NumElements<ValueT> * static_cast<uint32_t>(dst.width(batch));
+    if (byte >= rowBytes || y >= dst.height(batch))
+    {
+        return;
+    }
+
+    const auto *srow = reinterpret_cast<const unsigned char *>(src.ptr(batch, y, 0));
+    auto       *drow = reinterpret_cast<unsigned char *>(dst.ptr(batch, y, 0));
+    const bool  wide = (reinterpret_cast<uintptr_t>(srow) | reinterpret_cast<uintptr_t>(drow)) % alignof(uint32_t) == 0;
+    if (wide && rowBytes - byte >= 4u)
+    {
+        const uint32_t value                       = *reinterpret_cast<const uint32_t *>(srow + byte);
+        *reinterpret_cast<uint32_t *>(drow + byte) = Carrier::ApplyWord(value, param);
+    }
+    else
+    {
+        const int bytes = static_cast<int>(rowBytes - byte < 4u ? rowBytes - byte : 4u);
+        Carrier::Tail(srow + byte, drow + byte, bytes, param);
+    }
+}
+
 // Run Solarize kernel --------------------------------------------------------------------
 
 template<bool isPlanar, typename ValueT, class SrcData, class DstData>
 inline void RunSolarize(cudaStream_t stream, const SrcData &srcData, const DstData &dstData, double threshold)
 {
-    dim3       block(32, 4, 1);
-    const auto scalarThreshold = [threshold]
+    constexpr bool isTensor = std::is_same_v<SrcData, nvcv::TensorDataStridedCuda>;
+    constexpr bool isHalfC1 = cuda::detail::IsHalfV<cuda::BaseType<ValueT>> && cuda::NumElements<ValueT> == 1;
+    dim3           block(32, isTensor && !isPlanar && isHalfC1 ? 8 : 4, 1);
+    const auto     scalarThreshold = [threshold]
     {
-        using BT = cuda::BaseType<ValueT>;
-        if constexpr (cuda::detail::IsHalfV<BT>)
+        using BT                          = cuda::BaseType<ValueT>;
+        using VarShapeData                = nvcv::ImageBatchVarShapeDataStridedCuda;
+        constexpr bool isVarShape         = std::is_same_v<SrcData, VarShapeData>;
+        constexpr bool hostThresholdValue = std::is_same_v<ValueT, uchar3> || std::is_same_v<ValueT, ushort1>;
+        if constexpr (cuda::detail::IsHalfV<BT> || (!isPlanar && isVarShape && hostThresholdValue))
             return SolarizeThreshold<BT>(threshold);
         else
             return threshold;
@@ -467,15 +538,20 @@ inline void RunSolarize(cudaStream_t stream, const SrcData &srcData, const DstDa
             return;
         }
 
-        using BT = cuda::BaseType<ValueT>;
+        using BT         = cuda::BaseType<ValueT>;
+        bool launchedVec = false;
+        if constexpr (isHalfC1)
+        {
+            launchedVec = same_shape::TryRunVec4TensorFor<4, unsigned short, StrideType, SolarizeF16Vec4Op>(
+                stream, isPlanar, srcData.basePtr(), dstData.basePtr(), *srcAccess, *dstAccess, size, block,
+                scalarThreshold);
+        }
         if constexpr (!isPlanar)
         {
-            bool launchedVec = false;
             // 1-channel interleaved (e.g. U16) is byte-identical to a single plane and latency-bound;
             // route it through the vectorized planar kernel (C == 1). Multi-channel interleaved
             // (uchar3/uchar4/float3/float4) already moves 3-4 B/thread at the ridge -> keep scalar.
-            // F16 is excluded: the wide path's lane type is cuda::MakeType<BT, 4>, so a 2-byte BT
-            // gives ushort4, whose lanes would feed raw half bit patterns into SolarizeApply as integers.
+            // F16 uses the semantic adapter above: ushort4 lanes carry opaque half bits.
             // F64 has a double2 stream carrier above; an unaligned stream uses the scalar fallback.
             if constexpr (cuda::NumElements<ValueT> == 1 && !cuda::detail::IsHalfV<BT> && !std::is_same_v<BT, double>)
             {
@@ -493,8 +569,7 @@ inline void RunSolarize(cudaStream_t stream, const SrcData &srcData, const DstDa
         }
         else
         {
-            const int numPlanes   = srcAccess->numPlanes();
-            bool      launchedVec = false;
+            const int numPlanes = srcAccess->numPlanes();
             if constexpr (sizeof(BT) == 1 || sizeof(BT) == 4)
             {
                 constexpr int NGROUP = sizeof(BT) == 1 ? 4 : 2;
@@ -518,14 +593,55 @@ inline void RunSolarize(cudaStream_t stream, const SrcData &srcData, const DstDa
 
         const int numPlanes = dstData.uniqueFormat().numPlanes();
 
+        if constexpr (!isPlanar && (std::is_same_v<ValueT, uchar1> || std::is_same_v<ValueT, uchar3>))
+        {
+            constexpr int channels = cuda::NumElements<ValueT>;
+            // Bound the byte count before converting the row into a contiguous word run.
+            if (prep.maxSize.x <= cuda::TypeTraits<int32_t>::max / channels)
+            {
+                same_shape::CheckRowGridLimit(prep.maxSize.y, static_cast<int>(block.y));
+                const int                                  rowBytes = channels * prep.maxSize.x;
+                const int                                  numWords = rowBytes / 4 + (rowBytes % 4 != 0);
+                dim3                                       vgrid(util::DivUp(numWords, static_cast<int>(block.x)),
+                                                                 util::DivUp(prep.maxSize.y, static_cast<int>(block.y)), prep.gridZ);
+                cuda::ImageBatchVarShapeWrap<const ValueT> srcV(srcData);
+                cuda::ImageBatchVarShapeWrap<ValueT>       dstV(dstData);
+                SolarizeU8VarShapeWordKernel<<<vgrid, block, 0, stream>>>(
+                    srcV, dstV, SolarizeStreamCarrier<unsigned char>::MakeParam(threshold));
+                NVCV_CHECK_THROW(cudaGetLastError());
+                return;
+            }
+        }
+
+        using BT = cuda::BaseType<ValueT>;
+        if constexpr (isHalfC1)
+        {
+            constexpr int NGROUP = 4;
+            if (prep.maxSize.x <= cuda::TypeTraits<int32_t>::max - 4 * NGROUP * static_cast<int>(block.x)
+                && same_shape::TryRunVec4VarShapeFor<NGROUP, unsigned short, SolarizeF16Vec4Op,
+                                                     /*Serial=*/true>(stream, srcData, dstData, numPlanes, prep.maxSize,
+                                                                      block, scalarThreshold))
+            {
+                NVCV_CHECK_THROW(cudaGetLastError());
+                return;
+            }
+        }
+        if constexpr (!isPlanar && std::is_same_v<ValueT, ushort1>)
+        {
+            constexpr int NGROUP = 4;
+            // Amortize the measured memory dependency and issue cost while keeping one ushort4 live,
+            // as the existing U16 VarShape wide path does in Invert. Wider rows keep scalar indexing.
+            if (prep.maxSize.x <= cuda::TypeTraits<int32_t>::max - 4 * NGROUP * static_cast<int>(block.x)
+                && same_shape::TryRunVec4VarShapeFor<NGROUP, BT, SolarizeU16VarShapeVec4Op, /*Serial=*/true>(
+                    stream, srcData, dstData, 1, prep.maxSize, block, scalarThreshold))
+            {
+                NVCV_CHECK_THROW(cudaGetLastError());
+                return;
+            }
+        }
         // Vectorized planar var-shape path for 1-byte planes (uchar4 wide load, gated per row by the
         // kernel's own alignment test). float var-shape stays scalar because it is already at the
         // bandwidth ridge.
-        //
-        // u16 var-shape also stays scalar, but not because the wide load is unsafe: the shared
-        // kernel's per-row test is `alignof(Vec4)`, which is 8 for ushort4, and Invert's u16
-        // var-shape path already runs on it. It stays scalar only for want of a measurement.
-        using BT = cuda::BaseType<ValueT>;
         if constexpr (isPlanar && sizeof(BT) == 1)
         {
             constexpr int NGROUP = 4;

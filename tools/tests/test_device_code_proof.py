@@ -124,6 +124,30 @@ def test_parse_ptx_reads_header_entries_and_data():
     assert kinds["entry"] == "_Z3fooPfii"
 
 
+@pytest.mark.parametrize(
+    "declaration, expected_lines",
+    [
+        (".global .align 4 .b8 table[4] = {1, 2, 3, 4};", 1),
+        (
+            ".global .align 4 .b8 table[4] = {\n"
+            "    1, 2,\n\n"
+            "    // initializer comment\n"
+            "    3, 4\n"
+            "};",
+            4,
+        ),
+    ],
+)
+def test_ptx_data_units_count_normalized_lines(declaration, expected_lines):
+    module = _module()
+    _, units = module.parse_ptx(ptx(declaration))
+
+    assert len(units) == 1
+    assert units[0].kind == "data"
+    assert units[0].lines == expected_lines
+    assert len(units[0].loose.splitlines()) == expected_lines
+
+
 def test_forward_declarations_are_not_units():
     m = _module()
     _, units = m.parse_ptx(
@@ -209,6 +233,24 @@ def test_changed_module_data_is_a_real_delta():
     before = ptx(".global .align 4 .b8 table[4] = {1, 2, 3, 4};")
     after = ptx(".global .align 4 .b8 table[4] = {1, 2, 3, 5};")
     assert only_pair(m, before, after)[0] == m.CHANGED
+
+
+@pytest.mark.parametrize(
+    "initializer, expected_delta",
+    [("1, 2, 3, 255", "+0"), ("1, 2,\n3, 255", "+1")],
+)
+def test_changed_ptx_data_reports_line_delta(initializer, expected_delta):
+    module = _module()
+    before = ptx(".global .align 4 .b8 table[4] = {1, 2, 3, 4};")
+    after = ptx(".global .align 4 .b8 table[4] = {%s};" % initializer)
+
+    klass, detail = only_pair(module, before, after)
+
+    assert klass == module.CHANGED
+    assert f", {expected_delta} instructions;" in detail
+    assert (
+        module.verdict_of([{"units": [{"class": klass}]}]) == module.DEVICE_CODE_CHANGED
+    )
 
 
 # --------------------------------------------------------------------------- normalization

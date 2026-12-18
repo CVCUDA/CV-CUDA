@@ -191,7 +191,7 @@ def test_op_brightness_contrast_api(src_args, dst_dtype, args_setup):
     )
     for i in range(len(all_kwargs) + 1):
         if i < len(all_kwargs):
-            kwargs_case = dict([all_kwargs[i]])
+            kwargs_case = {all_kwargs[i][0]: all_kwargs[i][1]}
         else:
             kwargs_case = dict(all_kwargs)
 
@@ -311,7 +311,7 @@ def test_op_brightnesscontrastvarshape_api(
     )
     for i in range(len(all_kwargs) + 1):
         if i < len(all_kwargs):
-            kwargs_case = dict([all_kwargs[i]])
+            kwargs_case = {all_kwargs[i][0]: all_kwargs[i][1]}
         else:
             kwargs_case = dict(all_kwargs)
 

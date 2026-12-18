@@ -196,7 +196,7 @@ void RunContrastTensor(int width, int height, int batch, nvcv::ImageFormat fmt, 
     ASSERT_NE(inData, nullptr);
     ASSERT_NE(outData, nullptr);
 
-    std::default_random_engine   rng(0);
+    std::default_random_engine   rng(0); // NOSONAR: test data only.
     std::vector<std::vector<DT>> inputs(batch);
     for (int s = 0; s < batch; ++s)
     {
@@ -244,7 +244,7 @@ void RunContrastVarShape(nvcv::ImageFormat fmt)
     const int     ch     = fmt.numChannels();
     const double  factor = std::is_floating_point_v<DT> ? 0.0 : kFactor;
 
-    std::default_random_engine            rng(0);
+    std::default_random_engine            rng(0); // NOSONAR: test data only.
     std::uniform_int_distribution         sizeDist(20, 90);
     std::uniform_int_distribution         byteDist(0, 255);
     constexpr std::array<nvcv::Size2D, n> floatSizes{

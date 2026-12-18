@@ -29,23 +29,26 @@ from typing import Dict, List, Any, Optional, Set
 
 try:
     from .axis_order import order_axis_names
+    from .workload_axes import resolve_workload, sku_map_for_config, workload_skus
 except ImportError:  # Standalone scripts add bench/config directly to sys.path.
     from axis_order import order_axis_names
+    from workload_axes import resolve_workload, sku_map_for_config, workload_skus
 
 
 # Allow-list for the per-entry `tier` field. The default `basic` suite is the
 # broad CI-gated set. The `advanced` tier holds deeper operator profiles and is
 # only run when explicitly requested.
 VALID_TIERS = frozenset({"basic", "advanced"})
+BENCH_PARAMS_FILENAME = "bench_params.json"
 
 
 def _default_config_path() -> Path:
     script_dir = Path(__file__).parent
-    config_path = script_dir / "bench_params.json"
+    config_path = script_dir / BENCH_PARAMS_FILENAME
     if config_path.exists():
         return config_path
 
-    alt_path = script_dir.parent / "bench_params.json"
+    alt_path = script_dir.parent / BENCH_PARAMS_FILENAME
     if alt_path.exists():
         return alt_path
 
@@ -86,6 +89,27 @@ def _default_operator_spec(operator_name: str) -> Dict[str, str]:
     }
 
 
+def _normalize_operator_spec(
+    manifest_path: Path, operator_name: str, spec: Dict[str, Any]
+) -> Dict[str, str]:
+    if not isinstance(spec, dict):
+        raise ValueError(
+            f"{manifest_path}: operator {operator_name!r} must map to a dictionary"
+        )
+
+    defaults = _default_operator_spec(operator_name)
+    normalized_spec: Dict[str, str] = {}
+    for field in ("config", "cpp", "python"):
+        value = spec.get(field, defaults[field] if field != "config" else None)
+        if not isinstance(value, str) or not value:
+            raise ValueError(
+                f"{manifest_path}: operator {operator_name!r} missing "
+                f"non-empty string field {field!r}"
+            )
+        normalized_spec[field] = value
+    return normalized_spec
+
+
 def _normalize_operator_manifest(
     manifest_path: Path, operators: Dict[str, Any]
 ) -> Dict[str, Dict[str, str]]:
@@ -98,23 +122,9 @@ def _normalize_operator_manifest(
             raise ValueError(
                 f"{manifest_path}: operator names must be non-empty strings"
             )
-        if not isinstance(spec, dict):
-            raise ValueError(
-                f"{manifest_path}: operator {operator_name!r} must map to a dictionary"
-            )
-
-        defaults = _default_operator_spec(operator_name)
-        normalized_spec: Dict[str, str] = {}
-        for field in ("config", "cpp", "python"):
-            value = spec.get(field, defaults[field] if field != "config" else None)
-            if not isinstance(value, str) or not value:
-                raise ValueError(
-                    f"{manifest_path}: operator {operator_name!r} missing "
-                    f"non-empty string field {field!r}"
-                )
-            normalized_spec[field] = value
-
-        normalized[operator_name] = normalized_spec
+        normalized[operator_name] = _normalize_operator_spec(
+            manifest_path, operator_name, spec
+        )
 
     return normalized
 
@@ -184,9 +194,7 @@ def _flatten_operator_config_document(
     return flattened
 
 
-def _flatten_legacy_config_document(
-    config: Dict[str, Any], config_path: Path
-) -> Dict[str, Any]:
+def _flatten_legacy_config_document(config: Dict[str, Any]) -> Dict[str, Any]:
     flattened: Dict[str, Any] = {}
     for config_key, entry in config.items():
         if not isinstance(entry, dict):
@@ -200,7 +208,7 @@ def _load_manifest_path(config_path: Path) -> Dict[str, Dict[str, str]]:
     config_path = Path(config_path)
 
     if config_path.is_dir():
-        manifest = config_path / "bench_params.json"
+        manifest = config_path / BENCH_PARAMS_FILENAME
         if manifest.exists():
             return _load_manifest_path(manifest)
 
@@ -240,18 +248,22 @@ def _load_manifest_path(config_path: Path) -> Dict[str, Dict[str, str]]:
     return _infer_manifest_from_config(cfg, config_path)
 
 
+def _load_config_directory(config_path: Path) -> Dict[str, Any]:
+    manifest = config_path / BENCH_PARAMS_FILENAME
+    if manifest.exists():
+        return _load_config_path(manifest)
+
+    merged: Dict[str, Any] = {}
+    for path in sorted(config_path.glob("*.json")):
+        _merge_config_entries(merged, _load_config_path(path), path)
+    return merged
+
+
 def _load_config_path(config_path: Path) -> Dict[str, Any]:
     config_path = Path(config_path)
 
     if config_path.is_dir():
-        manifest = config_path / "bench_params.json"
-        if manifest.exists():
-            return _load_config_path(manifest)
-
-        merged: Dict[str, Any] = {}
-        for path in sorted(config_path.glob("*.json")):
-            _merge_config_entries(merged, _load_config_path(path), path)
-        return merged
+        return _load_config_directory(config_path)
 
     with open(config_path, "r") as f:
         cfg = json.load(f)
@@ -279,7 +291,7 @@ def _load_config_path(config_path: Path) -> Dict[str, Any]:
     if include_patterns is None:
         if _is_operator_config_document(cfg):
             return _flatten_operator_config_document(cfg, config_path)
-        return _flatten_legacy_config_document(cfg, config_path)
+        return _flatten_legacy_config_document(cfg)
     if not isinstance(include_patterns, list) or not all(
         isinstance(pattern, str) for pattern in include_patterns
     ):
@@ -291,7 +303,7 @@ def _load_config_path(config_path: Path) -> Dict[str, Any]:
     return merged
 
 
-def _validate_tiers(config: Dict[str, Any]) -> None:
+def _validate_tiers(config: Dict[str, Any], *, sku_map_path=None) -> None:
     """Hard-fail if any entry is missing `tier` or has an unknown value.
 
     Run at config-load time so a typo (or a forgotten `tier` on a freshly
@@ -302,6 +314,10 @@ def _validate_tiers(config: Dict[str, Any]) -> None:
     for key, entry in config.items():
         if not isinstance(entry, dict):
             continue
+        try:
+            workload_skus(entry, sku_map_path=sku_map_path)
+        except ValueError as exc:
+            bad.append(f"{key!r}: {exc}")
         tier = entry.get("tier")
         if tier is None:
             bad.append(f"{key!r}: missing required 'tier' field")
@@ -447,17 +463,24 @@ class ConfigLoader:
             print(f"[DEBUG] ConfigLoader: loading from {config_path}")
 
         self.config = _load_config_path(Path(config_path))
-
-        _validate_tiers(self.config)
+        self.sku_map_path = sku_map_for_config(config_path)
+        _validate_tiers(self.config, sku_map_path=self.sku_map_path)
 
         if os.environ.get("BENCH_DEBUG"):
             print(f"[DEBUG] ConfigLoader: loaded {len(self.config)} config entries")
 
-    def get_operator_config(self, operator_name: str) -> BenchmarkConfig:
+    def get_operator_config(self, operator_name: str, *, sku=None) -> BenchmarkConfig:
         """Get configuration for a specific operator."""
         # Direct hit (a fully-qualified key like "resize_expand_basic").
         if operator_name in self.config:
-            return BenchmarkConfig(self.config[operator_name])
+            return BenchmarkConfig(
+                resolve_workload(
+                    self.config[operator_name],
+                    sku,
+                    require_sku=True,
+                    sku_map_path=self.sku_map_path,
+                )
+            )
 
         # Standalone-run convenience: a developer running
         # `python3 bench_resize.py` with no --config-key gets
@@ -468,7 +491,14 @@ class ConfigLoader:
         # them at --config-key.
         fallback = f"{operator_name}_basic"
         if fallback in self.config:
-            return BenchmarkConfig(self.config[fallback])
+            return BenchmarkConfig(
+                resolve_workload(
+                    self.config[fallback],
+                    sku,
+                    require_sku=True,
+                    sku_map_path=self.sku_map_path,
+                )
+            )
 
         raise KeyError(
             f"Operator not found in config: {operator_name!r}. "
@@ -492,7 +522,7 @@ def load_bench_config(config_file: str = None) -> Dict[str, Any]:
         config_file = _default_config_path()
 
     cfg = _load_config_path(Path(config_file))
-    _validate_tiers(cfg)
+    _validate_tiers(cfg, sku_map_path=sku_map_for_config(config_file))
     return cfg
 
 
@@ -554,11 +584,17 @@ def load_operator_config(operator_name: str, args: list = None) -> tuple:
     remaining_args = []
     config_key = operator_name
     config_file = None
+    workload_sku = None
     i = 0
     while i < len(args):
         if args[i] == "--config-key" and i + 1 < len(args):
             config_key = args[i + 1]
             i += 2  # Skip both --config-key and its value
+        elif args[i] == "--workload-sku":
+            if workload_sku is not None or i + 1 >= len(args):
+                raise ValueError("--workload-sku requires exactly one SKU value")
+            workload_sku = args[i + 1]
+            i += 2
         elif args[i] == "--config-file" and i + 1 < len(args):
             config_file = args[i + 1]
             i += 2  # Skip both --config-file and its value
@@ -568,7 +604,7 @@ def load_operator_config(operator_name: str, args: list = None) -> tuple:
 
     # Load config by key (from --config-file if provided, else default)
     loader = ConfigLoader(config_file) if config_file else ConfigLoader()
-    config = loader.get_operator_config(config_key)
+    config = loader.get_operator_config(config_key, sku=workload_sku)
 
     # Debug output (only if BENCH_DEBUG env var is set)
     import os
@@ -625,7 +661,49 @@ DTYPE_TO_NVBENCH = {
 }
 
 
-def generate_axis_args(operator_name: str, config: Dict[str, Any]) -> List[str]:
+def _default_axis_args(operator_name: str, op_config: Dict[str, Any]) -> List[str]:
+    args = []
+    benchmark = op_config.get("benchmark", operator_name)
+    string_axes = op_config.get("string_axes", {})
+    defaults = {
+        "invert": (("inputRange", "nonnegative"),),
+        "convertto": (("storage", "Native"), ("execution", "Sync")),
+        "tvresize": (("outDataType", "same"),),
+        "normalize": (
+            ("paramKind", "PerSample"),
+            ("scaleMode", "stddev"),
+            ("storage", "Native"),
+            ("globalMode", "affine"),
+            ("execution", "Sync"),
+        ),
+        "pillowresize": (
+            ("mode", "LEGACY"),
+            ("box", "FULL"),
+            ("reducingGap", "NONE"),
+            ("storage", "Native"),
+            ("sizeVariation", "0"),
+        ),
+        "histogrameq": (("method", "OPENCV"),),
+        "clahe": (("colorMode", "LUMA"),),
+    }
+    for axis, default in defaults.get(benchmark, ()):
+        if axis not in string_axes:
+            args.extend(["--axis", f"{axis}={default}"])
+    return args
+
+
+def _axis_value_args(axis_name, values, *, numeric=False):
+    if len(values) == 1:
+        return ["--axis", f"{axis_name}={values[0]}"]
+    values_str = (
+        ",".join(str(value) for value in values) if numeric else ",".join(values)
+    )
+    return ["--axis", f"{axis_name}=[{values_str}]"]
+
+
+def generate_axis_args(
+    operator_name: str, config: Dict[str, Any], *, sku=None, sku_map_path=None
+) -> List[str]:
     """
     Generate --axis CLI arguments from operator config.
 
@@ -641,28 +719,10 @@ def generate_axis_args(operator_name: str, config: Dict[str, Any]) -> List[str]:
     if operator_name not in config:
         return []
 
-    op_config = config[operator_name]
-    args = []
-    # The generated C++ axis is a union; old Invert cases must not also run the mixed-input variant.
-    if op_config.get(
-        "benchmark", operator_name
-    ) == "invert" and "inputRange" not in op_config.get("string_axes", {}):
-        args.extend(["--axis", "inputRange=nonnegative"])
-    # Normalize's optional axes are also registered globally by the C++ generator.
-    # Pin absent axes without adding them to the historical case identities.
-    if op_config.get("benchmark", operator_name) == "normalize":
-        for axis, default in (
-            ("paramKind", "PerSample"),
-            ("scaleMode", "stddev"),
-            ("storage", "Native"),
-        ):
-            if axis not in op_config.get("string_axes", {}):
-                args.extend(["--axis", f"{axis}={default}"])
-
-    if op_config.get(
-        "benchmark", operator_name
-    ) == "histogrameq" and "method" not in op_config.get("string_axes", {}):
-        args.extend(["--axis", "method=OPENCV"])
+    op_config = resolve_workload(
+        config[operator_name], sku, require_sku=True, sku_map_path=sku_map_path
+    )
+    args = _default_axis_args(operator_name, op_config)
 
     # Add dtype filter if specified in config
     # This ensures C++ runs only the dtypes specified in this config entry
@@ -670,38 +730,22 @@ def generate_axis_args(operator_name: str, config: Dict[str, Any]) -> List[str]:
         dtypes = op_config["dtypes"]
         # Map Python dtype names to nvbench type names
         nvbench_types = [DTYPE_TO_NVBENCH.get(dt, dt) for dt in dtypes]
-        if len(nvbench_types) == 1:
-            args.extend(["--axis", f"InOutDataType={nvbench_types[0]}"])
-        else:
-            types_str = ",".join(nvbench_types)
-            args.extend(["--axis", f"InOutDataType=[{types_str}]"])
+        args.extend(_axis_value_args("InOutDataType", nvbench_types))
 
     # Add string axes
     if "string_axes" in op_config:
         for axis_name, values in op_config["string_axes"].items():
-            if len(values) == 1:
-                args.extend(["--axis", f"{axis_name}={values[0]}"])
-            else:
-                values_str = ",".join(values)
-                args.extend(["--axis", f"{axis_name}=[{values_str}]"])
+            args.extend(_axis_value_args(axis_name, values))
 
     # Add int64 axes
     if "int64_axes" in op_config:
         for axis_name, values in op_config["int64_axes"].items():
-            if len(values) == 1:
-                args.extend(["--axis", f"{axis_name}={values[0]}"])
-            else:
-                values_str = ",".join(str(v) for v in values)
-                args.extend(["--axis", f"{axis_name}=[{values_str}]"])
+            args.extend(_axis_value_args(axis_name, values, numeric=True))
 
     # Add float64 axes
     if "float64_axes" in op_config:
         for axis_name, values in op_config["float64_axes"].items():
-            if len(values) == 1:
-                args.extend(["--axis", f"{axis_name}={values[0]}"])
-            else:
-                values_str = ",".join(str(v) for v in values)
-                args.extend(["--axis", f"{axis_name}=[{values_str}]"])
+            args.extend(_axis_value_args(axis_name, values, numeric=True))
 
     return args
 

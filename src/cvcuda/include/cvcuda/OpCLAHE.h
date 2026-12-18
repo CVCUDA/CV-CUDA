@@ -48,7 +48,10 @@ extern "C"
  * @param [in] tilesX Number of tiles along width.
  *                    + Must be >= 1.
  * @param [in] tilesY Number of tiles along height.
- *                    + Must be >= 1.
+ *                    + Must be in [1, 65535].
+ *
+ * The product maxBatchSize * tilesX * tilesY * 256 must fit in a signed
+ * 32-bit LUT index. Submission batches must not exceed 65535 images.
  *
  * @retval #NVCV_ERROR_INVALID_ARGUMENT Handle is null or maxBatchSize is invalid.
  * @retval #NVCV_ERROR_OUT_OF_MEMORY    Not enough memory to create the operator.
@@ -63,7 +66,7 @@ CVCUDA_PUBLIC NVCVStatus cvcudaCLAHECreate(NVCVOperatorHandle *handle, int32_t m
  *
  *  Input:
  *       Data Layout:    [kNHWC, kHWC, kNCHW, kCHW]
- *       Channels:       [1]
+ *       Channels:       [1, 3]
  *
  *       Data Type      | Allowed
  *       -------------- | -------------
@@ -78,7 +81,7 @@ CVCUDA_PUBLIC NVCVStatus cvcudaCLAHECreate(NVCVOperatorHandle *handle, int32_t m
  *
  *  Output:
  *       Data Layout:    [kNHWC, kHWC, kNCHW, kCHW]
- *       Channels:       [1]
+ *       Channels:       [1, 3]
  *
  *       Data Type      | Allowed
  *       -------------- | -------------
@@ -102,12 +105,16 @@ CVCUDA_PUBLIC NVCVStatus cvcudaCLAHECreate(NVCVOperatorHandle *handle, int32_t m
  *       Width         | Yes
  *       Height        | Yes
  *
+ * Three-channel tensors are interpreted as sRGB in RGB order. CLAHE is applied
+ * to the quantized CIE Lab lightness channel, preserving the two chroma channels.
+ * Single-channel processing is unchanged. Histograms use 256 bins.
+ *
  * @param [in] handle Handle to the operator.
  *                    + Must not be NULL.
  * @param [in] stream Handle to a valid CUDA stream.
  * @param [in] in Input tensor.
  * @param [out] out Output tensor.
- * @param [in] clipLimit CLAHE clip limit value. Must be > 0.
+ * @param [in] clipLimit CLAHE clip limit value. Must be finite and > 0.
  *
  * @retval #NVCV_ERROR_INVALID_ARGUMENT Some parameter is outside valid range.
  * @retval #NVCV_ERROR_INTERNAL         Internal error in the operator.
@@ -118,14 +125,17 @@ CVCUDA_PUBLIC NVCVStatus cvcudaCLAHESubmit(NVCVOperatorHandle handle, cudaStream
 
 /** Executes CLAHE on a varshape image batch on the given cuda stream.
  *
- *  Input and output images must be single-channel U8 and have matching per-image
- *  shape and format.
+ *  Input and output images must have matching per-image shape and format.
+ *  Supported formats are single-plane, single-channel U8, RGB8, and RGB8p.
+ *  All images must have the same channel count and number of planes. RGB images
+ *  use the same Lab lightness processing as the tensor API, including native
+ *  planar RGB8p. BGR and alpha-channel formats are not supported.
  *
  * @param [in] handle Handle to the operator.
  * @param [in] stream Handle to a valid CUDA stream.
  * @param [in] in Input image batch.
  * @param [out] out Output image batch.
- * @param [in] clipLimit CLAHE clip limit value. Must be > 0.
+ * @param [in] clipLimit CLAHE clip limit value. Must be finite and > 0.
  *
  * @retval #NVCV_ERROR_INVALID_ARGUMENT Some parameter is outside valid range.
  * @retval #NVCV_ERROR_INTERNAL         Internal error in the operator.
@@ -133,6 +143,45 @@ CVCUDA_PUBLIC NVCVStatus cvcudaCLAHESubmit(NVCVOperatorHandle handle, cudaStream
  */
 CVCUDA_PUBLIC NVCVStatus cvcudaCLAHEVarShapeSubmit(NVCVOperatorHandle handle, cudaStream_t stream,
                                                    NVCVImageBatchHandle in, NVCVImageBatchHandle out, float clipLimit);
+
+/** Executes tensor CLAHE with explicit color processing mode.
+ *
+ * Same input/output contract as cvcudaCLAHESubmit. With lumaOnly=1, RGB input
+ * is processed in CIE Lab lightness, exactly as cvcudaCLAHESubmit. With
+ * lumaOnly=0, each RGB channel is equalized independently. Single-channel
+ * inputs produce the same result in either mode. Histograms use 256 bins.
+ *
+ * @param [in] handle Operator handle created by cvcudaCLAHECreate.
+ * @param [in] stream CUDA stream on which to execute.
+ * @param [in] in Input tensor.
+ * @param [out] out Output tensor matching the input shape, layout, and dtype.
+ * @param [in] clipLimit Finite positive clip limit.
+ * @param [in] lumaOnly Must be 0 or 1; selects independent channels or Lab lightness.
+ * @retval #NVCV_ERROR_INVALID_ARGUMENT Invalid input or processing mode.
+ * @retval #NVCV_ERROR_INTERNAL Internal execution error.
+ * @retval #NVCV_SUCCESS Operation submitted successfully.
+ */
+CVCUDA_PUBLIC NVCVStatus cvcudaCLAHESubmitEx(NVCVOperatorHandle handle, cudaStream_t stream, NVCVTensorHandle in,
+                                             NVCVTensorHandle out, float clipLimit, int32_t lumaOnly);
+
+/** Executes VarShape CLAHE with explicit color processing mode.
+ *
+ * Same image format contract as cvcudaCLAHEVarShapeSubmit and the processing
+ * modes of cvcudaCLAHESubmitEx.
+ *
+ * @param [in] handle Operator handle created by cvcudaCLAHECreate.
+ * @param [in] stream CUDA stream on which to execute.
+ * @param [in] in Input image batch.
+ * @param [out] out Output image batch matching each input image.
+ * @param [in] clipLimit Finite positive clip limit.
+ * @param [in] lumaOnly Must be 0 or 1; selects independent channels or Lab lightness.
+ * @retval #NVCV_ERROR_INVALID_ARGUMENT Invalid input or processing mode.
+ * @retval #NVCV_ERROR_INTERNAL Internal execution error.
+ * @retval #NVCV_SUCCESS Operation submitted successfully.
+ */
+CVCUDA_PUBLIC NVCVStatus cvcudaCLAHEVarShapeSubmitEx(NVCVOperatorHandle handle, cudaStream_t stream,
+                                                     NVCVImageBatchHandle in, NVCVImageBatchHandle out, float clipLimit,
+                                                     int32_t lumaOnly);
 
 #ifdef __cplusplus
 }

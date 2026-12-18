@@ -28,9 +28,23 @@ histogram of small contextual tiles independently, then clipping the amplificati
 user-supplied limit to suppress noise amplification. The result is a perceptually clearer image
 without the over-saturation that can occur with global histogram equalization.
 
-Because ``cvcuda.clahe`` requires a single-channel (grayscale) ``U8`` tensor, the sample first
+This sample intentionally uses a single-channel (grayscale) ``U8`` tensor, so it first
 converts the RGB input to grayscale, applies CLAHE, and then replicates the enhanced grayscale
 channel across R, G, and B for a viewable output image.
+
+The operator also accepts three-channel U8 images directly, including native
+``HWC``, ``NHWC``, ``CHW``, and ``NCHW`` tensors and ``RGB8``/``RGB8p`` variable-shape
+batches. RGB inputs must contain sRGB data in RGB order. By default, CLAHE converts
+to quantized CIE Lab, equalizes lightness, retains both chroma channels, and converts
+back to RGB. ``luma_only=False`` instead equalizes all three channels independently
+on GPU. Both modes use 256 histogram bins; the option has no effect on grayscale.
+Lab conversion and quantization can change RGB values even without substantial
+lightness enhancement, and clipping during conversion back to RGB can affect hue.
+
+.. code-block:: python
+
+   enhanced_rgb = cvcuda.clahe(rgb, clip_limit=2.0, tile_grid_size=(8, 8))
+   per_channel = cvcuda.clahe(rgb, clip_limit=2.0, luma_only=False)
 
 Usage
 -----
@@ -87,15 +101,15 @@ CLAHE Operator
 
 Key points:
 
-1. **Grayscale requirement**: ``cvcuda.clahe`` only accepts single-channel ``U8`` tensors; RGB
-   inputs must first be converted with ``cvcuda.cvtcolor(src, cvcuda.ColorConversion.RGB2GRAY)``.
+1. **Image support**: ``cvcuda.clahe`` accepts one- or three-channel ``U8`` images.
+   This sample converts RGB to grayscale explicitly to demonstrate grayscale enhancement.
 2. **clip_limit**: Values above 1.0 enable contrast limiting; the default of 2.0 provides
    moderate enhancement while suppressing noise. Setting it to 0.0 raises an exception.
 3. **tile_grid_size**: The tuple ``(cols, rows)`` of contextual tiles; each tile must be at
    least 1×1. Larger grids produce more localised adaptation at the cost of extra computation.
 4. **Stream support**: An optional ``stream`` keyword enables asynchronous GPU execution; call
    ``stream.sync()`` before reading results back to the host.
-5. **Batch support**: The operator accepts both ``HWC`` (single image) and ``NHWC`` (batch)
+5. **Batch support**: The operator accepts ``HWC``/``CHW`` (single image) and ``NHWC``/``NCHW`` (batch)
    tensors as well as variable-shape image batches (``ImageBatchVarShape``).
 
 Expected Output

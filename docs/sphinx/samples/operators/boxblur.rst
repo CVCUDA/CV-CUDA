@@ -78,7 +78,7 @@ Box Blur on Selected Regions
 .. literalinclude:: ../../../../samples/operators/boxblur.py
    :language: python
    :start-after: docs_tag: begin_boxblur
-   :end-before: docs_tag: end_boxblur
+   :end-before: End of the boxblur setup sample.
    :dedent:
 
 Key points:

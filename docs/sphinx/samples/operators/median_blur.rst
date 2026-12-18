@@ -77,7 +77,7 @@ Median Blur Operation
 .. literalinclude:: ../../../../samples/operators/median_blur.py
    :language: python
    :start-after: docs_tag: begin_median_blur
-   :end-before: docs_tag: end_median_blur
+   :end-before: End of the median blur sample.
    :dedent:
 
 Key points:

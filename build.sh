@@ -76,10 +76,14 @@ case $build_type in
         ;;
 esac
 
-# Configure build toolchain
-CC=${CC:-$(find /usr/bin/gcc-1* | sort -rV | head -n 1)}
-CXX=${CXX:-$(find /usr/bin/g++-1* | sort -rV | head -n 1)}
-cmake_args="$cmake_args -DCMAKE_C_COMPILER=$CC -DCMAKE_CXX_COMPILER=$CXX"
+# Configure build toolchain. The default host compiler is chosen by CV-CUDA's
+# CMake policy (cmake/HostCompilerPolicy.cmake): the unversioned clang/clang++
+# pair on PATH when no compiler is named, with explicit overrides always
+# preserved. Forward only explicit CC/CXX so the generated default still applies
+# when neither is set; CMake also reads the CC/CXX environment variables
+# directly during project() when they are unset here.
+if [[ -n "${CC:-}" ]];  then cmake_args="$cmake_args -DCMAKE_C_COMPILER=$CC"; fi
+if [[ -n "${CXX:-}" ]]; then cmake_args="$cmake_args -DCMAKE_CXX_COMPILER=$CXX"; fi
 
 # Use ninja if available
 if which ninja > /dev/null; then

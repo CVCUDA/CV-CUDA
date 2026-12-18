@@ -281,6 +281,8 @@ typedef enum
     //! alpha premultiplication
     NVCV_COLOR_RGBA2mRGBA = 125,
     NVCV_COLOR_mRGBA2RGBA = 126,
+    NVCV_COLOR_BGRA2mBGRA = NVCV_COLOR_RGBA2mRGBA,
+    NVCV_COLOR_mBGRA2BGRA = NVCV_COLOR_mRGBA2RGBA,
 
     //! RGB to YUV 4:2:0 family
     NVCV_COLOR_RGB2YUV_I420 = 127,
@@ -386,7 +388,21 @@ typedef enum
      */
     NVCV_COLOR_BGRA2GRAY_TV = 151,
 
-    NVCV_COLORCVT_MAX = 152,
+    NVCV_COLOR_LA2mLA = 152,
+    NVCV_COLOR_mLA2LA = 153,
+
+    /** BT.601 limited-range 4:4:4 Y/Cb/Cr conversion, bit-exact with DALI v2.4.0 GPU.
+     * U8 only. Black maps to (16,128,128), white to (235,128,128).
+     * These codes do not change OpenCV-style YCrCb or AdvCvtColor semantics.
+     */
+    NVCV_COLOR_RGB2YCbCr_BT601_LIMITED  = 154,
+    NVCV_COLOR_BGR2YCbCr_BT601_LIMITED  = 155,
+    NVCV_COLOR_YCbCr2RGB_BT601_LIMITED  = 156,
+    NVCV_COLOR_YCbCr2BGR_BT601_LIMITED  = 157,
+    NVCV_COLOR_GRAY2YCbCr_BT601_LIMITED = 158,
+    NVCV_COLOR_YCbCr2GRAY_BT601_LIMITED = 159,
+
+    NVCV_COLORCVT_MAX = 160,
 
 } NVCVColorConversionCode;
 

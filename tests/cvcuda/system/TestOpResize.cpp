@@ -238,7 +238,7 @@ TEST_P(OpResize, tensor_correct_output)
     std::vector<std::vector<uint8_t>> srcVec(numberOfImages);
     int                               srcVecRowStride = srcWidth * fmt.planePixelStrideBytes(0);
 
-    std::default_random_engine randEng;
+    std::default_random_engine randEng; // NOSONAR: test data only.
 
     for (int i = 0; i < numberOfImages; ++i)
     {
@@ -331,7 +331,7 @@ TEST_P(OpResize, varshape_correct_output)
     const nvcv::ImageFormat fmt = GetParamValue<6>();
 
     // Create input and output
-    std::default_random_engine         randEng;
+    std::default_random_engine         randEng; // NOSONAR: test data only.
     std::uniform_int_distribution rndSrcWidth(ScaledSize(srcWidthBase, 0.8), ScaledSize(srcWidthBase, 1.1));
     std::uniform_int_distribution rndSrcHeight(ScaledSize(srcHeightBase, 0.8), ScaledSize(srcHeightBase, 1.1));
 
@@ -834,7 +834,7 @@ TEST_P(OpResizeVarshape_Negative, op)
     NVCVInterpolationType interpolation = GetParamValue<4>();
 
     // Create input and output
-    std::default_random_engine    randEng;
+    std::default_random_engine    randEng; // NOSONAR: test data only.
     std::uniform_int_distribution rndSrcWidth(ScaledSize(srcWidthBase, 0.8), ScaledSize(srcWidthBase, 1.1));
     std::uniform_int_distribution rndSrcHeight(ScaledSize(srcHeightBase, 0.8), ScaledSize(srcHeightBase, 1.1));
 
@@ -949,6 +949,47 @@ void RunPlanarParityVarShapeCase(nvcv::ImageFormat planarFmt, nvcv::ImageFormat 
 }
 
 } // namespace
+
+TEST(OpResizeRegression, half_area_upscale_preserves_fractional_bottom_edge)
+{
+    auto makeInput = [](int, int width, int height, int channels)
+    {
+        std::vector<uint8_t> input(width * height * channels * sizeof(__half));
+        test::planar::FillDeterministicValues<__half>(input, 1);
+        return input;
+    };
+    auto compare = [](const std::vector<uint8_t> &interleaved, const std::vector<uint8_t> &planar)
+    {
+        // These pixels include a small bottom-edge contribution that changes the rounded half result.
+        const std::array<std::array<int, 4>, 4> probes{
+            {
+             {50, 31, 1, 0x2a19},
+             {56, 95, 1, 0x1c11},
+             {62, 23, 3, 0x2219},
+             {65, 55, 1, 0x2811},
+             }
+        };
+        for (const auto *output : {&interleaved, &planar})
+        {
+            SCOPED_TRACE(output == &interleaved ? "interleaved" : "planar");
+            for (const auto &[y, x, channel, expected] : probes)
+            {
+                SCOPED_TRACE(::testing::Message() << "y=" << y << " x=" << x << " channel=" << channel);
+                uint16_t actual;
+                std::memcpy(&actual, output->data() + ((y * 96 + x) * 4 + channel) * sizeof(__half), sizeof(actual));
+                EXPECT_EQ(actual, expected);
+            }
+        }
+    };
+    test::planar::RunTensorParity(
+        nvcv::FMT_RGBAf16p, nvcv::FMT_RGBAf16, 32, 24, 96, 72, 1,
+        [](cudaStream_t stream, const nvcv::Tensor &src, const nvcv::Tensor &dst, nvcv::ImageFormat)
+        {
+            cvcuda::Resize op;
+            op(stream, src, dst, NVCV_INTERP_AREA);
+        },
+        makeInput, compare);
+}
 
 TEST(OpResizeRegression, wide_float_fractional_area_matches_planar_reference)
 {

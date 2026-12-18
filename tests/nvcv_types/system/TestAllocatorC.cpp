@@ -209,6 +209,7 @@ TEST(Allocator, smoke_test_custom_functors)
             [&hostCounter, &hostBuffers](const NVCVMemoryBufferRec *ptr, int64_t size, int32_t)
             {
                 hostCounter -= size;
+                (void)hostBuffers; // only read by the assert below
                 assert(ptr == OpaqueFromPointer<NVCVMemoryBuffer>(&hostBuffers[hostCounter]));
             }
         },
@@ -223,6 +224,7 @@ TEST(Allocator, smoke_test_custom_functors)
             [&devCounter, &devBuffers](const NVCVMemoryBufferRec *ptr, int64_t size, int32_t)
             {
                 devCounter -= size;
+                (void)devBuffers; // only read by the assert below
                 assert(ptr == OpaqueFromPointer<NVCVMemoryBuffer>(&devBuffers[devCounter]));
             }
         },
@@ -237,6 +239,7 @@ TEST(Allocator, smoke_test_custom_functors)
             [&hostPinnedCounter, &hostPinnedBuffers](const NVCVMemoryBufferRec *ptr, int64_t size, int32_t)
             {
                 hostPinnedCounter -= size;
+                (void)hostPinnedBuffers; // only read by the assert below
                 assert(ptr == OpaqueFromPointer<NVCVMemoryBuffer>(&hostPinnedBuffers[hostPinnedCounter]));
             }
         },

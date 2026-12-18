@@ -39,46 +39,46 @@ def _zeroed(tensor):
     ],
 )
 def test_op_erase(input_args, erasing_area_num, random, seed):
-    input = cvcuda.Tensor(*input_args)
+    input_tensor = cvcuda.Tensor(*input_args)
 
     parameter_shape = (erasing_area_num,)
     values_shape = (erasing_area_num * input_args[0][-1],)
     anchor = _zeroed(cvcuda.Tensor(parameter_shape, cvcuda.Type._2S32, "N"))
     erasing = _zeroed(cvcuda.Tensor(parameter_shape, cvcuda.Type._3S32, "N"))
-    imgIdx = _zeroed(cvcuda.Tensor(parameter_shape, cvcuda.Type.S32, "N"))
+    image_indices = _zeroed(cvcuda.Tensor(parameter_shape, cvcuda.Type.S32, "N"))
     values = _zeroed(cvcuda.Tensor(values_shape, cvcuda.Type.F32, "N"))
 
-    out = cvcuda.erase(input, anchor, erasing, values, imgIdx)
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    out = cvcuda.erase(input_tensor, anchor, erasing, values, image_indices)
+    assert out.layout == input_tensor.layout
+    assert out.shape == input_tensor.shape
+    assert out.dtype == input_tensor.dtype
 
-    out = cvcuda.Tensor(input.shape, input.dtype, input.layout)
-    tmp = cvcuda.erase_into(out, input, anchor, erasing, values, imgIdx)
+    out = cvcuda.Tensor(input_tensor.shape, input_tensor.dtype, input_tensor.layout)
+    tmp = cvcuda.erase_into(out, input_tensor, anchor, erasing, values, image_indices)
     assert tmp is out
 
     stream = cvcuda.Stream()
     out = cvcuda.erase(
-        src=input,
+        src=input_tensor,
         anchor=anchor,
         erasing=erasing,
         values=values,
-        imgIdx=imgIdx,
+        imgIdx=image_indices,
         random=random,
         seed=seed,
         stream=stream,
     )
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    assert out.layout == input_tensor.layout
+    assert out.shape == input_tensor.shape
+    assert out.dtype == input_tensor.dtype
 
     tmp = cvcuda.erase_into(
-        src=input,
+        src=input_tensor,
         dst=out,
         anchor=anchor,
         erasing=erasing,
         values=values,
-        imgIdx=imgIdx,
+        imgIdx=image_indices,
         random=random,
         seed=seed,
         stream=stream,
@@ -87,7 +87,7 @@ def test_op_erase(input_args, erasing_area_num, random, seed):
 
 
 @pytest.mark.parametrize(
-    "shape,dtype,layout,channels",
+    "shape, dtype, layout, channels",
     [
         ((2, 7, 9, 3), cvcuda.Type.U8, "NHWC", 3),
         ((7, 9, 4), cvcuda.Type.F32, "HWC", 4),
@@ -96,30 +96,30 @@ def test_op_erase(input_args, erasing_area_num, random, seed):
     ],
 )
 def test_op_erase_region_overload(shape, dtype, layout, channels):
-    input = cvcuda.Tensor(shape, dtype, layout)
+    input_data = cvcuda.Tensor(shape, dtype, layout)
     values = cvcuda.Tensor((channels, 2, 3), cvcuda.Type.F32, "CHW")
-    cupy.asarray(input.cuda())[...] = 4
+    cupy.asarray(input_data.cuda())[...] = 4
     cupy.asarray(values.cuda())[...] = 7
 
-    out = cvcuda.erase(input, 2, 3, 2, 3, values)
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
-    assert out.layout == input.layout
+    out = cvcuda.erase(input_data, 2, 3, 2, 3, values)
+    assert out.shape == input_data.shape
+    assert out.dtype == input_data.dtype
+    assert out.layout == input_data.layout
 
     dst = cvcuda.Tensor(shape, dtype, layout)
-    tmp = cvcuda.erase_into(dst, input, 2, 3, 2, 3, values)
+    tmp = cvcuda.erase_into(dst, input_data, 2, 3, 2, 3, values)
     assert tmp is dst
 
-    tmp = cvcuda.erase_into(input, input, 2, 3, 2, 3, values)
-    assert tmp is input
+    tmp = cvcuda.erase_into(input_data, input_data, 2, 3, 2, 3, values)
+    assert tmp is input_data
 
 
 def test_op_erase_region_rejects_invalid_value_dtype():
-    input = cvcuda.Tensor((1, 7, 9, 3), cvcuda.Type.U8, "NHWC")
+    input_data = cvcuda.Tensor((1, 7, 9, 3), cvcuda.Type.U8, "NHWC")
     values = cvcuda.Tensor((1,), cvcuda.Type.S16, "W")
 
     with pytest.raises(RuntimeError, match="values must match"):
-        cvcuda.erase(input, 2, 3, 2, 3, values)
+        cvcuda.erase(input_data, 2, 3, 2, 3, values)
 
 
 @pytest.mark.parametrize(
@@ -193,20 +193,20 @@ def test_op_erase_varshape(
     values_shape = (erasing_area_num * format.channels,)
     anchor = _zeroed(cvcuda.Tensor(parameter_shape, cvcuda.Type._2S32, "N"))
     erasing = _zeroed(cvcuda.Tensor(parameter_shape, cvcuda.Type._3S32, "N"))
-    imgIdx = _zeroed(cvcuda.Tensor(parameter_shape, cvcuda.Type.S32, "N"))
+    image_indices = _zeroed(cvcuda.Tensor(parameter_shape, cvcuda.Type.S32, "N"))
     values = _zeroed(cvcuda.Tensor(values_shape, cvcuda.Type.F32, "N"))
 
-    input = cvcuda.ImageBatchVarShape(num_images)
+    input_tensor = cvcuda.ImageBatchVarShape(num_images)
     output = cvcuda.ImageBatchVarShape(num_images)
-    for i in range(num_images):
-        w = randint(min_size[0], max_size[0])
-        h = randint(min_size[1], max_size[1])
+    for _ in range(num_images):
+        w = randint(min_size[0], max_size[0])  # NOSONAR(S2245) test data only.
+        h = randint(min_size[1], max_size[1])  # NOSONAR(S2245) test data only.
         img_in = cvcuda.Image([w, h], format)
-        input.pushback(img_in)
+        input_tensor.pushback(img_in)
         img_out = cvcuda.Image([w, h], format)
         output.pushback(img_out)
 
-    tmp = cvcuda.erase(input, anchor, erasing, values, imgIdx)
+    tmp = cvcuda.erase(input_tensor, anchor, erasing, values, image_indices)
     assert tmp.uniqueformat is not None
     assert tmp.uniqueformat == output.uniqueformat
     for res, ref in zip(tmp, output):
@@ -214,17 +214,24 @@ def test_op_erase_varshape(
         assert res.format == ref.format
 
     tmp = cvcuda.erase_into(
-        output, input, anchor, erasing, values, imgIdx, random=random, seed=seed
+        output,
+        input_tensor,
+        anchor,
+        erasing,
+        values,
+        image_indices,
+        random=random,
+        seed=seed,
     )
     assert tmp is output
 
     stream = cvcuda.Stream()
     tmp = cvcuda.erase(
-        src=input,
+        src=input_tensor,
         anchor=anchor,
         erasing=erasing,
         values=values,
-        imgIdx=imgIdx,
+        imgIdx=image_indices,
         random=random,
         seed=seed,
         stream=stream,
@@ -236,12 +243,12 @@ def test_op_erase_varshape(
         assert res.format == ref.format
 
     tmp = cvcuda.erase_into(
-        src=input,
+        src=input_tensor,
         dst=output,
         anchor=anchor,
         erasing=erasing,
         values=values,
-        imgIdx=imgIdx,
+        imgIdx=image_indices,
         random=random,
         seed=seed,
         stream=stream,

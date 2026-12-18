@@ -84,7 +84,7 @@ Parameter Setup
 .. literalinclude:: ../../../../samples/operators/brightness_contrast.py
    :language: python
    :start-after: docs_tag: begin_brightness_contrast_setup
-   :end-before: docs_tag: end_brightness_contrast_setup
+   :end-before: End of the brightness contrast setup sample.
    :dedent:
 
 Operator Call
@@ -92,8 +92,8 @@ Operator Call
 
 .. literalinclude:: ../../../../samples/operators/brightness_contrast.py
    :language: python
-   :start-after: docs_tag: begin_brightness_contrast
-   :end-before: docs_tag: end_brightness_contrast
+   :start-after: Begin the brightness contrast operator call sample.
+   :end-before: End of the brightness contrast sample.
    :dedent:
 
 Key points:

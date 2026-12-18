@@ -46,6 +46,7 @@ void StreamOrderedCache<Payload, Item>::waitAndPurge()
         m_itemAlloc->deallocate(curr);
         erased++;
     }
+    (void)erased;
     assert(erased == m_bySize.size());
     m_head = nullptr;
     m_bySize.clear();

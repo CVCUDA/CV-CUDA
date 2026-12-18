@@ -40,11 +40,12 @@ struct CLAHEDeviceBuffers
 {
     unsigned char *luts = nullptr;
 
-    CLAHEDeviceBuffers(int32_t maxBatchSize, int32_t tilesX, int32_t tilesY)
+    CLAHEDeviceBuffers(int32_t maxBatchSize, int32_t tilesX, int32_t tilesY, int32_t channels = 1)
     {
         const size_t lutSize = static_cast<size_t>(maxBatchSize) * static_cast<size_t>(tilesX)
-                             * static_cast<size_t>(tilesY) * 256 * sizeof(unsigned char);
-        NVCV_CHECK_THROW(cudaMalloc(&luts, lutSize));
+                             * static_cast<size_t>(tilesY) * channels * 256 * sizeof(unsigned char);
+        const size_t linearSize = channels == 1 ? 256 * sizeof(float) : 0;
+        NVCV_CHECK_THROW(cudaMalloc(&luts, lutSize + linearSize));
     }
 
     ~CLAHEDeviceBuffers()
@@ -71,11 +72,18 @@ public:
     void operator()(cudaStream_t stream, const nvcv::ImageBatchVarShape &in, const nvcv::ImageBatchVarShape &out,
                     float clipLimit) const;
 
+    void operator()(cudaStream_t stream, const nvcv::Tensor &in, const nvcv::Tensor &out, float clipLimit,
+                    bool lumaOnly) const;
+
+    void operator()(cudaStream_t stream, const nvcv::ImageBatchVarShape &in, const nvcv::ImageBatchVarShape &out,
+                    float clipLimit, bool lumaOnly) const;
+
 private:
     int32_t                                       m_maxBatchSize;
     int32_t                                       m_tilesX;
     int32_t                                       m_tilesY;
     mutable PerDeviceResource<CLAHEDeviceBuffers> m_deviceBuffers;
+    mutable PerDeviceResource<CLAHEDeviceBuffers> m_colorDeviceBuffers;
 };
 
 } // namespace cvcuda::priv

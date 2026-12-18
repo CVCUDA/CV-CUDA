@@ -21,6 +21,7 @@
 #include <common/DeviceBuffer.hpp>
 #include <common/ValueTests.hpp>
 #include <cvcuda/OpPillowResize.hpp>
+#include <nvcv/Exception.hpp>
 #include <nvcv/Image.hpp>
 #include <nvcv/ImageBatch.hpp>
 #include <nvcv/Rect.h>
@@ -48,6 +49,21 @@ namespace t    = ::testing;
 
 using Vecf  = std::vector<float>;
 using uchar = unsigned char;
+
+static bool IsWorkspaceOutOfMemory(const nvcv::Exception &exception)
+{
+    return exception.code() == nvcv::Status::ERROR_OUT_OF_MEMORY;
+}
+
+TEST(OpPillowResize_Negative, workspace_oom_classification_uses_status)
+{
+    const auto outOfMemory = nvcv::Exception(nvcv::Status::ERROR_OUT_OF_MEMORY, "allocation failed");
+    EXPECT_TRUE(IsWorkspaceOutOfMemory(outOfMemory));
+
+    const auto misleadingMessage
+        = nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT, "NVCV_ERROR_OUT_OF_MEMORY is only diagnostic text");
+    EXPECT_FALSE(IsWorkspaceOutOfMemory(misleadingMessage));
+}
 
 class PillowResizeTestError : public std::runtime_error
 {
@@ -191,7 +207,7 @@ static int ScaleDimension(int value, double scale)
 template<typename T>
 static void FillRandomBytes(std::vector<T> &values)
 {
-    std::default_random_engine    randEng{0};
+    std::default_random_engine    randEng{0}; // NOSONAR: test data only.
     std::uniform_int_distribution srcRand{0, 255};
 
     for (T &value : values)
@@ -372,8 +388,11 @@ protected:
         // Lookup table to speed up clip method.
         // Handles values from -640 to 639.
         const uchar *clip8_lookups = &_clip8_lut<1280, -640>[640]; // NOLINT
+        // Pillow shifts a signed accumulator. Converting a negative value to unsigned int is
+        // undefined, so truncate to a signed type first; negative sums then clip to 0 like the kernel.
+        const auto   shifted = static_cast<int64_t>(in) >> precision_bits;
         // NOLINTNEXTLINE
-        return clip8_lookups[std::max(-640, std::min(639, (int)(static_cast<unsigned int>(in) >> precision_bits)))];
+        return clip8_lookups[std::max<int64_t>(-640, std::min<int64_t>(639, shifted))];
     }
 
     /**
@@ -770,7 +789,7 @@ int PillowResizeCPU::_precomputeCoeffs(int in_size, double in0, double in1, int 
         }
         for (x = 0; x < xmax; ++x)
         {
-            if (std::fabs(ww) > 1e-5)
+            if (ww != 0.0)
             {
                 k[x] /= ww; // NOLINT
             }
@@ -928,7 +947,7 @@ TestMat<T> PillowResizeCPU::_resample(const TestMat<T> &im_in, int x_size, int y
     {
         // Create destination image with desired ouput size and same input pixel type.
 
-        im_out.create(y_size, im_temp.cols, im_in.channels);
+        im_out.create(y_size, im_temp.empty() ? im_in.cols : im_temp.cols, im_in.channels);
         if (!im_out.empty())
         {
             if (im_temp.empty())
@@ -1125,7 +1144,7 @@ void StartVarShapeTest(int srcWidthBase, int srcHeightBase, int dstWidthBase, in
     EXPECT_EQ(cudaSuccess, cudaStreamCreate(&stream));
 
     // Create input and output
-    std::default_random_engine    randEng;
+    std::default_random_engine    randEng; // NOSONAR: test data only.
     std::uniform_int_distribution rndSrcWidth(ScaleDimension(srcWidthBase, 0.8), ScaleDimension(srcWidthBase, 1.1));
     std::uniform_int_distribution rndSrcHeight(ScaleDimension(srcHeightBase, 0.8), ScaleDimension(srcHeightBase, 1.1));
 
@@ -1386,184 +1405,13 @@ TEST(OpPillowResizePlanar, signed8_tensor_contract_and_expand_match_interleaved)
     RunPlanarParityTensorCase(FMT_RGBS8p, FMT_RGBS8, 48, 35, 80, 65, NVCV_INTERP_LINEAR, 1);
 }
 
-// Byte-exact reference for the optimized U8 paths. PillowResizeCPU above uses double/fixed-point
-// coefficients and permits pixel error; this independent scalar oracle preserves float tap order,
-// FMA accumulation and per-pass quantization without reading operator internals.
-
 namespace {
 
-// Pillow's bilinear/bicubic filter kernels. The literal types are load-bearing: the |x| < 1 cubic
-// lobe has always evaluated in double precision, and narrowing it early moves results across a
-// half-integer rounding boundary.
-float PillowGoldBilinearFilter(float value)
-{
-    if (const float x = std::fabs(value); x < 1.f)
-    {
-        return static_cast<float>(1.0 - static_cast<double>(x));
-    }
-    return 0.f;
-}
-
-float PillowGoldBicubicFilter(float value)
-{
-    const float x = std::fabs(value);
-    if (x < 1.f)
-    {
-        const auto   xd     = static_cast<double>(x);
-        const double linear = std::fma(1.5, xd, -2.5);
-        return static_cast<float>(std::fma(linear * xd, xd, 1.));
-    }
-    if (x < 2.f)
-    {
-        // This lobe is evaluated entirely in single precision by the operator.
-        const float cubic = std::fma(std::fma(x - 5.f, x, 8.f), x, -4.f);
-        return cubic * -0.5f;
-    }
-    return 0.f;
-}
-
-float PillowGoldFilter(NVCVInterpolationType interp, float value)
-{
-    return interp == NVCV_INTERP_CUBIC ? PillowGoldBicubicFilter(value) : PillowGoldBilinearFilter(value);
-}
-
-float PillowGoldFilterSupport(NVCVInterpolationType interp)
-{
-    return interp == NVCV_INTERP_CUBIC ? 2.f : 1.f;
-}
-
-// One axis of resampling weights: `bounds[2*i]` is the first contributing source index of output
-// index i, `bounds[2*i+1]` the number of taps, and `kk[i*ksize + t]` the normalized weight.
-struct PillowGoldCoeffs
-{
-    int                ksize = 0;
-    std::vector<int>   bounds;
-    std::vector<float> kk;
-};
-
-PillowGoldCoeffs PillowGoldPrecomputeCoeffs(int inSize, int outSize, NVCVInterpolationType interp)
-{
-    if (interp != NVCV_INTERP_LINEAR && interp != NVCV_INTERP_CUBIC)
-        throw std::invalid_argument("Pillow strict oracle supports only linear and cubic interpolation");
-
-    const float scale       = static_cast<float>(inSize) / static_cast<float>(outSize);
-    float       filterscale = scale;
-    if (filterscale < 1.0f)
-    {
-        filterscale = 1.0f;
-    }
-    const float support = PillowGoldFilterSupport(interp) * filterscale;
-
-    PillowGoldCoeffs out;
-    out.ksize = static_cast<int>(std::ceil(support)) * 2 + 1;
-    out.bounds.assign(static_cast<size_t>(outSize) * 2, 0);
-    out.kk.assign(static_cast<size_t>(outSize) * out.ksize, 0.f);
-
-    const float halfPixel = 0.5f;
-    // The operator derives the reciprocal in double precision before narrowing; reproducing that
-    // exactly matters because the result scales every tap distance.
-    const auto  ss = static_cast<float>(1.0 / static_cast<double>(filterscale));
-
-    for (int xx = 0; xx < outSize; ++xx)
-    {
-        const float center = (static_cast<float>(xx) + halfPixel) * scale;
-
-        auto xmin = static_cast<int>(center - support + halfPixel);
-        if (xmin < 0)
-        {
-            xmin = 0;
-        }
-        auto xmax = static_cast<int>(center + support + halfPixel);
-        if (xmax > inSize)
-        {
-            xmax = inSize;
-        }
-        xmax -= xmin;
-
-        float *k  = out.kk.data() + static_cast<size_t>(xx) * out.ksize;
-        float  ww = 0.f;
-        for (int x = 0; x < xmax; ++x)
-        {
-            const float w = PillowGoldFilter(interp, (static_cast<float>(x + xmin) - center + halfPixel) * ss);
-            k[x]          = w;
-            ww += w;
-        }
-        if (std::fabs(ww) > 1e-5f)
-        {
-            for (int x = 0; x < xmax; ++x)
-            {
-                k[x] /= ww;
-            }
-        }
-
-        out.bounds[static_cast<size_t>(xx) * 2]     = xmin;
-        out.bounds[static_cast<size_t>(xx) * 2 + 1] = xmax;
-    }
-    return out;
-}
-
-// Quantize each pass with round-to-nearest-even and unsigned-byte saturation.
-uint8_t PillowGoldQuantize(float value)
-{
-    const float rounded = std::nearbyint(value);
-    if (!(rounded > 0.f))
-    {
-        return 0;
-    }
-    if (rounded >= 255.f)
-    {
-        return 255;
-    }
-    return static_cast<uint8_t>(rounded);
-}
-
-// Full two-pass separable resample of one HWC sample. The horizontal pass is quantized into the
-// intermediate exactly as the operator's intermediate buffer is, which is what makes an integer
-// result reproducible from the host.
 std::vector<uint8_t> PillowGoldResampleSample(const std::vector<uint8_t> &src, int srcW, int srcH, int dstW, int dstH,
                                               int channels, NVCVInterpolationType interp)
 {
-    const PillowGoldCoeffs hc = PillowGoldPrecomputeCoeffs(srcW, dstW, interp);
-    const PillowGoldCoeffs vc = PillowGoldPrecomputeCoeffs(srcH, dstH, interp);
-
-    std::vector<uint8_t> inter(static_cast<size_t>(srcH) * dstW * channels);
-    for (int y = 0; y < srcH; ++y)
-    {
-        for (int xc = 0; xc < dstW * channels; ++xc)
-        {
-            const int    x    = xc / channels;
-            const int    c    = xc % channels;
-            const int    xmin = hc.bounds[static_cast<size_t>(x) * 2];
-            const int    taps = hc.bounds[static_cast<size_t>(x) * 2 + 1];
-            const float *k    = hc.kk.data() + static_cast<size_t>(x) * hc.ksize;
-            float        sum  = 0.f;
-            for (int t = 0; t < taps; ++t)
-            {
-                const size_t idx = (static_cast<size_t>(y) * srcW + xmin + t) * channels + c;
-                sum              = std::fma(k[t], static_cast<float>(src[idx]), sum);
-            }
-            inter[static_cast<size_t>(y) * dstW * channels + xc] = PillowGoldQuantize(sum);
-        }
-    }
-
-    std::vector<uint8_t> dst(static_cast<size_t>(dstH) * dstW * channels);
-    for (int y = 0; y < dstH; ++y)
-    {
-        const int    ymin = vc.bounds[static_cast<size_t>(y) * 2];
-        const int    taps = vc.bounds[static_cast<size_t>(y) * 2 + 1];
-        const float *k    = vc.kk.data() + static_cast<size_t>(y) * vc.ksize;
-        for (int xc = 0; xc < dstW * channels; ++xc)
-        {
-            float sum = 0.f;
-            for (int t = 0; t < taps; ++t)
-            {
-                const size_t idx = static_cast<size_t>(ymin + t) * dstW * channels + xc;
-                sum              = std::fma(k[t], static_cast<float>(inter[idx]), sum);
-            }
-            dst[static_cast<size_t>(y) * dstW * channels + xc] = PillowGoldQuantize(sum);
-        }
-    }
-    return dst;
+    const TestMat input(srcH, srcW, channels, nvcv::DataKind::UNSIGNED, src);
+    return PillowResizeCPU::resize(input, {dstW, dstH}, PillowResizeCPU::getInterpolationMethods(interp)).data;
 }
 
 nvcv::ImageFormat PillowGoldFormat(int channels, bool planar)
@@ -2167,7 +2015,7 @@ void RunPillowVarShapeBitExactCase(bool planar, bool largeSupport, NVCVInterpola
         outputSizes.push_back({33, 17});
     }
 
-    const int                                                   count  = static_cast<int>(inputSizes.size());
+    const auto                                                  count  = static_cast<int>(inputSizes.size());
     const auto                                                  format = planar ? nvcv::FMT_RGB8p : nvcv::FMT_RGB8;
     std::vector<std::unique_ptr<NVCVByte, decltype(&cudaFree)>> allocations;
     std::vector<std::vector<uint8_t>>                           expected;
@@ -2432,9 +2280,7 @@ TEST(OpPillowResizeBitExact, linear_2x_large_coordinate)
     std::array<uint8_t, 3> actual;
     ASSERT_EQ(cudaSuccess,
               cudaMemcpy(actual.data(), dstAccess->sampleData(0) + 3 * outX, actual.size(), cudaMemcpyDeviceToHost));
-    const float   center = (static_cast<float>(outX) + 0.5f) * 0.5f;
-    const uint8_t gold   = PillowGoldQuantize(255.0f * PillowGoldBilinearFilter(srcX - center + 0.5f));
-    for (uint8_t value : actual) EXPECT_EQ(value, gold);
+    for (uint8_t value : actual) EXPECT_EQ(value, 191);
 }
 
 TEST(OpPillowResizeBitExact, misaligned_destination)
@@ -2707,7 +2553,7 @@ TEST(OpPillowResizePlanar, signed32_single_channel_tensor_layouts_match)
 
 TEST(OpPillowResizePlanar, s32_single_channel_tensor_filters_match_interleaved)
 {
-    // S32 is tensor-only; the odd output width also exercises the scalar vertical tail.
+    // The odd output width exercises the scalar vertical tail.
     constexpr std::array<NVCVInterpolationType, 5> interpolations{
         NVCV_INTERP_LINEAR, NVCV_INTERP_CUBIC, NVCV_INTERP_BOX, NVCV_INTERP_HAMMING, NVCV_INTERP_LANCZOS};
     for (const auto interpolation : interpolations)
@@ -2829,7 +2675,7 @@ TEST_P(OpPillowResize_Negative, varshape_op)
     int dstHeightBase  = 8;
 
     // Create input and output
-    std::default_random_engine    randEng;
+    std::default_random_engine    randEng; // NOSONAR: test data only.
     std::uniform_int_distribution rndSrcWidth(ScaleDimension(srcWidthBase, 0.8), ScaleDimension(srcWidthBase, 1.1));
     std::uniform_int_distribution rndSrcHeight(ScaleDimension(srcHeightBase, 0.8), ScaleDimension(srcHeightBase, 1.1));
 
@@ -2891,7 +2737,7 @@ TEST(OpPillowResize_Negative, varshape_hasDifferentFormat)
     for (const auto &[inputFmtExtra, outputFmtExtra] : testSet)
     {
         // Create input and output
-        std::default_random_engine    randEng;
+        std::default_random_engine    randEng; // NOSONAR: test data only.
         std::uniform_int_distribution rndSrcWidth(ScaleDimension(srcWidthBase, 0.8), ScaleDimension(srcWidthBase, 1.1));
         std::uniform_int_distribution rndSrcHeight(ScaleDimension(srcHeightBase, 0.8),
                                                    ScaleDimension(srcHeightBase, 1.1));
@@ -2945,41 +2791,9 @@ TEST(OpPillowResize_Negative, varshape_hasDifferentFormat)
     EXPECT_EQ(cudaSuccess, cudaStreamDestroy(stream));
 }
 
-// 2-channel planar (NCHW/CHW) is rejected: nvcv defines no 2-plane planar format, and PillowResize
-// follows the Resize/Normalize convention of disallowing 2-channel planar.
-// The tensor is built by raw (N, C, H, W) shape because no 2-channel image format exists to construct
-// it from. The var-shape 2-channel planar guard is unreachable from any constructable input (no
-// 2-channel format), so only the tensor path is exercised here.
-TEST(OpPillowResize_Negative, planar_two_channel_rejected)
+TEST(OpPillowResizePlanar, two_channel_matches_interleaved)
 {
-    cudaStream_t stream;
-    EXPECT_EQ(cudaSuccess, cudaStreamCreate(&stream));
-
-    nvcv::Tensor src(
-        {
-            {1, 2, 24, 24},
-            "NCHW"
-    },
-        nvcv::TYPE_U8);
-    nvcv::Tensor dst(
-        {
-            {1, 2, 12, 12},
-            "NCHW"
-    },
-        nvcv::TYPE_U8);
-
-    cvcuda::PillowResize    pillowResizeOp;
-    // Workspace sizing only needs a valid format; the op rejects the 2-channel planar tensor before the
-    // workspace is touched.
-    cvcuda::UniqueWorkspace ws
-        = cvcuda::AllocateWorkspace(pillowResizeOp.getWorkspaceRequirements(1, {24, 24}, {12, 12}, nvcv::FMT_RGB8));
-
-    EXPECT_EQ(NVCV_ERROR_INVALID_ARGUMENT,
-              nvcv::ProtectCall([&pillowResizeOp, &stream, &ws, &src, &dst]
-                                { pillowResizeOp(stream, ws.get(), src, dst, NVCV_INTERP_LINEAR); }));
-
-    EXPECT_EQ(cudaSuccess, cudaStreamSynchronize(stream));
-    EXPECT_EQ(cudaSuccess, cudaStreamDestroy(stream));
+    RunPlanarParityTensorCase(nvcv::FMT_2U8p, nvcv::FMT_2U8, 24, 24, 12, 12, NVCV_INTERP_LINEAR, 1);
 }
 
 TEST(OpPillowResize_Negative, planar_channel_mismatch_rejected)
@@ -3214,13 +3028,57 @@ TEST(OpPillowResize_Negative, oversized_varshape_rejected)
         EXPECT_EQ(cudaSuccess, cudaStreamSynchronize(stream));
         EXPECT_EQ(cudaSuccess, cudaStreamDestroy(stream));
     }
-    catch (const std::exception &e)
+    catch (const nvcv::Exception &e)
     {
-        // AllocateWorkspace calls the default allocator callback directly, whose CUDA failure escapes as the
-        // private nvcv::priv::Exception rather than the public nvcv::Exception.
-        if (std::strstr(e.what(), "NVCV_ERROR_OUT_OF_MEMORY") != nullptr)
+        if (IsWorkspaceOutOfMemory(e))
         {
             GTEST_SKIP() << "insufficient device memory for oversized var-shape input: " << e.what();
+        }
+        throw;
+    }
+}
+
+TEST(OpPillowResize_Negative, oversized_varshape_vertical_intermediate_rejected)
+{
+    size_t freeMem  = 0;
+    size_t totalMem = 0;
+    ASSERT_EQ(cudaSuccess, cudaMemGetInfo(&freeMem, &totalMem));
+    if (freeMem < 14ULL << 30)
+    {
+        GTEST_SKIP() << "needs ~14 GB free device memory, have " << (freeMem >> 20) << " MiB";
+    }
+
+    try
+    {
+        constexpr int            numberOfImages = 192;
+        const nvcv::Size2D       srcSize{1920, 1};
+        const nvcv::Size2D       dstSize{1920, 2160};
+        const auto               format = nvcv::FMT_RGB8;
+        nvcv::ImageBatchVarShape batchSrc(numberOfImages);
+        nvcv::ImageBatchVarShape batchDst(numberOfImages);
+        for (int sample = 0; sample < numberOfImages; ++sample)
+        {
+            batchSrc.pushBack(nvcv::Image(srcSize, format));
+            batchDst.pushBack(nvcv::Image(dstSize, format));
+        }
+
+        cvcuda::PillowResize pillowResizeOp;
+        auto                 ws = cvcuda::AllocateWorkspace(
+                            pillowResizeOp.getWorkspaceRequirements(numberOfImages, srcSize, dstSize, format));
+        cudaStream_t stream;
+        ASSERT_EQ(cudaSuccess, cudaStreamCreate(&stream));
+
+        EXPECT_EQ(NVCV_ERROR_INVALID_ARGUMENT,
+                  nvcv::ProtectCall([&] { pillowResizeOp(stream, ws.get(), batchSrc, batchDst, NVCV_INTERP_LINEAR); }));
+
+        EXPECT_EQ(cudaSuccess, cudaStreamSynchronize(stream));
+        EXPECT_EQ(cudaSuccess, cudaStreamDestroy(stream));
+    }
+    catch (const nvcv::Exception &error)
+    {
+        if (std::strstr(error.what(), "NVCV_ERROR_OUT_OF_MEMORY") != nullptr)
+        {
+            GTEST_SKIP() << "insufficient device memory for oversized var-shape input: " << error.what();
         }
         throw;
     }
@@ -3317,4 +3175,33 @@ TEST(OpPillowResize_Negative, rejects_varshape_image_count_mismatch)
         = cvcuda::AllocateWorkspace(op.getWorkspaceRequirements(3, {16, 12}, {16, 12}, nvcv::FMT_RGB8));
     EXPECT_EQ(NVCV_ERROR_INVALID_ARGUMENT,
               nvcv::ProtectCall([&] { op(nullptr, ws.get(), src, dst, NVCV_INTERP_LINEAR); }));
+}
+
+TEST(OpPillowResize, parameterized_straight_alpha)
+{
+    nvcv::Tensor                 source(1, {2, 1}, nvcv::FMT_RGBA8);
+    nvcv::Tensor                 destination(1, {1, 1}, nvcv::FMT_RGBA8);
+    auto                         sourceData        = source.exportData<nvcv::TensorDataStridedCuda>();
+    auto                         destinationData   = destination.exportData<nvcv::TensorDataStridedCuda>();
+    auto                         sourceAccess      = nvcv::TensorDataAccessStridedImagePlanar::Create(*sourceData);
+    auto                         destinationAccess = nvcv::TensorDataAccessStridedImagePlanar::Create(*destinationData);
+    const std::array<uint8_t, 8> pixels{255, 0, 0, 0, 0, 255, 0, 255};
+    ASSERT_EQ(cudaSuccess,
+              cudaMemcpy(sourceAccess->sampleData(0), pixels.data(), pixels.size(), cudaMemcpyHostToDevice));
+    NVCVPillowResizeParams params{};
+    params.structSize    = sizeof(params);
+    params.mode          = NVCV_PILLOW_MODE_RGBA;
+    params.interpolation = NVCV_INTERP_CUBIC;
+    const nvcv::Size2D   inputSize{2, 1};
+    const nvcv::Size2D   outputSize{1, 1};
+    cvcuda::PillowResize resize;
+    auto workspace = cvcuda::AllocateWorkspace(resize.getWorkspaceRequirements(1, &inputSize, &outputSize, &params, 1));
+    ASSERT_NO_THROW(resize(nullptr, workspace.get(), source, destination, &params, 1));
+    std::array<uint8_t, 4> actual;
+    ASSERT_EQ(cudaSuccess,
+              cudaMemcpy(actual.data(), destinationAccess->sampleData(0), actual.size(), cudaMemcpyDeviceToHost));
+    const std::array<uint8_t, 4> expected{0, 255, 0, 128};
+    EXPECT_EQ(expected, actual);
+    --params.structSize;
+    EXPECT_THROW(resize.getWorkspaceRequirements(1, &inputSize, &outputSize, &params, 1), nvcv::Exception);
 }

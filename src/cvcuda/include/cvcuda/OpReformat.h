@@ -55,6 +55,10 @@ CVCUDA_PUBLIC NVCVStatus cvcudaReformatCreate(NVCVOperatorHandle *handle);
  *  wait for completion.
  *
  *  Limitations:
+ *  Tensor byte offsets and strides may exceed 2 GiB. All strides must be nonnegative;
+ *  active dimensions require aligned, non-overlapping storage. The addressed byte span
+ *  must fit signed 64-bit arithmetic and the caller's allocation. Logical dimensions
+ *  retain their 32-bit indexing and CUDA launch limits. Input/output strides may differ.
  *
  *  Input:
  *       Data Layout:    [kNHWC, kHWC, kNCHW, kCHW]

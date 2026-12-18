@@ -267,23 +267,6 @@ SCALAR_TO_PACKED_TYPE: dict[tuple[cvcuda.Type, int], cvcuda.Type] = {
 }
 
 
-def is_packed_type(dtype: cvcuda.Type) -> bool:
-    return dtype in PACKED_TYPES
-
-
-def get_packed_type(
-    scalar_type: cvcuda.Type, channels: int, *, always_get_scalar: bool = False
-) -> cvcuda.Type | None:
-    if scalar_type not in SCALAR_TYPES_SET:
-        raise ValueError(f"Invalid scalar type: {scalar_type}")
-    if channels not in {1, 2, 3, 4} and not always_get_scalar:
-        raise ValueError(f"Invalid channels: {channels}")
-    packed_type = SCALAR_TO_PACKED_TYPE.get((scalar_type, channels))
-    if packed_type is None and always_get_scalar:
-        return SCALAR_TO_PACKED_TYPE[(scalar_type, 1)]
-    return packed_type
-
-
 # CV-CUDA <-> NumPy
 # =================
 # maps cvcuda.Type to a np.dtype
@@ -465,29 +448,6 @@ def as_np_dtype(
     raise ValueError(f"Invalid dtype: {dtype}. Valid types are: {_valid_types}")
 
 
-def as_torch_dtype(dtype):
-    """Convert any supported dtype representation to a ``torch.dtype``.
-
-    Requires torch to be installed; raises ``RuntimeError`` if it is not.
-    Not all cvcuda types have a torch equivalent in every PyTorch version. In
-    those cases a ``ValueError`` is raised instead of a ``KeyError``.
-    """
-    if not _HAS_TORCH:
-        raise RuntimeError("as_torch_dtype() requires torch to be installed")
-
-    if dtype in TORCH_DTYPE_SET:
-        return dtype
-
-    if dtype in FORMAT_SET and dtype in FORMAT_TO_TORCH_DTYPE:
-        return FORMAT_TO_TORCH_DTYPE[dtype]
-    if dtype in TYPE_SET and dtype in TYPE_TO_TORCH_DTYPE:
-        return TYPE_TO_TORCH_DTYPE[dtype]
-    if dtype in NP_DTYPE_SET and dtype in NP_DTYPE_TO_TORCH_DTYPE:
-        return NP_DTYPE_TO_TORCH_DTYPE[dtype]
-
-    raise ValueError(f"Invalid dtype: {dtype}. Valid types are: {_valid_types}")
-
-
 # Mapping from (dtype, channels) to format for image creation
 DTYPE_CHANNELS_TO_FORMAT: dict[tuple[cvcuda.Type, int], cvcuda.Format] = {
     # 1 channel
@@ -519,19 +479,6 @@ def dtype_channels_to_format(dtype: cvcuda.Type, channels: int) -> cvcuda.Format
         return DTYPE_CHANNELS_TO_FORMAT[key]
 
     raise ValueError(f"No format available for dtype={dtype}, channels={channels}")
-
-
-def get_typestr(dtype) -> str:
-    if dtype in FORMAT_SET:
-        return np.dtype(FORMAT_TO_NP_DTYPE[dtype]).str
-    if dtype in TYPE_SET:
-        return np.dtype(TYPE_TO_NP_DTYPE[dtype]).str
-    if dtype in NP_DTYPE_SET:
-        return np.dtype(dtype).str
-    if TORCH_DTYPE_SET and dtype in TORCH_DTYPE_SET:
-        return np.dtype(TORCH_DTYPE_TO_NP_DTYPE[dtype]).str
-
-    raise ValueError(f"Cannot get typestr for dtype: {dtype}.")
 
 
 # define other constants
@@ -650,10 +597,3 @@ def resolve_shape(
     if layout not in LAYOUT_TO_SHAPE:
         raise ValueError(f"Invalid layout: {layout}.")
     return LAYOUT_TO_SHAPE[layout](batch_size, size[0], size[1], channels)
-
-
-def get_dim_index(layout: cvcuda.TensorLayout | str, dim: str) -> int | None:
-    if isinstance(layout, cvcuda.TensorLayout):
-        layout = str(layout)
-    idx = layout.find(dim)
-    return idx if idx >= 0 else None

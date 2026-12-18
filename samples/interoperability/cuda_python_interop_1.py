@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -33,7 +33,8 @@ def main():
     # 1. CUDA Python -> CV-CUDA
     # docs_tag: begin_cuda_python_to_cvcuda
     # Allocate host data and CUDA buffer
-    numpy_array = np.random.randn(10, 10).astype(np.float32)
+    rng = np.random.default_rng(0)
+    numpy_array = rng.standard_normal((10, 10)).astype(np.float32)
     cuda_buffer = CudaBuffer(shape=(10, 10), dtype=np.float32)
 
     # Copy host to GPU

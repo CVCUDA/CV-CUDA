@@ -27,6 +27,9 @@
         "advcvtcolor": {
             "category": "C"
         },
+        "alphacomposite": {
+            "category": "C"
+        },
         "autocontrast": {
             "category": "A"
         },
@@ -78,6 +81,12 @@
         "cvtcolor": {
             "category": "C"
         },
+        "debayer": {
+            "category": "B"
+        },
+        "elastic": {
+            "category": "A"
+        },
         "erase": {
             "category": "A"
         },
@@ -125,6 +134,9 @@
         "laplacian": {
             "category": "A"
         },
+        "lut": {
+            "category": "A"
+        },
         "medianblur": {
             "category": "A"
         },
@@ -155,8 +167,11 @@
         "pairwisematcher": {
             "category": "C"
         },
-        "pillowresize": {
+        "paste": {
             "category": "A"
+        },
+        "pillowresize": {
+            "category": "C"
         },
         "posterize": {
             "category": "A"

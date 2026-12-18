@@ -21,10 +21,12 @@
 #include <common/ValueTests.hpp>
 #include <cvcuda/OpInvert.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <vector>
 
 namespace test = nvcv::test;
@@ -831,6 +833,227 @@ TEST(OpInvert, double_vector_body_tails_and_padding)
     }
 }
 
+namespace {
+
+// Different source/destination row, plane and sample gaps catch descriptor reuse across layouts.
+constexpr int kInvertStridedBatch = 3;
+
+struct InvertStridedGeometry
+{
+    int     width;
+    int     height;
+    int64_t srcRow;
+    int64_t dstRow;
+    int64_t srcPlane;
+    int64_t dstPlane;
+    size_t  srcOffset;
+    size_t  dstOffset;
+};
+
+template<typename T>
+T InvertStridedGold(T value)
+{
+    if constexpr (std::is_floating_point_v<T>)
+        return T{1} - value;
+    else
+    {
+        const int64_t bound = std::numeric_limits<T>::max();
+        return static_cast<T>(std::min(bound, bound - static_cast<int64_t>(value)));
+    }
+}
+
+template<typename T>
+void FillInvertStridedReference(const std::array<InvertStridedGeometry, kInvertStridedBatch> &geometry, int planes,
+                                int channels, bool planar, std::vector<uint8_t> &input, std::vector<uint8_t> &expected)
+{
+    const std::array<T, 9> values = []
+    {
+        if constexpr (std::is_floating_point_v<T>)
+            return std::array<T, 9>{-4., -1., -0., 0., 0.125, 0.5, 1., 2., 4.};
+        else
+            return std::array<T, 9>{std::numeric_limits<T>::lowest(),
+                                    T{-2},
+                                    T{-1},
+                                    T{0},
+                                    T{1},
+                                    T{2},
+                                    static_cast<T>(std::numeric_limits<T>::max() / 2),
+                                    static_cast<T>(std::numeric_limits<T>::max() - 1),
+                                    std::numeric_limits<T>::max()};
+    }();
+    for (int n = 0; n < kInvertStridedBatch; ++n)
+    {
+        const auto &g         = geometry[n];
+        const int   rowValues = g.width * (planar ? 1 : channels);
+        for (int p = 0; p < planes; ++p)
+            for (int element = 0; element < g.height * rowValues; ++element)
+            {
+                const int y         = element / rowValues;
+                const int x         = element % rowValues;
+                const T   value     = values[(n + p + y + x) % values.size()];
+                const T   reference = InvertStridedGold(value);
+                std::memcpy(input.data() + g.srcOffset + p * g.srcPlane + y * g.srcRow + x * sizeof(T), &value,
+                            sizeof(T));
+                std::memcpy(expected.data() + g.dstOffset + p * g.dstPlane + y * g.dstRow + x * sizeof(T), &reference,
+                            sizeof(T));
+            }
+    }
+}
+
+nvcv::Image WrapInvertStridedImage(NVCVByte *base, const InvertStridedGeometry &g, nvcv::ImageFormat format,
+                                   bool output)
+{
+    nvcv::ImageDataStridedCuda::Buffer buffer{};
+    buffer.numPlanes = format.numPlanes();
+    for (int p = 0; p < buffer.numPlanes; ++p)
+    {
+        buffer.planes[p].width     = g.width;
+        buffer.planes[p].height    = g.height;
+        buffer.planes[p].rowStride = static_cast<int32_t>(output ? g.dstRow : g.srcRow);
+        buffer.planes[p].basePtr   = base + (output ? g.dstOffset + p * g.dstPlane : g.srcOffset + p * g.srcPlane);
+    }
+    return nvcv::ImageWrapData(nvcv::ImageDataStridedCuda{format, buffer});
+}
+
+template<typename T>
+nvcv::Tensor WrapInvertStridedTensor(NVCVByte                                                     *base,
+                                     const std::array<InvertStridedGeometry, kInvertStridedBatch> &geometry,
+                                     nvcv::ImageFormat format, bool output)
+{
+    const auto                         &g = geometry[0];
+    nvcv::TensorDataStridedCuda::Buffer buffer{};
+    buffer.basePtr    = base + (output ? g.dstOffset : g.srcOffset);
+    buffer.strides[0] = output ? geometry[1].dstOffset - g.dstOffset : geometry[1].srcOffset - g.srcOffset;
+    buffer.strides[1] = output ? g.dstPlane : g.srcPlane;
+    buffer.strides[2] = output ? g.dstRow : g.srcRow;
+    buffer.strides[3] = sizeof(T);
+    return nvcv::TensorWrapData(nvcv::TensorDataStridedCuda{
+        nvcv::TensorShape{{kInvertStridedBatch, format.numChannels(), g.height, g.width}, "NCHW"},
+        format.planeDataType(0).channelType(0), buffer
+    });
+}
+
+template<typename T>
+void RunInvertStridedReference(nvcv::ImageFormat format, bool varShape)
+{
+    const int                                              channels = format.numChannels();
+    const int                                              planes   = format.numPlanes();
+    const bool                                             planar   = planes > 1;
+    std::array<InvertStridedGeometry, kInvertStridedBatch> geometry{};
+    size_t                                                 srcBytes = 0;
+    size_t                                                 dstBytes = 0;
+    for (int n = 0; n < kInvertStridedBatch; ++n)
+    {
+        auto &g               = geometry[n];
+        g.width               = varShape ? std::array<int, kInvertStridedBatch>{256, 257, 131}[n] : 257;
+        g.height              = varShape ? 3 + n : 5;
+        const int64_t payload = g.width * (planar ? 1 : channels) * sizeof(T);
+        g.srcRow              = payload + 4 * sizeof(T);
+        g.dstRow              = payload + 7 * sizeof(T);
+        g.srcPlane            = g.srcRow * g.height + 9 * sizeof(T);
+        g.dstPlane            = g.dstRow * g.height + 13 * sizeof(T);
+        g.srcOffset           = srcBytes + sizeof(T);
+        g.dstOffset           = dstBytes + 2 * sizeof(T);
+        srcBytes += g.srcPlane * planes + 5 * sizeof(T);
+        dstBytes += g.dstPlane * planes + 8 * sizeof(T);
+    }
+    std::vector<uint8_t> input(srcBytes, 0x53);
+    std::vector<uint8_t> expected(dstBytes, 0xA5);
+    FillInvertStridedReference<T>(geometry, planes, channels, planar, input, expected);
+    NVCVByte *srcPtr = nullptr;
+    NVCVByte *dstPtr = nullptr;
+    ASSERT_EQ(cudaSuccess, cudaMalloc(&srcPtr, srcBytes));
+    std::unique_ptr<NVCVByte, decltype(&cudaFree)> srcOwner(srcPtr, &cudaFree);
+    ASSERT_EQ(cudaSuccess, cudaMalloc(&dstPtr, dstBytes));
+    std::unique_ptr<NVCVByte, decltype(&cudaFree)> dstOwner(dstPtr, &cudaFree);
+    ASSERT_EQ(cudaSuccess, cudaMemcpy(srcPtr, input.data(), srcBytes, cudaMemcpyHostToDevice));
+    ASSERT_EQ(cudaSuccess, cudaMemset(dstPtr, 0xA5, dstBytes));
+    if (varShape)
+    {
+        nvcv::ImageBatchVarShape src(kInvertStridedBatch);
+        nvcv::ImageBatchVarShape dst(kInvertStridedBatch);
+        for (const auto &g : geometry)
+        {
+            src.pushBack(WrapInvertStridedImage(srcPtr, g, format, false));
+            dst.pushBack(WrapInvertStridedImage(dstPtr, g, format, true));
+        }
+        ASSERT_NO_THROW(invoke(nullptr, src, dst));
+        ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(nullptr));
+    }
+    else
+    {
+        auto src = WrapInvertStridedTensor<T>(srcPtr, geometry, format, false);
+        auto dst = WrapInvertStridedTensor<T>(dstPtr, geometry, format, true);
+        ASSERT_NO_THROW(invoke(nullptr, src, dst));
+        ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(nullptr));
+    }
+    std::vector<uint8_t> actual(dstBytes);
+    std::vector<uint8_t> unchanged(srcBytes);
+    ASSERT_EQ(cudaSuccess, cudaMemcpy(actual.data(), dstPtr, dstBytes, cudaMemcpyDeviceToHost));
+    ASSERT_EQ(cudaSuccess, cudaMemcpy(unchanged.data(), srcPtr, srcBytes, cudaMemcpyDeviceToHost));
+    EXPECT_EQ(expected, actual);
+    EXPECT_EQ(input, unchanged);
+}
+
+} // namespace
+
+TEST(OpInvert, tensor_planar_s16_reference_strides)
+{
+    RunInvertStridedReference<int16_t>(
+        nvcv::ImageFormat{NVCV_DETAIL_MAKE_COLOR_FMT3(RGB, UNDEFINED, PL, SIGNED, XYZ0, ASSOCIATED, X16, X16, X16)},
+        false);
+}
+
+TEST(OpInvert, tensor_planar_s32_reference_strides)
+{
+    RunInvertStridedReference<int32_t>(
+        nvcv::ImageFormat{NVCV_DETAIL_MAKE_COLOR_FMT3(RGB, UNDEFINED, PL, SIGNED, XYZ0, ASSOCIATED, X32, X32, X32)},
+        false);
+}
+
+TEST(OpInvert, tensor_planar_f64_reference_strides)
+{
+    RunInvertStridedReference<double>(
+        nvcv::ImageFormat{NVCV_DETAIL_MAKE_COLOR_FMT3(RGB, UNDEFINED, PL, FLOAT, XYZ0, ASSOCIATED, X64, X64, X64)},
+        false);
+}
+
+TEST(OpInvert, varshape_planar_s16_reference_strides)
+{
+    RunInvertStridedReference<int16_t>(
+        nvcv::ImageFormat{NVCV_DETAIL_MAKE_COLOR_FMT3(RGB, UNDEFINED, PL, SIGNED, XYZ0, ASSOCIATED, X16, X16, X16)},
+        true);
+}
+
+TEST(OpInvert, varshape_planar_s32_reference_strides)
+{
+    RunInvertStridedReference<int32_t>(
+        nvcv::ImageFormat{NVCV_DETAIL_MAKE_COLOR_FMT3(RGB, UNDEFINED, PL, SIGNED, XYZ0, ASSOCIATED, X32, X32, X32)},
+        true);
+}
+
+TEST(OpInvert, varshape_planar_f64_reference_strides)
+{
+    RunInvertStridedReference<double>(
+        nvcv::ImageFormat{NVCV_DETAIL_MAKE_COLOR_FMT3(RGB, UNDEFINED, PL, FLOAT, XYZ0, ASSOCIATED, X64, X64, X64)},
+        true);
+}
+
+TEST(OpInvert, varshape_s16_reference_strides)
+{
+    RunInvertStridedReference<int16_t>(nvcv::FMT_S16, true);
+}
+
+TEST(OpInvert, varshape_s32_reference_strides)
+{
+    RunInvertStridedReference<int32_t>(nvcv::FMT_S32, true);
+}
+
+TEST(OpInvert, varshape_f64_reference_strides)
+{
+    RunInvertStridedReference<double>(nvcv::FMT_F64, true);
+}
+
 TEST(OpInvert, dense_u8_tensor_tail_correct_output)
 {
     // A 15-byte packed row declines the element-stream carrier while the 45-byte tensor remains
@@ -1473,4 +1696,24 @@ TEST(OpInvert_Negative, varshape_u16_height_exceeds_grid_y_limit)
 TEST(OpInvert_Negative, create_null_handle)
 {
     EXPECT_EQ(NVCV_ERROR_INVALID_ARGUMENT, cvcudaInvertCreate(nullptr));
+}
+
+TEST(OpInvert, u8_small_medium_batches_match_gold)
+{
+    for (auto format : {nvcv::FMT_U8, nvcv::FMT_RGB8, nvcv::FMT_RGBA8, nvcv::FMT_RGB8p, nvcv::FMT_RGBA8p})
+    {
+        for (int batch : {1, 8, 32})
+        {
+            ew::RunTensorCorrect<uint8_t>(224, 224, batch, format, goldFor(uint8_t{}), invoke);
+        }
+    }
+}
+
+TEST(OpInvert, u8_medium_pitched_rows_match_gold)
+{
+    for (auto format : {nvcv::FMT_U8, nvcv::FMT_RGB8, nvcv::FMT_RGBA8, nvcv::FMT_RGB8p, nvcv::FMT_RGBA8p})
+    {
+        RunPaddedTensor<uint8_t>(format, 1025, 257, 2, 3);
+        RunPaddedTensor<uint8_t>(format, 1025, 257, 2, 5);
+    }
 }

@@ -494,20 +494,23 @@ __global__ void ContrastMeanF32VarShape(SrcWrapper src, int numPlanes, int3 rgbI
     laneSums[static_cast<size_t>(z) * BLOCK + lane] = local;
 }
 
-template<int BLOCK>
-__global__ void FinalizeMeanF32Tensor(const float *laneSums, int64_t count, float *means)
+template<int BLOCK, class First, class Second>
+__global__ void FinalizeMeanF32(First first, Second second, float *means)
 {
-    const int   z     = blockIdx.z;
+    const int    z = blockIdx.z;
+    const float *laneSums;
+    int64_t      count;
+    if constexpr (std::is_pointer_v<First>)
+    {
+        laneSums = first;
+        count    = second;
+    }
+    else
+    {
+        laneSums = second;
+        count    = static_cast<int64_t>(first.width(z)) * first.height(z);
+    }
     const float local = laneSums[static_cast<size_t>(z) * BLOCK + threadIdx.x];
-    WriteMean<BLOCK>(local, count, means);
-}
-
-template<int BLOCK, class SrcWrapper>
-__global__ void FinalizeMeanF32VarShape(SrcWrapper src, const float *laneSums, float *means)
-{
-    const int     z     = blockIdx.z;
-    const float   local = laneSums[static_cast<size_t>(z) * BLOCK + threadIdx.x];
-    const int64_t count = static_cast<int64_t>(src.width(z)) * src.height(z);
     WriteMean<BLOCK>(local, count, means);
 }
 
@@ -667,30 +670,37 @@ __global__ void ContrastMeanU8VarShape(SrcWrapper src, int numPlanes, int3 rgbIn
     partials[partial]    = local;
 }
 
-template<int BLOCK>
-__global__ void FinalizeMeanU8Tensor(const uint32_t *partials, int numPartials, int64_t count, float *means)
+template<int BLOCK, class First, class Second, class Third>
+__global__ void FinalizeMeanU8(First first, Second second, Third third, float *means)
 {
-    const int z = blockIdx.z;
-    uint32_t  local{};
+    const int       z = blockIdx.z;
+    const uint32_t *partials;
+    int             numPartials;
+    if constexpr (std::is_pointer_v<First>)
+    {
+        partials    = first;
+        numPartials = second;
+    }
+    else
+    {
+        partials    = second;
+        numPartials = third;
+    }
+    uint32_t local{};
     for (int p = 0; p < numPartials; ++p)
     {
         const size_t offset = (static_cast<size_t>(z) * numPartials + p) * BLOCK + threadIdx.x;
         local += partials[offset];
     }
-    WriteMean<BLOCK>(static_cast<float>(local), count, means);
-}
-
-template<int BLOCK, class SrcWrapper>
-__global__ void FinalizeMeanU8VarShape(SrcWrapper src, const uint32_t *partials, int numPartials, float *means)
-{
-    const int z = blockIdx.z;
-    uint32_t  local{};
-    for (int p = 0; p < numPartials; ++p)
+    int64_t count;
+    if constexpr (std::is_pointer_v<First>)
     {
-        const size_t offset = (static_cast<size_t>(z) * numPartials + p) * BLOCK + threadIdx.x;
-        local += partials[offset];
+        count = third;
     }
-    const int64_t count = static_cast<int64_t>(src.width(z)) * src.height(z);
+    else
+    {
+        count = static_cast<int64_t>(first.width(z)) * first.height(z);
+    }
     WriteMean<BLOCK>(static_cast<float>(local), count, means);
 }
 
@@ -798,59 +808,38 @@ inline bool TryRunApplyStream(cudaStream_t stream, const nvcv::TensorDataStrided
                                                                    ContrastStreamParam{factor, means, truncate});
 }
 
-template<bool IsPlanar, class SrcWrapper, class DstWrapper>
-__global__ void ApplyTensor(SrcWrapper src, DstWrapper dst, int2 size, int numPlanes, float factor, const float *means,
-                            bool truncate)
+struct ContrastApplyParams
 {
-    using SrcT                       = std::remove_const_t<typename SrcWrapper::ValueType>;
-    using DstT                       = typename DstWrapper::ValueType;
-    static constexpr int numChannels = cuda::NumElements<SrcT>;
-    static_assert(numChannels == cuda::NumElements<DstT>);
-    static_assert(!IsPlanar || numChannels == 1);
+    int2         size;
+    int          numPlanes;
+    float        factor;
+    const float *means;
+    bool         truncate;
+};
 
-    const int x0 = blockIdx.x * blockDim.x * kApplyXSteps + threadIdx.x;
-    const int y  = blockIdx.y * blockDim.y + threadIdx.y;
-    const int z  = blockIdx.z;
-    if (y >= size.y)
-    {
-        return;
-    }
-
-    const float mean = means[z];
-    if constexpr (!IsPlanar)
-    {
-#pragma unroll
-        for (int i = 0; i < kApplyXSteps; ++i)
-        {
-            const int x = x0 + i * blockDim.x;
-            if (x < size.x)
-            {
-                const int3 coord{x, y, z};
-                dst[coord] = AdjustContrastPixel<DstT>(src[coord], factor, mean, truncate);
-            }
-        }
-    }
-    else
-    {
-        for (int p = 0; p < numPlanes; ++p)
-        {
-#pragma unroll
-            for (int i = 0; i < kApplyXSteps; ++i)
-            {
-                const int x = x0 + i * blockDim.x;
-                if (x < size.x)
-                {
-                    const int4 coord{x, y, p, z};
-                    dst[coord] = AdjustContrastPixel<DstT>(src[coord], factor, mean, truncate);
-                }
-            }
-        }
-    }
+template<class DstWrapper>
+inline __device__ ContrastApplyParams MakeContrastApplyParams(DstWrapper, int2 size, int numPlanes, float factor,
+                                                              const float *means, bool truncate)
+{
+    return {size, numPlanes, factor, means, truncate};
 }
 
-template<bool IsPlanar, class SrcWrapper, class DstWrapper>
-__global__ void ApplyVarShape(SrcWrapper src, DstWrapper dst, int numPlanes, float factor, const float *means,
-                              bool truncate)
+template<class DstWrapper>
+inline __device__ ContrastApplyParams MakeContrastApplyParams(DstWrapper dst, int numPlanes, float factor,
+                                                              const float *means, bool truncate)
+{
+    const int z = blockIdx.z;
+    return {
+        {dst.width(z), dst.height(z)},
+        numPlanes,
+        factor,
+        means,
+        truncate
+    };
+}
+
+template<bool IsPlanar, class SrcWrapper, class DstWrapper, class... Args>
+__global__ void ApplyContrast(SrcWrapper src, DstWrapper dst, Args... args)
 {
     using SrcT                       = std::remove_const_t<typename SrcWrapper::ValueType>;
     using DstT                       = typename DstWrapper::ValueType;
@@ -858,17 +847,18 @@ __global__ void ApplyVarShape(SrcWrapper src, DstWrapper dst, int numPlanes, flo
     static_assert(numChannels == cuda::NumElements<DstT>);
     static_assert(!IsPlanar || numChannels == 1);
 
-    const int z      = blockIdx.z;
-    const int width  = dst.width(z);
-    const int height = dst.height(z);
-    const int x0     = blockIdx.x * blockDim.x * kApplyXSteps + threadIdx.x;
-    const int y      = blockIdx.y * blockDim.y + threadIdx.y;
+    const int                 z      = blockIdx.z;
+    const ContrastApplyParams params = MakeContrastApplyParams(dst, args...);
+    const int                 width  = params.size.x;
+    const int                 height = params.size.y;
+    const int                 x0     = blockIdx.x * blockDim.x * kApplyXSteps + threadIdx.x;
+    const int                 y      = blockIdx.y * blockDim.y + threadIdx.y;
     if (y >= height)
     {
         return;
     }
 
-    const float mean = means[z];
+    const float mean = params.means[z];
     if constexpr (!IsPlanar)
     {
 #pragma unroll
@@ -878,13 +868,13 @@ __global__ void ApplyVarShape(SrcWrapper src, DstWrapper dst, int numPlanes, flo
             if (x < width)
             {
                 const int3 coord{x, y, z};
-                dst[coord] = AdjustContrastPixel<DstT>(src[coord], factor, mean, truncate);
+                dst[coord] = AdjustContrastPixel<DstT>(src[coord], params.factor, mean, params.truncate);
             }
         }
     }
     else
     {
-        for (int p = 0; p < numPlanes; ++p)
+        for (int p = 0; p < params.numPlanes; ++p)
         {
 #pragma unroll
             for (int i = 0; i < kApplyXSteps; ++i)
@@ -893,7 +883,7 @@ __global__ void ApplyVarShape(SrcWrapper src, DstWrapper dst, int numPlanes, flo
                 if (x < width)
                 {
                     const int4 coord{x, y, p, z};
-                    dst[coord] = AdjustContrastPixel<DstT>(src[coord], factor, mean, truncate);
+                    dst[coord] = AdjustContrastPixel<DstT>(src[coord], params.factor, mean, params.truncate);
                 }
             }
         }
@@ -1158,8 +1148,9 @@ inline void RunTensor(cudaStream_t stream, Workspace &ws, const nvcv::TensorData
             {
                 ContrastMeanU8Tensor<kMeanBlock, IsPlanar><<<reduceGrid.launch, kMeanBlock, 0, stream>>>(
                     src, meanFlat, size, 1, rgbIndices, reduction.partials);
-                FinalizeMeanU8Tensor<kMeanBlock><<<meanGrid, kMeanBlock, 0, stream>>>(
-                    reduction.partials, reduction.numPartials, pixels, reduction.means);
+                FinalizeMeanU8<kMeanBlock><<<meanGrid, kMeanBlock, 0, stream>>>(
+                    static_cast<const uint32_t *>(reduction.partials), static_cast<int>(reduction.numPartials), pixels,
+                    reduction.means);
             }
             else
             {
@@ -1178,8 +1169,8 @@ inline void RunTensor(cudaStream_t stream, Workspace &ws, const nvcv::TensorData
                     auto *laneSums = reinterpret_cast<float *>(reduction.partials);
                     ContrastMeanF32Tensor<kMeanBlock, IsPlanar><<<reduceGrid.launch, kF32MeanThreads, 0, stream>>>(
                         src, meanFlat, size, 1, rgbIndices, laneSums);
-                    FinalizeMeanF32Tensor<kMeanBlock>
-                        <<<meanGrid, kMeanBlock, 0, stream>>>(laneSums, pixels, reduction.means);
+                    FinalizeMeanF32<kMeanBlock><<<meanGrid, kMeanBlock, 0, stream>>>(
+                        static_cast<const float *>(laneSums), pixels, reduction.means);
                 }
                 else
                 {
@@ -1198,7 +1189,7 @@ inline void RunTensor(cudaStream_t stream, Workspace &ws, const nvcv::TensorData
         {
             return;
         }
-        ApplyTensor<IsPlanar><<<applyGrid, block, 0, stream>>>(src, dst, size, 1, factor, reduction.means, truncate);
+        ApplyContrast<IsPlanar><<<applyGrid, block, 0, stream>>>(src, dst, size, 1, factor, reduction.means, truncate);
     }
     else
     {
@@ -1214,8 +1205,9 @@ inline void RunTensor(cudaStream_t stream, Workspace &ws, const nvcv::TensorData
             {
                 ContrastMeanU8Tensor<kMeanBlock, IsPlanar><<<reduceGrid.launch, kMeanBlock, 0, stream>>>(
                     src, meanFlat, size, numPlanes, rgbIndices, reduction.partials);
-                FinalizeMeanU8Tensor<kMeanBlock><<<meanGrid, kMeanBlock, 0, stream>>>(
-                    reduction.partials, reduction.numPartials, pixels, reduction.means);
+                FinalizeMeanU8<kMeanBlock><<<meanGrid, kMeanBlock, 0, stream>>>(
+                    static_cast<const uint32_t *>(reduction.partials), static_cast<int>(reduction.numPartials), pixels,
+                    reduction.means);
             }
             else
             {
@@ -1234,8 +1226,8 @@ inline void RunTensor(cudaStream_t stream, Workspace &ws, const nvcv::TensorData
                     auto *laneSums = reinterpret_cast<float *>(reduction.partials);
                     ContrastMeanF32Tensor<kMeanBlock, IsPlanar><<<reduceGrid.launch, kF32MeanThreads, 0, stream>>>(
                         src, meanFlat, size, numPlanes, rgbIndices, laneSums);
-                    FinalizeMeanF32Tensor<kMeanBlock>
-                        <<<meanGrid, kMeanBlock, 0, stream>>>(laneSums, pixels, reduction.means);
+                    FinalizeMeanF32<kMeanBlock><<<meanGrid, kMeanBlock, 0, stream>>>(
+                        static_cast<const float *>(laneSums), pixels, reduction.means);
                 }
                 else
                 {
@@ -1254,7 +1246,7 @@ inline void RunTensor(cudaStream_t stream, Workspace &ws, const nvcv::TensorData
         {
             return;
         }
-        ApplyTensor<IsPlanar>
+        ApplyContrast<IsPlanar>
             <<<applyGrid, block, 0, stream>>>(src, dst, size, numPlanes, factor, reduction.means, truncate);
     }
     NVCV_CHECK_THROW(cudaGetLastError());
@@ -1294,8 +1286,9 @@ inline void RunVarShapeBatch(cudaStream_t stream, Workspace &ws, const nvcv::Ima
         {
             ContrastMeanU8VarShape<kMeanBlock, IsPlanar>
                 <<<reduceGrid.launch, kMeanBlock, 0, stream>>>(src, numPlanes, rgbIndices, reduction.partials);
-            FinalizeMeanU8VarShape<kMeanBlock>
-                <<<meanGrid, kMeanBlock, 0, stream>>>(src, reduction.partials, reduction.numPartials, reduction.means);
+            FinalizeMeanU8<kMeanBlock>
+                <<<meanGrid, kMeanBlock, 0, stream>>>(src, static_cast<const uint32_t *>(reduction.partials),
+                                                      static_cast<int>(reduction.numPartials), reduction.means);
         }
         else
         {
@@ -1314,8 +1307,8 @@ inline void RunVarShapeBatch(cudaStream_t stream, Workspace &ws, const nvcv::Ima
                 auto *laneSums = reinterpret_cast<float *>(reduction.partials);
                 ContrastMeanF32VarShape<kMeanBlock, IsPlanar>
                     <<<reduceGrid.launch, kF32MeanThreads, 0, stream>>>(src, numPlanes, rgbIndices, laneSums);
-                FinalizeMeanF32VarShape<kMeanBlock>
-                    <<<meanGrid, kMeanBlock, 0, stream>>>(src, laneSums, reduction.means);
+                FinalizeMeanF32<kMeanBlock>
+                    <<<meanGrid, kMeanBlock, 0, stream>>>(src, static_cast<const float *>(laneSums), reduction.means);
             }
             else
             {
@@ -1329,7 +1322,7 @@ inline void RunVarShapeBatch(cudaStream_t stream, Workspace &ws, const nvcv::Ima
                 <<<meanGrid, kMeanBlock, 0, stream>>>(src, numPlanes, rgbIndices, reduction.means);
         }
     }
-    ApplyVarShape<IsPlanar><<<applyGrid, block, 0, stream>>>(src, dst, numPlanes, factor, reduction.means, truncate);
+    ApplyContrast<IsPlanar><<<applyGrid, block, 0, stream>>>(src, dst, numPlanes, factor, reduction.means, truncate);
     NVCV_CHECK_THROW(cudaGetLastError());
     releaseGuard.finish();
 }

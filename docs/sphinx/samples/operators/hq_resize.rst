@@ -86,7 +86,7 @@ HQ Resize Operator Call
 .. literalinclude:: ../../../../samples/operators/hq_resize.py
    :language: python
    :start-after: docs_tag: begin_hq_resize
-   :end-before: docs_tag: end_hq_resize
+   :end-before: End of the hq resize sample.
    :dedent:
 
 Key points:

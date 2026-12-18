@@ -41,6 +41,21 @@ except ImportError:
     import numpy as cp
 
 
+def _inpaint_varshape_mask(batch_count, height, width, device_id):
+    with cp.cuda.Device(device_id):
+        mask = cvcuda.ImageBatchVarShape(batch_count)
+        for _ in range(batch_count):
+            # Uniform image sizes (the var-shape benches run with zero size variation).
+            img_h, img_w = height, width
+
+            mask_data = cp.zeros((img_h, img_w), dtype=cp.uint8)
+            mask_data[:, 1::2] = 1
+
+            img = cvcuda.as_image(mask_data, cvcuda.Format.U8)
+            mask.pushback(img)
+    return mask
+
+
 def inpaint(state):
     """Inpaint operator benchmark matching C++ BenchInpaint.cpp"""
 
@@ -134,45 +149,32 @@ def inpaint(state):
             )
 
         return run
-    else:  # ImageBatchVarShape mode
-        if is_planar and dtype_str == "uchar4":
-            state.skip(
-                "uchar4 planar var-shape Inpaint benchmark is unsupported by the Python image API"
-            )
-            return None
-
-        img_format = get_format_from_dtype(dtype_str, num_channels, planar=is_planar)
-
-        if num_channels == 1:
-            img_shape = (N, H, W)
-        else:
-            img_shape = (N, H, W, num_channels)
-
-        src = create_image_batch_varshape(
-            img_shape, 0, img_format, dtype, device_id, fill_mode="lcg"
+    if is_planar and dtype_str == "uchar4":
+        state.skip(
+            "uchar4 planar var-shape Inpaint benchmark is unsupported by the Python image API"
         )
-        dst = create_image_batch_varshape(
-            img_shape, 0, img_format, dtype, device_id, fill_mode=0
-        )
+        return None
 
-        with cp.cuda.Device(device_id):
-            mask = cvcuda.ImageBatchVarShape(N)
-            for i in range(N):
-                # Uniform image sizes (the var-shape benches run with zero size variation).
-                img_h, img_w = H, W
+    img_format = get_format_from_dtype(dtype_str, num_channels, planar=is_planar)
 
-                mask_data = cp.zeros((img_h, img_w), dtype=cp.uint8)
-                mask_data[:, 1::2] = 1
+    if num_channels == 1:
+        img_shape = (N, H, W)
+    else:
+        img_shape = (N, H, W, num_channels)
 
-                img = cvcuda.as_image(mask_data, cvcuda.Format.U8)
-                mask.pushback(img)
+    src = create_image_batch_varshape(
+        img_shape, 0, img_format, dtype, device_id, fill_mode="lcg"
+    )
+    dst = create_image_batch_varshape(
+        img_shape, 0, img_format, dtype, device_id, fill_mode=0
+    )
 
-        def run(launch):
-            cvcuda.inpaint_into(
-                dst, src, mask, inpaint_radius, stream=get_stream(launch)
-            )
+    mask = _inpaint_varshape_mask(N, H, W, device_id)
 
-        return run
+    def run(launch):
+        cvcuda.inpaint_into(dst, src, mask, inpaint_radius, stream=get_stream(launch))
+
+    return run
 
 
 if __name__ == "__main__":

@@ -103,14 +103,14 @@ TYPED_TEST(GetIndexWithBorderTests, correct_index)
 
 // Shortcuts to easy write each test case
 
-constexpr auto U8      = NVCV_IMAGE_FORMAT_U8;
-constexpr auto S16     = NVCV_IMAGE_FORMAT_S16;
-constexpr auto _2S16   = NVCV_IMAGE_FORMAT_2S16;
-constexpr auto F32     = NVCV_IMAGE_FORMAT_F32;
-constexpr auto RGB8    = NVCV_IMAGE_FORMAT_RGB8;
-constexpr auto RGBA8   = NVCV_IMAGE_FORMAT_RGBA8;
-constexpr auto RGBf32  = NVCV_IMAGE_FORMAT_RGBf32;
-constexpr auto RGBAf32 = NVCV_IMAGE_FORMAT_RGBAf32;
+[[maybe_unused]] constexpr auto U8      = NVCV_IMAGE_FORMAT_U8;
+constexpr auto                  S16     = NVCV_IMAGE_FORMAT_S16;
+constexpr auto                  _2S16   = NVCV_IMAGE_FORMAT_2S16;
+[[maybe_unused]] constexpr auto F32     = NVCV_IMAGE_FORMAT_F32;
+constexpr auto                  RGB8    = NVCV_IMAGE_FORMAT_RGB8;
+constexpr auto                  RGBA8   = NVCV_IMAGE_FORMAT_RGBA8;
+constexpr auto                  RGBf32  = NVCV_IMAGE_FORMAT_RGBf32;
+constexpr auto                  RGBAf32 = NVCV_IMAGE_FORMAT_RGBAf32;
 
 #define NVCV_TEST_ROW(WIDTH, HEIGHT, BATCHES, BORDERSIZE, FORMAT, VALUETYPE, BORDERTYPE)                     \
     ttype::Types<ttype::Value<WIDTH>, ttype::Value<HEIGHT>, ttype::Value<BATCHES>, ttype::Value<BORDERSIZE>, \
@@ -182,7 +182,7 @@ TYPED_TEST(BorderWrapNHWTest, correct_fill)
 
     std::vector<uint8_t> srcVec(srcSizeBytes);
 
-    std::default_random_engine             randEng{0};
+    std::default_random_engine             randEng{0}; // NOSONAR: test data only.
     std::uniform_int_distribution<uint8_t> srcRand{0u, 255u};
     std::ranges::generate(srcVec, [&srcRand, &randEng]() { return srcRand(randEng); });
 

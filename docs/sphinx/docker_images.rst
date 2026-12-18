@@ -46,22 +46,22 @@ Manylinux-based images with CUDA toolkit for building CV-CUDA packages compatibl
      - GCC Version
      - CUDA Version
      - Purpose
-   * - builder_cu12.2.0_gcc10
+   * - builder_cu12.2.2_gcc10
      - 10
-     - 12.2.0
+     - 12.2.2
      - CUDA 12.2 builds (multi-arch)
-   * - builder_cu12.5.0_gcc10
+   * - builder_cu12.5.1_gcc10
      - 10
-     - 12.5.0
+     - 12.5.1
      - CUDA 12.5 builds (multi-arch)
    * - builder_cu13.0.1_gcc10
      - 10
      - 13.0.1
      - CUDA 13.0 builds (multi-arch)
-   * - builder_cu13.3.0_gcc10
+   * - builder_cu13.4.1_gcc10
      - 10
-     - 13.3.0
-     - CUDA 13.3 builds (multi-arch)
+     - 13.4.1
+     - CUDA 13.4 builds (multi-arch)
 
 **Build Dependencies Hierarchy:**
 
@@ -89,12 +89,75 @@ Manylinux-based images with CUDA toolkit for building CV-CUDA packages compatibl
 
 **Builder Image Features:**
 
-- CMake 3.24.3
+- CMake 3.24.4
 - Python 3.10-3.14 from ManyLinux
-- Documentation tools (Sphinx 7.4.7/8.1.3, sphinx_rtd_theme, breathe)
-- Development tools (patchelf 0.17.2, setuptools, wheel, clang 14.0)
+- Documentation tools (Sphinx 8.1.3, sphinx_rtd_theme, breathe)
+- Development tools (patchelf 0.19.1.0, setuptools, wheel)
+- Clang 14.0.0 host compiler (pinned official LLVM 14.0.0 prebuilt, SHA256-verified) for
+  NVCC; compatible with every CUDA toolkit in the matrix (12.2, 12.5, 13.0.1, 13.4)
+- GCC 10 (gcc-toolset-10) retained as an alternate host compiler. The plain
+  ``clang``/``clang++``/``clang-14``/``clang++-14`` on PATH are wrappers that pin
+  ``--gcc-toolchain`` to gcc-toolset-10, so Clang deterministically uses gcc-toolset-10's
+  headers, crt and libstdc++ (the GCC 10 compatibility this manylinux builder retains)
+  regardless of PATH ordering
 - Full CUDA toolkit
 - git-lfs for large files
+
+The manylinux builder images ship **both** GCC 10 and Clang 14.0.0, so a single image can
+produce GCC or Clang host-compiled builds. Override the host compiler with both ``CC`` and
+``CXX`` (e.g. ``CC=gcc CXX=g++`` or ``CC=clang-14 CXX=clang++-14``); with no override,
+``build.sh`` defaults to the unversioned ``clang``/``clang++`` wrappers. Clang is pinned to
+14.0.0 — a commonly-supported version, compatible with every toolkit in the matrix (CUDA
+12.2 supports host Clang up to 15). The AlmaLinux 8 ``llvm-toolset`` module is not used
+because it only provides Clang 17, which exceeds that ceiling. The Ubuntu development
+images instead use their native Clang (14 on 22.04, 18 on 26.04).
+
+Host Compiler Policy
+^^^^^^^^^^^^^^^^^^^^
+
+CV-CUDA project builds default to the **Clang** host compiler. ``build.sh``
+forwards ``CC``/``CXX`` to CMake only when they are explicitly set, so with no
+override CMake's ``cmake/HostCompilerPolicy.cmake`` selects the unversioned
+``clang``/``clang++`` pair on PATH — the gcc-toolset-10-pinning wrappers in the
+manylinux builders, the native ``clang-14``/``clang-18`` symlinks in the Ubuntu
+devel images. CI Clang legs set ``CC`` and ``CXX`` explicitly per image:
+``CC=clang-14 CXX=clang++-14`` for manylinux and Ubuntu 22.04 legs,
+``CC=clang-18 CXX=clang++-18`` for Ubuntu 26.04 legs. The retained nightly
+GCC compile probes set ``CC=gcc-10 CXX=g++-10`` explicitly, so the GCC
+coverage path is preserved and is unaffected by the Clang default.
+
+The **dependency bootstrap** compiled while building the images (zlib, dlpack,
+googletest, nvbench) uses **GCC** for toolchain creation — ``gcc-toolset-10``
+(GCC 10) in the manylinux builders and the system GCC in the Ubuntu devel
+images (nvbench pins ``CMAKE_CUDA_HOST_COMPILER=/usr/bin/c++``). This is a
+build-time-only choice: the builder recipe's ``ARG CC=gcc``/``CXX=g++`` is not
+persisted as an image ``ENV``, so it does not set the runtime project default.
+GNU headers and libstdc++ ABI are preserved (the clang-14 wrappers pin
+gcc-toolset-10), and GCC is not removed from any image.
+
+Jetson (edge) builds
+^^^^^^^^^^^^^^^^^^^^
+
+The Jetson on-device edge build (``edge-build-concord-rel36``) is **not** a
+CV-CUDA Docker image: it runs natively on the Jetson board under the L4T image
+selected by the CI executor. There is no in-repo ``Dockerfile.tegra`` and
+``build_dockers.sh`` builds no Jetson image; ``TEGRA_VERSION`` there is reserved
+and currently unused. Ordinary CI Jetson legs compile with **Clang** and the
+nightly pipeline retains an explicit **gcc-11** Jetson leg; the on-device
+compiler is selected by the CI catalog, so the L4T image must provide whichever
+toolchain a leg selects — this is outside the ``docker/`` recipes. Any future
+cloud-built Jetson bundle must use Clang, per the CI catalog contract.
+
+Rebuilding the Clang-enabled images
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+The Clang-enabled manylinux/Ubuntu images publish **new** versioned tags:
+``VERSION`` in ``build_dockers.sh`` is bumped past the last GCC-only generation
+(gated by ``ci/tests/test_docker_clang.py``), and publication defaults to the
+versioned tag only so existing rolling tags are never overwritten. Bump
+``VERSION`` and re-run ``build_dockers.sh`` to publish a new Clang-enabled
+generation; set ``PUBLISH_UNVERSIONED=1`` to also refresh the rolling
+unversioned tag.
 
 Development Images
 ------------------
@@ -113,39 +176,39 @@ Base: `NVIDIA CUDA images <https://hub.docker.com/r/nvidia/cuda/tags>`_ (nvidia/
      - NumPy
      - PyTorch
      - Python
-   * - devel_u26.04_cu13.3.0_num2
+   * - devel_u26.04_cu13.4.1_num2
      - ubuntu26.04
-     - 13.3.0
+     - 13.4.1
      - 2.x
-     - 2.11.0
+     - 2.14.0
      - 3.14
-   * - devel_u22.04_cu12.5.0_num1
+   * - devel_u22.04_cu12.5.1_num1
      - ubuntu22.04
-     - 12.5.0
+     - 12.5.1
      - 1.26.4
-     - 2.9.1
+     - 2.14.0
      - 3.10
-   * - devel_u22.04_py310-314_cu12.5.0_num2
+   * - devel_u22.04_py310-314_cu12.5.1_num2
      - ubuntu22.04
-     - 12.5.0
+     - 12.5.1
      - 2.x
-     - 2.9.1
+     - 2.14.0
      - 3.10-3.14
-   * - devel_u26.04_py310-314_cu13.3.0_num2
+   * - devel_u26.04_py310-314_cu13.4.1_num2
      - ubuntu26.04
-     - 13.3.0
+     - 13.4.1
      - 2.x
-     - 2.11.0
+     - 2.14.0
      - 3.10-3.14
 
 The NumPy 1 image uses CuPy 13.6.0, the newest release compatible with NumPy
-1.26. The NumPy 2 images use CuPy 14.0.1.
+1.26. The NumPy 2 images use CuPy 14.2.0.
 
 **Key Features:**
 
 - Multiple GCC versions (10-13 on Ubuntu 22.04, 11-15 on Ubuntu 26.04)
 - Multiple Clang versions (11 and 14 on Ubuntu 22.04, 18 on Ubuntu 26.04)
-- CMake 3.24.3, ninja-build, ccache
+- CMake 3.31.12, ninja-build, ccache
 - Testing frameworks (Google Test/Mock, pytest)
 - ML frameworks (PyTorch, NumPy with version-specific wheels)
 - Documentation tools (Doxygen, Sphinx)
@@ -247,7 +310,7 @@ Running a  development image, mounting source code for development:
 
     docker run -it --gpus all \
       -v /path/to/cvcuda:/workspace \
-      devel_u22.04_cu12.5.0_num1:v9
+      devel_u22.04_cu12.5.1_num1:v19
 
 
 Using a builder image for creating manylinux-compatible wheels:
@@ -256,7 +319,7 @@ Using a builder image for creating manylinux-compatible wheels:
 
     docker run -it --gpus all \
       -v /path/to/cvcuda:/workspace \
-      builder_cu12.5.0_gcc10:v9
+      builder_cu12.5.1_gcc10:v19
 
 
 Maintenance

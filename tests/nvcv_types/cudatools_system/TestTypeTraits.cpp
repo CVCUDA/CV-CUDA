@@ -26,9 +26,6 @@ namespace t    = ::testing;
 namespace test = nvcv::test;
 namespace cuda = nvcv::cuda;
 
-template<int N>
-using TStr = typename test::StringLiteral<N>;
-
 // --------------------------- Testing TypeTraits ------------------------------
 
 template<typename T>
@@ -403,8 +400,8 @@ class TypeTraitsVectorTypePrintTest : public t::Test
 public:
     using Type = test::type::GetType<T, 0>;
 
-    static constexpr TStr GoldTypeName    = test::type::GetValue<T, 1>;
-    static constexpr TStr GoldValueOutput = test::type::GetValue<T, 2>;
+    static constexpr test::StringLiteral GoldTypeName    = test::type::GetValue<T, 1>;
+    static constexpr test::StringLiteral GoldValueOutput = test::type::GetValue<T, 2>;
 
     Type val;
 
@@ -412,17 +409,19 @@ public:
     {
         for (int e = 0; e < cuda::NumElements<Type>; ++e)
         {
-            cuda::GetElement(val, e) = e + 1;
+            cuda::GetElement(val, e) = static_cast<cuda::BaseType<Type>>(e + 1);
         }
     }
 };
 
 NVCV_TYPED_TEST_SUITE_F(
     TypeTraitsVectorTypePrintTest,
-    test::type::Zip<test::Types<float, double1, int2, short3, ulong4_16a>,
-                    test::Values<TStr("float"), TStr("double1"), TStr("int2"), TStr("short3"), TStr("ulong4_16a")>,
-                    test::Values<TStr("1"), TStr("double1(1)"), TStr("int2(1, 2)"), TStr("short3(1, 2, 3)"),
-                                 TStr("ulong4_16a(1, 2, 3, 4)")>>);
+    test::type::Zip<
+        test::Types<float, double1, int2, short3, ulong4_16a>,
+        test::Values<test::StringLiteral("float"), test::StringLiteral("double1"), test::StringLiteral("int2"),
+                     test::StringLiteral("short3"), test::StringLiteral("ulong4_16a")>,
+        test::Values<test::StringLiteral("1"), test::StringLiteral("double1(1)"), test::StringLiteral("int2(1, 2)"),
+                     test::StringLiteral("short3(1, 2, 3)"), test::StringLiteral("ulong4_16a(1, 2, 3, 4)")>>);
 
 TYPED_TEST(TypeTraitsVectorTypePrintTest, correct_output_stream)
 {

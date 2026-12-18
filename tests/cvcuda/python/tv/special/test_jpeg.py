@@ -42,7 +42,12 @@ def test_jpeg_parity(torch, tvf, quality, channels, batch):
         actual = to_torch(torch, got, layout)
         diff = (actual.to(torch.float32) - expected).abs()
         assert int((diff > 25).sum()) <= 0.015 * diff.numel()
-        bound = 0.5 if channels == 1 else (6.0 if quality <= 10 else 4.5)
+        if channels == 1:
+            bound = 0.5
+        elif quality <= 10:
+            bound = 6.0
+        else:
+            bound = 4.5
         assert float(diff.mean()) <= bound
 
 

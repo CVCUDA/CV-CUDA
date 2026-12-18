@@ -43,20 +43,20 @@ def preprocess(input, out_size):
 
 
 def preprocess_into(input, out_size):
-    cvcuda_RGBtensor = cvcuda.as_tensor(input, "NHWC")
+    cvcuda_rgbtensor = cvcuda.as_tensor(input, "NHWC")
 
-    cuda_RGBtensor_resized = cupy.asarray(
+    cuda_rgbtensor_resized = cupy.asarray(
         np.zeros(
             (input.shape[0], out_size[1], out_size[0], input.shape[3]), dtype=np.uint8
         )
     )
-    cvcuda_RGBtensor_resized = cvcuda.as_tensor(
-        cuda_RGBtensor_resized,
+    cvcuda_rgbtensor_resized = cvcuda.as_tensor(
+        cuda_rgbtensor_resized,
         "NHWC",
     )
     cvcuda.resize_into(
-        cvcuda_RGBtensor_resized,
-        cvcuda_RGBtensor,
+        cvcuda_rgbtensor_resized,
+        cvcuda_rgbtensor,
         cvcuda.Interp.LINEAR,
     )
 
@@ -66,19 +66,20 @@ def preprocess_into(input, out_size):
         ),
         "NCHW",
     )
-    # normalized = cvcuda.convertto(cvcuda_nchw, np.float32, scale=1 / 255)
-    cvcuda.reformat_into(cvcuda_nchw, cvcuda_RGBtensor_resized)
+    cvcuda.reformat_into(cvcuda_nchw, cvcuda_rgbtensor_resized)
     return cvcuda_nchw
 
 
-def generate_images(N, width=None, height=None, random_size=False):
+def generate_images(num_images, width=None, height=None, random_size=False):
+    rng = np.random.default_rng(0)
+
     if random_size:
-        w = random.randint(100, 500)
-        h = random.randint(100, 500)
+        w = random.randint(100, 500)  # NOSONAR(S2245) test data only.
+        h = random.randint(100, 500)  # NOSONAR(S2245) test data only.
     else:
         w = width
         h = height
-    return cupy.asarray(np.random.rand(N, h, w, 3).astype(np.uint8))
+    return cupy.asarray(rng.random((num_images, h, w, 3)).astype(np.uint8))
 
 
 def test_random_image_size():
@@ -90,9 +91,12 @@ def test_random_image_size():
     start_time = time.time()
 
     while time.time() - start_time < duration:
-        gradient_img_batch = generate_images(N=batch_size, random_size=True)
+        gradient_img_batch = generate_images(num_images=batch_size, random_size=True)
         image_size = (target_img_width, target_img_height)
-        result = preprocess(gradient_img_batch, image_size)  # noqa: F841
+        result = preprocess(gradient_img_batch, image_size)
+        assert result.shape == (batch_size, 3, target_img_height, target_img_width)
+        assert result.layout == "NCHW"
+        assert result.dtype == np.float32
     print("Random Image Size Test Complete")
 
 
@@ -105,9 +109,12 @@ def test_increasing_batch_size():
     start_time = time.time()
 
     while time.time() - start_time < duration:
-        gradient_img_batch = generate_images(N=batch_size, random_size=True)
+        gradient_img_batch = generate_images(num_images=batch_size, random_size=True)
         image_size = (target_img_width, target_img_height)
-        result = preprocess(gradient_img_batch, image_size)  # noqa: F841
+        result = preprocess(gradient_img_batch, image_size)
+        assert result.shape == (batch_size, 3, target_img_height, target_img_width)
+        assert result.layout == "NCHW"
+        assert result.dtype == np.float32
         batch_size += 1
     print("Increasing Batch Size Test Complete")
 
@@ -121,10 +128,15 @@ def test_random_batch_size():
     start_time = time.time()
 
     while time.time() - start_time < duration:
-        gradient_img_batch = generate_images(width=1080, height=1920, N=batch_size)
+        gradient_img_batch = generate_images(
+            width=1080, height=1920, num_images=batch_size
+        )
         image_size = (target_img_width, target_img_height)
-        result = preprocess(gradient_img_batch, image_size)  # noqa: F841
-        batch_size = random.randint(1, 80)
+        result = preprocess(gradient_img_batch, image_size)
+        assert result.shape == (batch_size, 3, target_img_height, target_img_width)
+        assert result.layout == "NCHW"
+        assert result.dtype == np.float32
+        batch_size = random.randint(1, 80)  # NOSONAR(S2245) test data only.
     print("Random Batch Size Test Complete")
 
 
@@ -137,9 +149,12 @@ def test_random_image_size_into():
     start_time = time.time()
 
     while time.time() - start_time < duration:
-        gradient_img_batch = generate_images(N=batch_size, random_size=True)
+        gradient_img_batch = generate_images(num_images=batch_size, random_size=True)
         image_size = (target_img_width, target_img_height)
-        result = preprocess_into(gradient_img_batch, image_size)  # noqa: F841
+        result = preprocess_into(gradient_img_batch, image_size)
+        assert result.shape == (batch_size, 3, target_img_height, target_img_width)
+        assert result.layout == "NCHW"
+        assert result.dtype == np.uint8
     print("Into operator Random Image Size Test Complete")
 
 
@@ -152,9 +167,12 @@ def test_increasing_batch_size_into():
     start_time = time.time()
 
     while time.time() - start_time < duration:
-        gradient_img_batch = generate_images(N=batch_size, random_size=True)
+        gradient_img_batch = generate_images(num_images=batch_size, random_size=True)
         image_size = (target_img_width, target_img_height)
-        result = preprocess_into(gradient_img_batch, image_size)  # noqa: F841
+        result = preprocess_into(gradient_img_batch, image_size)
+        assert result.shape == (batch_size, 3, target_img_height, target_img_width)
+        assert result.layout == "NCHW"
+        assert result.dtype == np.uint8
         batch_size += 1
     print("Into operator Random Image Size Test Complete")
 
@@ -168,10 +186,13 @@ def test_random_batch_size_into():
     start_time = time.time()
 
     while time.time() - start_time < duration:
-        gradient_img_batch = generate_images(N=batch_size, random_size=True)
+        gradient_img_batch = generate_images(num_images=batch_size, random_size=True)
         image_size = (target_img_width, target_img_height)
-        result = preprocess_into(gradient_img_batch, image_size)  # noqa: F841
-        batch_size = random.randint(1, 80)
+        result = preprocess_into(gradient_img_batch, image_size)
+        assert result.shape == (batch_size, 3, target_img_height, target_img_width)
+        assert result.layout == "NCHW"
+        assert result.dtype == np.uint8
+        batch_size = random.randint(1, 80)  # NOSONAR(S2245) test data only.
     print("Into Operator Increasing Batch Size Test Complete")
 
 

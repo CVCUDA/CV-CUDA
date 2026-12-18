@@ -23,27 +23,27 @@ import cvcuda_tools as cv_tools
 import cupy
 
 params = [
-    (((10, 16, 23, 1), np.uint8, "NHWC")),
-    (((10, 1, 16, 23), np.uint8, "NCHW")),
-    (((1, 160, 3, 1), np.uint8, "NHWC")),
-    (((16, 23, 1), np.uint8, "HWC")),
-    (((1, 16, 23), np.uint8, "CHW")),
-    (((257, 23, 1), np.uint8, "HWC")),
-    (((100, 200, 3, 1), np.uint8, "NHWC")),
-    (((100, 1, 200, 3), np.uint8, "NCHW")),
-    (((50, 50, 2, 1), np.uint8, "NHWC")),
-    (((27, 25, 1), np.uint8, "HWC")),
-    (((10, 10, 1), np.uint8, "HWC")),
-    (((5, 5, 1), np.uint8, "HWC")),
+    ((10, 16, 23, 1), np.uint8, "NHWC"),
+    ((10, 1, 16, 23), np.uint8, "NCHW"),
+    ((1, 160, 3, 1), np.uint8, "NHWC"),
+    ((16, 23, 1), np.uint8, "HWC"),
+    ((1, 16, 23), np.uint8, "CHW"),
+    ((257, 23, 1), np.uint8, "HWC"),
+    ((100, 200, 3, 1), np.uint8, "NHWC"),
+    ((100, 1, 200, 3), np.uint8, "NCHW"),
+    ((50, 50, 2, 1), np.uint8, "NHWC"),
+    ((27, 25, 1), np.uint8, "HWC"),
+    ((10, 10, 1), np.uint8, "HWC"),
+    ((5, 5, 1), np.uint8, "HWC"),
 ]
 
 
 @pytest.mark.parametrize("input", params)
 def test_op_histogram(input):
 
-    inputT = cvcuda.Tensor(*input)
+    input_t = cvcuda.Tensor(*input)
 
-    out = cvcuda.histogram(inputT)
+    out = cvcuda.histogram(input_t)
 
     assert out.shape[1] == 256
     assert out.dtype == np.int32
@@ -65,7 +65,7 @@ def test_op_histogram(input):
         pytest.fail("Invalid test input")
 
     out = cvcuda.Tensor(*new_shape)
-    tmp = cvcuda.histogram_into(histogram=out, src=inputT)
+    tmp = cvcuda.histogram_into(histogram=out, src=input_t)
 
     assert tmp is out
     assert out.shape[1] == 256
@@ -82,15 +82,15 @@ def test_op_histogram(input):
 @pytest.mark.parametrize("input", params)
 def test_op_histogram_mask(input):
 
-    inputT = cvcuda.Tensor(*input)
+    input_t = cvcuda.Tensor(*input)
     rng = np.random.default_rng(0)
     arr = rng.random(input[0])
     arr = (arr * 3).astype(np.uint8)
-    maskT = util.to_cvcuda_tensor(arr, input[2])
+    mask_t = util.to_cvcuda_tensor(arr, input[2])
 
-    assert maskT.shape == inputT.shape
+    assert mask_t.shape == input_t.shape
 
-    out = cvcuda.histogram(inputT, maskT)
+    out = cvcuda.histogram(input_t, mask_t)
     assert out.shape[1] == 256
     assert out.dtype == np.int32
 
@@ -111,7 +111,7 @@ def test_op_histogram_mask(input):
         pytest.fail("Invalid test input")
 
     out = cvcuda.Tensor(*new_shape)
-    tmp = cvcuda.histogram_into(histogram=out, mask=maskT, src=inputT)
+    tmp = cvcuda.histogram_into(histogram=out, mask=mask_t, src=input_t)
 
     assert tmp is out
     assert out.shape[1] == 256

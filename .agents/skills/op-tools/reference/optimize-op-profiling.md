@@ -36,10 +36,12 @@ the benchmark configuration, the SOL numbers are not evidence.
 | Many small launches or CPU time dominates GPU time | Launch-overhead-bound | nvbench CPU/GPU columns, `nsys` timeline | Batch work, collapse per-channel/per-plane launches |
 | Host gaps, stream waits, CPU/GPU synchronization | Sync-bound | `nsys` timeline | Remove unnecessary synchronization or reuse stream-ordered resources |
 
-Read `SpeedOfLight` first for kernel work. The higher of Compute SOL% and
-Memory SOL% names the bound; `100 / max(SOL%)` is a rough speedup ceiling for
-the hypothesis. A memory-bound kernel already near ridge is normally triaged
-instead of chasing noise.
+Read `SpeedOfLight` first for kernel work, then corroborate the limiter with
+pipe, traffic, and stall evidence. `100 / max(SOL%)` is only a rough hint under
+an unchanged workload, not an algorithmic speedup bound. Memory SOL need not
+mean DRAM saturation, and nvbench `BWUtil` uses declared bytes, not measured
+traffic. Use [Model SOL](optimize-op-sol.md) to reconcile the traffic ledger,
+measure the access-pattern ceiling per GPU, and justify an at-ridge decision.
 
 After a change, capture `post.ncu-rep` with the same command and diff it:
 
@@ -49,8 +51,8 @@ ncu --import pre.ncu-rep --import post.ncu-rep --page diff
 
 Report only the summary evidence, not raw profiler files. A useful profile
 summary includes the bottleneck, the technique, the moved metric from the diff,
-and the benchmark delta. For memory-bound wins, also include `BWUtil` before and
-after.
+and the benchmark delta. For memory-bound wins, include `BWUtil` before and
+after, its byte model, and measured DRAM traffic when they disagree.
 
 ## Technique Leads
 
@@ -66,6 +68,10 @@ data-packing helper for vectorized writes.
 | Memory-bound kernel has similar absolute GB/s across low- and high-bandwidth SKUs | Increase memory-level parallelism with grid-stride loops, wide accesses, and enough occupancy | Reference SKU `BWUtil` improves and dev GPU does not regress | Prefer one SKU-generic kernel; only fork per architecture after proving a Pareto conflict |
 | Cross-thread reductions cause shared-memory traffic or barriers | Use warp shuffle reductions, then one shared write per warp and a final first-warp reduce | Barrier/shared-memory stalls fall; tests cover edge counts and masks | Incorrect masks or tail handling create silent data errors |
 | Writes are poorly coalesced | Make block X dimension at least 32 when compatible with the algorithm | Sectors/request and write throughput improve | Recheck occupancy and shared-memory layout |
-| Per-channel, per-plane, or per-image dispatch dominates | Collapse launches and batch work inside one kernel | `nsys` shows fewer launches; benchmark clears noise | Preserve stream ordering, error handling, and per-image parameter semantics |
+| Per-channel, per-plane, or per-image dispatch dominates | Collapse launches; put bounded batch descriptors in parameter space or stage them in shared memory | `nsys` shows fewer launches and less per-chunk host overhead; benchmark clears noise | Batch descriptor staging too; preserve parameter-size limits, stream ordering, descriptor lifetime, and per-image semantics |
 | Transient allocation, event creation, or synchronization dominates | Reuse cached stream-ordered resources such as `cudaMallocAsync`, cached events, or `PerDeviceResource<T>` | CPU time, sync gaps, or allocator cost falls | Check multi-GPU behavior and resource lifetime |
+| Runtime-indexed per-channel arrays produce stack accesses or `LDL` | Remove the arrays or specialize on supported channel count | Registers, stack/local traffic, and executed instructions fall without losing coverage | Template growth is a cost; predicating a hot loop to avoid a specialization can lose throughput |
+| Copy-like traffic has excessive sectors or scalar memory instructions | Use sector-aligned 16-byte vector copies with a correct tail | Fewer sectors/instructions and a stable same-SKU speedup | Prove alignment on every pointer and preserve tail bounds |
+| Unaligned 8-bit loads dominate | Load aligned words and reconstruct with funnel shifts | Fewer memory instructions without increased traffic or registers | Guard boundaries: aligned loads must not read outside accessible storage; packed tap loads once added 10 registers and about 200 instructions and ran 1.5× slower in a high-register kernel |
+| Saturating float-to-int conversions dominate a pipe | Test an FP-pipe clamp plus `1.5 * 2^23` alternative only for the proven range/mode | Conversion-pipe pressure and time fall; exhaustive equivalence passes | Require the [complete float32 bit-pattern check](optimize-op-sol.md#4-audit-codegen-offline-prove-semantics-separately) against `cvt.rni.sat`; rounding and special values are not optional |
 | A local helper already covers the operation | Reuse local primitives before adding generic abstractions | Existing tests and edge cases carry over | Grep first for `InterpolationWrap`, `BorderWrap`, `filter_utils`, NIX/DPT helpers, `PerDeviceResource`, and cached-event helpers |

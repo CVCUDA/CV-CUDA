@@ -79,7 +79,7 @@ RGB to YUV and Back
 .. literalinclude:: ../../../../samples/operators/advcvtcolor.py
    :language: python
    :start-after: docs_tag: begin_advcvtcolor
-   :end-before: docs_tag: end_advcvtcolor
+   :end-before: End of the advcvtcolor sample.
    :dedent:
 
 Key points:

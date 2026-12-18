@@ -36,7 +36,7 @@ def _require_1_or_3_channels(inpt: cvcuda.Tensor, message: str = _PERMITTED) -> 
 def _require_rgb(channels: int) -> None:
     # Match torchvision's tuple-unpacking error on the running Python version.
     if channels != 3:
-        r, g, b = tuple(range(channels))
+        _, _, _ = tuple(range(channels))
 
 
 def invert(

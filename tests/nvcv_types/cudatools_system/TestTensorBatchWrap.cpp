@@ -95,14 +95,15 @@ void VerifyTensor(const nvcv::Tensor &tensor, cudaStream_t stream)
 template<typename T, int NDIM, int INNER_DIM, int N, int... Strides>
 struct TensorBatchWrapHelper
 {
-    using type = TensorBatchWrapHelper<T, NDIM, INNER_DIM, N + 1, -1, Strides...>::type;
+    using type = typename TensorBatchWrapHelper<T, NDIM, INNER_DIM, N + 1, -1, Strides...>::type;
 };
 
 template<typename T, int NDIM, int INNER_DIM>
 struct TensorBatchWrapHelper<T, NDIM, INNER_DIM, 0>
 {
-    using type
-        = TensorBatchWrapHelper<T, NDIM, INNER_DIM, 2, (INNER_DIM != -1) ? INNER_DIM * sizeof(T) : -1, sizeof(T)>::type;
+    using type = typename TensorBatchWrapHelper<T, NDIM, INNER_DIM, 2,
+                                                (INNER_DIM != -1) ? static_cast<int>(INNER_DIM * sizeof(T)) : -1,
+                                                static_cast<int>(sizeof(T))>::type;
 };
 
 template<typename T, int INNER_DIM>
@@ -152,7 +153,7 @@ TYPED_TEST(TensorBatchWrapTensorTest, correct_content)
     nvcv::TensorBatch         tensorBatch(numTensors);
     std::vector<nvcv::Tensor> tensors;
 
-    std::mt19937 rg{231};
+    std::mt19937 rg{231}; // NOSONAR: test data only.
     for (int i = 0; i < tensorBatch.capacity(); ++i)
     {
         auto t = GetRandomTensor<T, NDIM, INNER_DIM>(rg, dtype, stream);

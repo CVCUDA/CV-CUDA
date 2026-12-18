@@ -392,7 +392,7 @@ TYPED_TEST(OpPairwiseMatcher, CorrectOutput)
     RawBufferType ns1Vec(ns1BufSize);
     RawBufferType ns2Vec(ns2BufSize);
 
-    std::default_random_engine rng(12345u);
+    std::default_random_engine rng(12345u); // NOSONAR: test data only.
 
     SrcT minV = std::is_integral_v<SrcT> ? cuda::TypeTraits<SrcT>::min : -1;
     SrcT maxV = std::is_integral_v<SrcT> ? cuda::TypeTraits<SrcT>::max : +1;

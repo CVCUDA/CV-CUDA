@@ -13,22 +13,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-ARG BASE=nvidia/cuda:12.5.0-devel-ubuntu22.04
-FROM ${BASE:-nvidia/cuda:12.5.0-devel-ubuntu22.04}
+ARG BASE=nvidia/cuda:12.5.1-devel-ubuntu22.04
+FROM ${BASE:-nvidia/cuda:12.5.1-devel-ubuntu22.04}
 
-ARG VER_CUDA=12.5.0
+ARG VER_CUDA=12.5.1
 ARG VER_NUMPY_MAJOR=2
 ARG TORCH_CUDA_SUFFIX=cu12
 
 ARG PYTHON_VERSIONS="3.10 3.11 3.12 3.13 3.14 3.14t"
 ARG CPYTHON_314T_VERSION
 ARG CPYTHON_314T_SHA256
-ARG CMAKE_VERSION=3.31.1
 ARG GET_PIP_COMMIT=f6f644156f23dfe9acc06e7b9ca75eee311f2e37
 ARG GET_PIP_SHA256=fb24e693bab954209a063d90953621412ccad4a500905a726286e038f508ddf6
-ARG CCACHE_VERSION=4.13.6
-ARG CCACHE_SHA256_X86_64=09e0547a0c3b250a76675c33130366f1399f3580842fb360c052520d56214ead
-ARG CCACHE_SHA256_AARCH64=bff0e0c19165db8627c85c36b0885b3b180659eda67a028298d26565aad52f56
+ARG CMAKE_VERSION=3.31.12
+ARG CCACHE_VERSION=4.14
+ARG CCACHE_SHA256_X86_64=985f575acf84cf6d70e0f4fe86903418df9e7bce11f35faaf8d415e5ff5a9478
+ARG CCACHE_SHA256_AARCH64=2218884d62433c416d5bc33cabba3d8bf7a410bd94dc4950e2625ddbd1eafd1d
 ARG DLPACK_COMMIT=84d107bf416c6bab9ae68ad285876600d230490d
 ARG NVBENCH_COMMIT=92d2e01cd1ec32ecb914888a8b3374923d818165
 ARG RAPIDS_CMAKE_SHA=edc8773f660e15fa2948324df5dc1a1bb7d9d1cc
@@ -80,8 +80,7 @@ RUN apt-fast update && \
 
 # Install gcc-13 (and gcc-14/gcc-15 on 26.04)
 # On Ubuntu 22.04, gcc-13 requires the ubuntu-toolchain-r PPA
-# On Ubuntu 26.04, gcc-13 through gcc-15 are available natively. GCC 16 is not
-# installed because CUDA 13.3 supports GCC host compilers only through GCC 15.
+# On Ubuntu 26.04, gcc-13 through gcc-15 are available natively.
 RUN UBUNTU_VERSION=$(lsb_release -rs) && \
     if [ "$UBUNTU_VERSION" = "22.04" ]; then \
         add-apt-repository ppa:ubuntu-toolchain-r/ppa -y && \
@@ -111,7 +110,7 @@ RUN UBUNTU_VERSION=$(lsb_release -rs) && \
     fi
 
 # Install development tools. Clang 14 is not available on Ubuntu 26.04; Clang 18
-# is the oldest native release there and is supported by CUDA 13.3.
+# is the oldest native release there and is supported by CUDA 13.4.
 RUN UBUNTU_VERSION=$(lsb_release -rs) && \
     set -- && \
     if [ "$UBUNTU_VERSION" = "22.04" ]; then \
@@ -137,6 +136,16 @@ RUN UBUNTU_VERSION=$(lsb_release -rs) && \
         fonts-dejavu \
     && rm -rf /var/lib/apt/lists/*
 
+# Provide the unversioned clang/clang++ pair on PATH, pointing at the pinned
+# version (clang-14 on 22.04, clang-18 on 26.04), alongside the versioned binaries.
+RUN UBUNTU_VERSION=$(lsb_release -rs) && \
+    if [ "$UBUNTU_VERSION" = "22.04" ]; then CLANG_VERSION=14; \
+    elif [ "$UBUNTU_VERSION" = "26.04" ]; then CLANG_VERSION=18; \
+    else echo "Unsupported Ubuntu version: $UBUNTU_VERSION" >&2; exit 1; fi && \
+    ln -sf "/usr/bin/clang-${CLANG_VERSION}" /usr/local/bin/clang \
+    && ln -sf "/usr/bin/clang++-${CLANG_VERSION}" /usr/local/bin/clang++ \
+    && clang --version | head -1
+
 # Install ccache from upstream static binaries; distro packages are older 4.x
 # releases missing recent nvcc caching fixes
 RUN ARCH=$(uname -m) \
@@ -154,7 +163,7 @@ RUN ARCH=$(uname -m) \
     && rm -rf /tmp/ccache.tar.gz "/tmp/ccache-${CCACHE_VERSION}-linux-${ARCH}-musl-static" \
     && ccache --version
 
-# Build and install zlib 1.3.1 from source to replace vulnerable system version (CVE-2018-25032)
+# Build and install zlib 1.3.2 from source to replace vulnerable system version (CVE-2018-25032)
 # Remove any old system zlib artifacts and install new version to /usr/local
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
@@ -162,16 +171,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         curl \
     && rm -rf /var/lib/apt/lists/* \
     && curl --fail --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
-        https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz \
-        --output /tmp/zlib-1.3.1.tar.gz \
-    && tar -xzf /tmp/zlib-1.3.1.tar.gz -C /tmp \
-    && cd /tmp/zlib-1.3.1 \
+        https://github.com/madler/zlib/releases/download/v1.3.2/zlib-1.3.2.tar.gz \
+        --output /tmp/zlib-1.3.2.tar.gz \
+    && tar -xzf /tmp/zlib-1.3.2.tar.gz -C /tmp \
+    && cd /tmp/zlib-1.3.2 \
     && ./configure --prefix=/usr/local \
     && make -j$(nproc) \
     && rm -f /usr/lib/*/libz.* /lib/*/libz.* \
     && make install \
-    && rm -rf /tmp/zlib-1.3.1* \
-    && ldconfig
+    && cd / \
+    && rm -rf /tmp/zlib-1.3.2* \
+    && QEMU_RESERVED_VA=0x100000000 ldconfig
 
 # Install Node.js and related tools
 RUN apt-fast update && \
@@ -233,7 +243,7 @@ RUN set -e; \
             make -j"$(nproc)" altinstall; \
             ln -sf "$prefix/bin/python3.14t" /usr/local/bin/python3.14t; \
             printf '%s\n' "$prefix/lib" > /etc/ld.so.conf.d/python3.14t.conf; \
-            ldconfig; \
+            QEMU_RESERVED_VA=0x100000000 ldconfig; \
             python3.14t -X gil=0 -c \
                 "import sys, sysconfig; \
                 assert sysconfig.get_config_var('Py_GIL_DISABLED') == 1; \
@@ -346,6 +356,12 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 # Build and install nvbench C++ library system-wide, then build Python bindings
 # for all Python versions in parallel to avoid redundant git clones and reduce
 # wall-clock time (especially on SBSA/QEMU where each sequential compile is slow).
+# Dependency bootstrap (zlib, dlpack, nvbench) uses the system GCC for toolchain
+# creation (nvbench pins CMAKE_CUDA_HOST_COMPILER=/usr/bin/c++); this is build-time
+# only and does not set the runtime default. CV-CUDA project builds default to
+# Clang via cmake/HostCompilerPolicy.cmake (the unversioned clang/clang++ symlinks
+# installed above), with CC/CXX forwarded only when explicitly set. GNU
+# headers/libstdc++ ABI are preserved; GCC is not removed.
 # Uses --no-deps to avoid pulling nvidia-cuda-cupti-cu12 (system CUPTI is used).
 # Skipped for numpy1 images (same gate as bench deps).
 RUN set -e; \
@@ -418,7 +434,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 # the apt package bundles the GUI + section files); only the benchmark-serving image
 # enables it (see docker/build_dockers.sh). Nsight packages are version-pinned to the
 # toolkit (cuda-nsight-{compute,systems}-<major>-<minor>). Some CUDA repositories
-# provide a lightweight nsight-systems-cli package, while CUDA 13.3 on Ubuntu 26.04
+# provide a lightweight nsight-systems-cli package, while CUDA 13.4 on Ubuntu 26.04
 # uses the versioned meta package. The CUDA apt repo is configured by the base image.
 ARG INSTALL_NSIGHT_COMPUTE=0
 RUN if [ "$INSTALL_NSIGHT_COMPUTE" = "1" ]; then \
@@ -472,5 +488,45 @@ RUN set -e; \
             { echo "VERIFY FAILED: cupy not importable for Python $pyver" && exit 1; }; \
     done; \
     echo "All Python versions verified successfully"
+
+# Pin clang-14 on Ubuntu 22.04 to gcc-12 (kept as the last layer so rebuilding it reuses every
+# earlier layer; nothing above compiles with clang). clang-14 would pick the newest GCC
+# installation, gcc-13 from the toolchain PPA, whose C++20 <chrono> it cannot compile (consteval
+# hh_mm_ss::_S_fractional_width). The plain and versioned names on PATH (/usr/local/bin precedes
+# /usr/bin) become wrappers passing --gcc-toolchain to a tree that exposes only gcc-12, the same
+# approach the manylinux image uses to pin gcc-toolset-10. 26.04 keeps the symlinks above. The
+# clang/clang++ symlinks are removed first: writing through them would clobber /usr/bin/clang-14.
+RUN UBUNTU_VERSION=$(lsb_release -rs) && \
+    if [ "$UBUNTU_VERSION" = "22.04" ]; then \
+        CLANG_VERSION=14 && GCC_PIN=12 && TRIPLE=$("gcc-${GCC_PIN}" -dumpmachine) && \
+        TC="/opt/clang-gcc${GCC_PIN}-toolchain" && \
+        mkdir -p "${TC}/lib/gcc/${TRIPLE}" "${TC}/include/c++" "${TC}/include/${TRIPLE}/c++" && \
+        ln -s "/usr/lib/gcc/${TRIPLE}/${GCC_PIN}" "${TC}/lib/gcc/${TRIPLE}/${GCC_PIN}" && \
+        ln -s "/usr/include/c++/${GCC_PIN}" "${TC}/include/c++/${GCC_PIN}" && \
+        ln -s "/usr/include/${TRIPLE}/c++/${GCC_PIN}" "${TC}/include/${TRIPLE}/c++/${GCC_PIN}" && \
+        rm -f /usr/local/bin/clang /usr/local/bin/clang++ && \
+        for name in clang "clang-${CLANG_VERSION}"; do \
+            printf '%s\n' '#!/bin/bash' \
+                "exec /usr/bin/clang-${CLANG_VERSION} --gcc-toolchain=${TC} \"\$@\"" \
+                > "/usr/local/bin/${name}"; \
+        done && \
+        for name in clang++ "clang++-${CLANG_VERSION}"; do \
+            printf '%s\n' '#!/bin/bash' \
+                "exec /usr/bin/clang++-${CLANG_VERSION} --gcc-toolchain=${TC} \"\$@\"" \
+                > "/usr/local/bin/${name}"; \
+        done && \
+        chmod +x /usr/local/bin/clang /usr/local/bin/clang++ \
+            "/usr/local/bin/clang-${CLANG_VERSION}" "/usr/local/bin/clang++-${CLANG_VERSION}" && \
+        printf '%s\n' '#include <chrono>' '#include <iostream>' \
+            'int main(){std::cout << std::chrono::milliseconds(5).count() << "\n"; return 0;}' \
+            > /tmp/chrono_smoke.cpp && \
+        for cxx in clang++ "clang++-${CLANG_VERSION}"; do \
+            "$cxx" -v -std=c++20 /tmp/chrono_smoke.cpp -o /tmp/chrono_smoke > /tmp/chrono_smoke.log 2>&1 && \
+            grep -q "Selected GCC installation: ${TC}/lib/gcc/${TRIPLE}/${GCC_PIN}" /tmp/chrono_smoke.log && \
+            /tmp/chrono_smoke | grep -qx 5 || { cat /tmp/chrono_smoke.log; exit 1; }; \
+        done && \
+        rm -f /tmp/chrono_smoke /tmp/chrono_smoke.cpp /tmp/chrono_smoke.log; \
+    fi && \
+    clang --version | head -1
 
 WORKDIR /workspace

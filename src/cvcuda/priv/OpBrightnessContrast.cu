@@ -185,75 +185,110 @@ enum class BCClampMode
     Never
 };
 
-// Blackwell conversions share the scarce FP64 pipe with the affine math. Integer
-// normalization and ties-to-even rounding preserve native conversion bits without that contention.
+// Integer normalization and ties-to-even rounding avoid FP64 conversion contention.
+// Blackwell always uses it; a stream specialization can select it on earlier architectures.
+template<bool kIntegerConversion = false>
 __device__ __forceinline__ double BrightnessContrastToDouble(long long v)
 {
 #if __CUDA_ARCH__ >= 1000
-    const unsigned long long mag
-        = v < 0 ? 0ULL - static_cast<unsigned long long>(v) : static_cast<unsigned long long>(v);
-    if (!mag)
-        return 0.;
-    const int          top = 63 - __clzll(mag);
-    unsigned long long sig;
-    if (top <= 52)
-        sig = mag << (52 - top);
+    constexpr bool kUseIntegerConversion = true;
+#else
+    constexpr bool kUseIntegerConversion = kIntegerConversion;
+#endif
+    if constexpr (kUseIntegerConversion)
+    {
+        const unsigned long long mag
+            = v < 0 ? 0ULL - static_cast<unsigned long long>(v) : static_cast<unsigned long long>(v);
+        if (!mag)
+            return 0.;
+        const int          top = 63 - __clzll(mag);
+        unsigned long long sig;
+        if (top <= 52)
+            sig = mag << (52 - top);
+        else
+        {
+            const unsigned distance = top - 52;
+            sig                     = (mag + ((1ULL << (distance - 1)) - 1) + ((mag >> distance) & 1)) >> distance;
+        }
+        const unsigned long long bits
+            = (v < 0 ? 0x8000000000000000ULL : 0) | ((static_cast<unsigned long long>(1022 + top) << 52) + sig);
+        return __longlong_as_double(bits);
+    }
     else
     {
-        const unsigned distance = top - 52;
-        sig                     = (mag + ((1ULL << (distance - 1)) - 1) + ((mag >> distance) & 1)) >> distance;
+        return static_cast<double>(v);
     }
-    const unsigned long long bits
-        = (v < 0 ? 0x8000000000000000ULL : 0) | ((static_cast<unsigned long long>(1022 + top) << 52) + sig);
-    return __longlong_as_double(bits);
-#else
-    return static_cast<double>(v);
-#endif
 }
 
+template<bool kIntegerConversion = false, bool kClamp = false>
 __device__ __forceinline__ long long BrightnessContrastToS64(double v)
 {
     unsigned long long bits;
     // An opaque bitcast keeps NVCC from lowering the magnitude mask to FP64 abs.
     asm("mov.b64 %0, %1;" : "=l"(bits) : "d"(v));
     const unsigned long long magnitude = bits & 0x7fffffffffffffffULL;
+    if constexpr (kClamp)
+    {
+        // Clamp and rounding commute for an integer result. Keep NaNs on the existing conversion path.
+        if ((bits >> 63) && magnitude <= 0x7ff0000000000000ULL)
+            return 0;
+    }
     if (magnitude >= 0x43e0000000000000ULL)
     {
         if (magnitude > 0x7ff0000000000000ULL)
             return __double2ll_rn(v);
-        return bits >> 63 ? (-0x7fffffffffffffffLL - 1) : 0x7fffffffffffffffLL;
+        if constexpr (kClamp)
+            return 0x7fffffffffffffffLL;
+        else
+            return bits >> 63 ? (-0x7fffffffffffffffLL - 1) : 0x7fffffffffffffffLL;
     }
 #if __CUDA_ARCH__ >= 1000
-    const unsigned e = magnitude >> 52;
-    if (e < 1022)
-        return 0;
-    const unsigned long long sig = (bits & 0xfffffffffffffULL) | 0x10000000000000ULL;
-    unsigned long long       result;
-    if (e >= 1075)
-        result = sig << (e - 1075);
+    constexpr bool kUseIntegerConversion = true;
+#else
+    constexpr bool kUseIntegerConversion = kIntegerConversion;
+#endif
+    if constexpr (kUseIntegerConversion)
+    {
+        const unsigned e = magnitude >> 52;
+        if (e < 1022)
+            return 0;
+        const unsigned long long sig = (bits & 0xfffffffffffffULL) | 0x10000000000000ULL;
+        unsigned long long       result;
+        if (e >= 1075)
+            result = sig << (e - 1075);
+        else
+        {
+            const unsigned d = 1075 - e;
+            result           = (sig + (1ULL << (d - 1)) - 1 + ((sig >> d) & 1)) >> d;
+        }
+        if constexpr (kClamp)
+            return static_cast<long long>(result);
+        else
+            return bits >> 63 ? -static_cast<long long>(result) : static_cast<long long>(result);
+    }
     else
     {
-        const unsigned d = 1075 - e;
-        result           = (sig + (1ULL << (d - 1)) - 1 + ((sig >> d) & 1)) >> d;
+        return __double2ll_rn(v);
     }
-    return bits >> 63 ? -static_cast<long long>(result) : static_cast<long long>(result);
-#else
-    return __double2ll_rn(v);
-#endif
 }
 
 // Per-pixel affine, factored out so every path shares byte-identical math.
-template<BCClampMode kClampMode, typename DstT, typename SrcT, typename ArgT, bool IsScalar>
+template<BCClampMode kClampMode, typename DstT, bool kIntegerConversion = false, bool kFuseS64Clamp = false,
+         typename SrcT, typename ArgT, bool IsScalar>
 inline __device__ DstT ApplyBrightnessContrast(SrcT v, const SampleArgs<ArgT, IsScalar> &arg)
 {
     using IntermediateT = decltype(std::declval<ArgT>() * std::declval<SrcT>());
     using BI            = cuda::BaseType<IntermediateT>;
+    static_assert(
+        !kFuseS64Clamp
+        || (kClampMode == BCClampMode::Always && kIntegerConversion && IsScalar
+            && std::is_same_v<cuda::BaseType<SrcT>, long long> && std::is_same_v<cuda::BaseType<DstT>, long long>));
     IntermediateT pixel;
     if constexpr (std::is_same_v<cuda::BaseType<SrcT>, long long>)
     {
 #pragma unroll
         for (int c = 0; c < cuda::NumElements<SrcT>; ++c)
-            cuda::GetElement(pixel, c) = BrightnessContrastToDouble(cuda::GetElement(v, c));
+            cuda::GetElement(pixel, c) = BrightnessContrastToDouble<kIntegerConversion>(cuda::GetElement(v, c));
     }
     else
     {
@@ -267,7 +302,7 @@ inline __device__ DstT ApplyBrightnessContrast(SrcT v, const SampleArgs<ArgT, Is
             pixel = ClampToImageRange<DstT>(pixel, arg.clamp);
         }
     }
-    else if constexpr (kClampMode == BCClampMode::Always)
+    else if constexpr (kClampMode == BCClampMode::Always && !kFuseS64Clamp)
     {
         pixel = ClampToImageRange<DstT>(pixel, true);
     }
@@ -281,7 +316,8 @@ inline __device__ DstT ApplyBrightnessContrast(SrcT v, const SampleArgs<ArgT, Is
 #pragma unroll
         for (int c = 0; c < cuda::NumElements<DstT>; ++c)
         {
-            cuda::GetElement(out, c) = BrightnessContrastToS64(cuda::GetElement(pixel, c));
+            cuda::GetElement(out, c)
+                = BrightnessContrastToS64<kIntegerConversion, kFuseS64Clamp>(cuda::GetElement(pixel, c));
         }
         return out;
     }
@@ -291,7 +327,7 @@ inline __device__ DstT ApplyBrightnessContrast(SrcT v, const SampleArgs<ArgT, Is
     }
 }
 
-template<typename SrcT, typename DstT, typename ArgT, bool IsScalar>
+template<bool kIntegerConversion = false, typename SrcT, typename DstT, typename ArgT, bool IsScalar>
 inline __device__ void BrightnessContrastPixel(const SrcT *src, DstT *dst, const SampleArgs<ArgT, IsScalar> &arg)
 {
     SrcT pixel;
@@ -303,7 +339,7 @@ inline __device__ void BrightnessContrastPixel(const SrcT *src, DstT *dst, const
     {
         pixel = *src;
     }
-    const DstT out = ApplyBrightnessContrast<BCClampMode::Runtime, DstT>(pixel, arg);
+    const DstT out = ApplyBrightnessContrast<BCClampMode::Runtime, DstT, kIntegerConversion>(pixel, arg);
     if constexpr (alignof(DstT) > alignof(cuda::BaseType<DstT>))
     {
         if (reinterpret_cast<uintptr_t>(dst) % alignof(DstT) != 0)
@@ -315,7 +351,8 @@ inline __device__ void BrightnessContrastPixel(const SrcT *src, DstT *dst, const
     *dst = out;
 }
 
-template<bool IsPlanar, class SrcWrapper, class DstWrapper, typename ArgT, bool IsScalar>
+template<bool IsPlanar, bool kIntegerConversion = false, class SrcWrapper, class DstWrapper, typename ArgT,
+         bool IsScalar>
 inline __device__ void DoBrightnessContrast(SrcWrapper src, DstWrapper dst, const SampleArgs<ArgT, IsScalar> arg,
                                             const int2 size, const int p)
 {
@@ -339,12 +376,12 @@ inline __device__ void DoBrightnessContrast(SrcWrapper src, DstWrapper dst, cons
     if constexpr (IsPlanar)
     {
         auto coord = same_shape::GetCoordForLayout<IsPlanar>(nhwCoord, p);
-        dst[coord] = ApplyBrightnessContrast<BCClampMode::Runtime, DstT>(src[coord], arg);
+        dst[coord] = ApplyBrightnessContrast<BCClampMode::Runtime, DstT, kIntegerConversion>(src[coord], arg);
     }
     else
     {
-        BrightnessContrastPixel(src.ptr(nhwCoord.z, nhwCoord.y, nhwCoord.x),
-                                dst.ptr(nhwCoord.z, nhwCoord.y, nhwCoord.x), arg);
+        BrightnessContrastPixel<kIntegerConversion>(src.ptr(nhwCoord.z, nhwCoord.y, nhwCoord.x),
+                                                    dst.ptr(nhwCoord.z, nhwCoord.y, nhwCoord.x), arg);
     }
 }
 
@@ -386,6 +423,12 @@ __global__ void BrightnessContrastStream(const SrcBT *__restrict__ src, DstBT *_
     constexpr int G = kBCStreamGroups<elem_stream::kCarrierBytes / N>;
     using SrcPack   = typename elem_stream::PackType<N * sizeof(SrcBT)>::type;
     using DstPack   = typename elem_stream::PackType<N * sizeof(DstBT)>::type;
+    // SM86 benefits from avoiding conversions on its scarce FP64 pipe.
+#if __CUDA_ARCH__ == 860
+    constexpr bool kIntegerConversion = std::is_same_v<SrcBT, long long> && std::is_same_v<DstBT, long long>;
+#else
+    constexpr bool kIntegerConversion    = false;
+#endif
 
     const int z = blockIdx.z;
 #if __CUDA_ARCH__ >= 1000
@@ -393,8 +436,8 @@ __global__ void BrightnessContrastStream(const SrcBT *__restrict__ src, DstBT *_
         = kEnableCache && std::is_same_v<SrcBT, long long> && std::is_same_v<DstBT, long long>;
     constexpr bool kReuseDouble = kEnableCache && std::is_same_v<SrcBT, double> && std::is_same_v<DstBT, double>;
 #else
-    constexpr bool kCacheRepeated = false;
-    constexpr bool kReuseDouble   = false;
+    constexpr bool kCacheRepeated        = false;
+    constexpr bool kReuseDouble          = false;
 #endif
     SampleArgs<ArgT, IsScalar> arg;
     if constexpr (!kCacheRepeated)
@@ -557,7 +600,7 @@ __global__ void BrightnessContrastStream(const SrcBT *__restrict__ src, DstBT *_
 #pragma unroll
             for (int k = 0; k < N; ++k)
             {
-                out[k] = ApplyBrightnessContrast<kBCStaticClamp<kClamp>, DstBT>(in[g][k], arg);
+                out[k] = ApplyBrightnessContrast<kBCStaticClamp<kClamp>, DstBT, kIntegerConversion>(in[g][k], arg);
             }
             *reinterpret_cast<DstPack *>(dp + e) = *reinterpret_cast<const DstPack *>(out);
         }
@@ -566,11 +609,116 @@ __global__ void BrightnessContrastStream(const SrcBT *__restrict__ src, DstBT *_
             // At most one partial group per segment, so no separate tail kernel is needed.
             for (int i = e; i < segElems; ++i)
             {
-                dp[i] = ApplyBrightnessContrast<kBCStaticClamp<kClamp>, DstBT>(sp[i], arg);
+                dp[i] = ApplyBrightnessContrast<kBCStaticClamp<kClamp>, DstBT, kIntegerConversion>(sp[i], arg);
             }
         }
     }
 }
+
+// CUDA 12.5 spills these S64 groups; CUDA 13 already keeps them in registers.
+#if __CUDA_ARCH__ == 860 && __CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ == 5
+// Keep the generic kernel unchanged: a conditional around its original loop changes
+// CUDA 12.5 code generation for unrelated scalar-argument instantiations.
+template<bool kClamp, int kBlockW, bool kFullTiles, bool IsScalar>
+__device__ __forceinline__ void BrightnessContrastStreamS64Groups(const long long *__restrict__ src,
+                                                                  long long *__restrict__ dst, int srcSampleStride,
+                                                                  int dstSampleStride, int srcSegStride,
+                                                                  int dstSegStride, int segElems,
+                                                                  BatchArgsWrap<double, IsScalar> batchArgs)
+{
+    using SrcBT                       = long long;
+    using DstBT                       = long long;
+    using ArgT                        = double;
+    constexpr int N                   = BC_STREAM_N<SrcBT, DstBT>;
+    constexpr int G                   = kBCStreamGroups<elem_stream::kCarrierBytes / N>;
+    using SrcPack                     = typename elem_stream::PackType<N * sizeof(SrcBT)>::type;
+    using DstPack                     = typename elem_stream::PackType<N * sizeof(DstBT)>::type;
+    constexpr bool kIntegerConversion = true;
+    static_assert(G == 2 && N == 2);
+    const int                  z = blockIdx.z;
+    SampleArgs<ArgT, IsScalar> arg;
+    arg             = GetBrightnessContrastArg<SrcBT>(batchArgs, z);
+    const SrcBT *sp = src + z * srcSampleStride + static_cast<int>(blockIdx.y) * srcSegStride;
+    DstBT       *dp = dst + z * dstSampleStride + static_cast<int>(blockIdx.y) * dstSegStride;
+    const int    e0 = (blockIdx.x * kBlockW * G + threadIdx.x) * N;
+
+    alignas(SrcPack) SrcBT in[G][N];
+    bool                   full[G];
+#    pragma unroll
+    for (int g = 0; g < G; ++g)
+    {
+        const int e = e0 + g * (kBlockW * N);
+        // DECLARED HARDENING (not a refactor): written as `e <= segElems - N` rather than
+        // `e + N <= segElems`. The grid covers ceil(segElems / (N * kBlockW * G)) blocks, so
+        // the largest `e` any thread forms is that ceiling times N * kBlockW * G, minus N.
+        // That product is a power of two no greater than 32768 and 2^31 is a multiple of it, so for
+        // the largest segElems MakeElemPlan admits (INT32_MAX) the largest `e` is exactly
+        // 2^31 - N -- in range -- while `e + N` is exactly 2^31, which is signed overflow. Under
+        // wrapping the test reads as true and the thread issues its wide load past the end of the
+        // last segment. Subtracting on the segment side instead cannot overflow (segElems >= 0 and
+        // N <= 16) and is otherwise the same predicate. It needs a dense ~2 GiB single-sample
+        // tensor to reach, which fits on a large device.
+        full[g] = kFullTiles || e <= segElems - N;
+        if (full[g])
+        {
+            *reinterpret_cast<SrcPack *>(in[g]) = *reinterpret_cast<const SrcPack *>(sp + e);
+        }
+    }
+
+    // Expand fixed group indices independently of the compiler loop-unrolling heuristic.
+    auto processGroup = [&](auto groupTag)
+    {
+        constexpr int g = decltype(groupTag)::value;
+        const int     e = e0 + g * (kBlockW * N);
+        if (full[g])
+        {
+            alignas(DstPack) DstBT out[N];
+#    pragma unroll
+            for (int k = 0; k < N; ++k)
+            {
+                out[k]
+                    = ApplyBrightnessContrast<kBCStaticClamp<kClamp>, DstBT, kIntegerConversion, kClamp>(in[g][k], arg);
+            }
+            *reinterpret_cast<DstPack *>(dp + e) = *reinterpret_cast<const DstPack *>(out);
+        }
+        else
+        {
+            // At most one partial group per segment, so no separate tail kernel is needed.
+            for (int i = e; i < segElems; ++i)
+            {
+                dp[i] = ApplyBrightnessContrast<kBCStaticClamp<kClamp>, DstBT, kIntegerConversion, kClamp>(sp[i], arg);
+            }
+        }
+    };
+    processGroup(std::integral_constant<int, 0>{});
+    processGroup(std::integral_constant<int, 1>{});
+}
+
+#    define CVCUDA_BC_S64_STREAM_GROUP_SPECIALIZATION(CLAMP, CACHE, BLOCK, FULL, SCALAR)                              \
+        template<>                                                                                                    \
+        __global__ void BrightnessContrastStream<CLAMP, CACHE, BLOCK, FULL, long long, long long, double, SCALAR>(    \
+            const long long *__restrict__ src, long long *__restrict__ dst, int srcSampleStride, int dstSampleStride, \
+            int srcSegStride, int dstSegStride, int segElems, BatchArgsWrap<double, SCALAR> batchArgs)                \
+        {                                                                                                             \
+            BrightnessContrastStreamS64Groups<CLAMP, BLOCK, FULL, SCALAR>(                                            \
+                src, dst, srcSampleStride, dstSampleStride, srcSegStride, dstSegStride, segElems, batchArgs);         \
+        }
+
+CVCUDA_BC_S64_STREAM_GROUP_SPECIALIZATION(false, false, 256, false, false)
+CVCUDA_BC_S64_STREAM_GROUP_SPECIALIZATION(false, false, 256, false, true)
+CVCUDA_BC_S64_STREAM_GROUP_SPECIALIZATION(false, true, 128, false, false)
+CVCUDA_BC_S64_STREAM_GROUP_SPECIALIZATION(false, true, 128, false, true)
+CVCUDA_BC_S64_STREAM_GROUP_SPECIALIZATION(false, true, 128, true, false)
+CVCUDA_BC_S64_STREAM_GROUP_SPECIALIZATION(false, true, 128, true, true)
+CVCUDA_BC_S64_STREAM_GROUP_SPECIALIZATION(false, true, 256, false, false)
+CVCUDA_BC_S64_STREAM_GROUP_SPECIALIZATION(false, true, 256, false, true)
+CVCUDA_BC_S64_STREAM_GROUP_SPECIALIZATION(true, false, 256, false, true)
+CVCUDA_BC_S64_STREAM_GROUP_SPECIALIZATION(true, true, 128, false, true)
+CVCUDA_BC_S64_STREAM_GROUP_SPECIALIZATION(true, true, 128, true, true)
+CVCUDA_BC_S64_STREAM_GROUP_SPECIALIZATION(true, true, 256, false, true)
+
+#    undef CVCUDA_BC_S64_STREAM_GROUP_SPECIALIZATION
+#endif
 
 // Vector pack type for T: uint3 (12B) for 3-element T, else uint4 (16B). BC_NIX = pixels/thread.
 template<typename T>
@@ -714,8 +862,19 @@ __global__ void BrightnessContrast(SrcWrapper src, DstWrapper dst, BatchArgsWrap
     int2 size{dst.width(z), dst.height(z)};
     auto sampleArg = GetBrightnessContrastArg<SrcBT>(batchArgs, z);
 
-    same_shape::ForEachPlane<isPlanar>(numPlanes,
-                                       [=](int p) { DoBrightnessContrast<isPlanar>(src, dst, sampleArg, size, p); });
+    // These retained S64 wrappers contend on native conversion instructions on SM86.
+    // Keep the measured conversion policy separate from tensor and scalar-argument paths.
+#if __CUDA_ARCH__ == 860 && __CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ == 5
+    using S64                         = long long;
+    using DstBT                       = cuda::BaseType<typename DstWrapper::ValueType>;
+    constexpr int  kChannels          = cuda::NumElements<typename SrcWrapper::ValueType>;
+    constexpr bool kSameS64           = std::is_same_v<SrcBT, S64> && std::is_same_v<DstBT, S64>;
+    constexpr bool kIntegerConversion = !IsScalar && kSameS64 && (isPlanar ? kChannels == 1 : kChannels == 3);
+#else
+    constexpr bool kIntegerConversion    = false;
+#endif
+    same_shape::ForEachPlane<isPlanar>(
+        numPlanes, [=](int p) { DoBrightnessContrast<isPlanar, kIntegerConversion>(src, dst, sampleArg, size, p); });
 }
 
 template<bool isPlanar, typename SrcValueT, typename DstValueT, typename ArgT, bool IsScalar>
@@ -955,10 +1114,11 @@ inline void RunBrightnessContrast(cudaStream_t stream, const SrcData &srcData, c
         cuda::ImageBatchVarShapeWrap<DstValueT>       dst(dstData);
 
         int            numPlanes = dstData.uniqueFormat().numPlanes();
-        constexpr bool kPackedRGBA
-            = std::is_same_v<SrcValueT,
-                             DstValueT> && (std::is_same_v<SrcValueT, uchar4> || std::is_same_v<SrcValueT, half4>);
-        if constexpr (!isPlanar && kPackedRGBA)
+        constexpr bool kUseWideBatchedPath
+            = std::is_same_v<
+                  SrcValueT,
+                  DstValueT> && (std::is_same_v<SrcValueT, uchar4> || std::is_same_v<SrcValueT, half4> || std::is_same_v<SrcValueT, float1>);
+        if constexpr (!isPlanar && kUseWideBatchedPath)
         {
             // Amortize per-image arguments without adding packed-tail overhead to narrow images.
             if (prep.maxSize.x >= static_cast<int>(block.x) * kBatchNix)

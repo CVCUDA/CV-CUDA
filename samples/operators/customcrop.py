@@ -50,14 +50,14 @@ def main() -> None:
 
     # RectI specifies the crop region in the input image coordinate space
     rect = cvcuda.RectI(x=crop_x, y=crop_y, width=crop_w, height=crop_h)
-    # docs_tag: end_customcrop_setup
+    # End of the customcrop setup sample.
 
     # docs_tag: begin_customcrop
     # customcrop extracts a rectangular sub-region from the input tensor.
     # The output shape will be (crop_h, crop_w, channels) for an HWC input.
     output_image: cvcuda.Tensor = cvcuda.customcrop(input_image, rect)
     write_image(output_image, args.output)
-    # docs_tag: end_customcrop
+    # End of the customcrop sample.
     # docs_tag: end_main
 
 

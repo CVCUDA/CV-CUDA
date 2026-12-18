@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import math
 import argparse
 import importlib.util
 import json
@@ -116,11 +117,11 @@ def test_summarize_retains_raw_windows_and_robust_statistics():
     assert result["iterations_per_window"] == 10
     assert result["window_ns"] == [100, 200, 300]
     assert result["ns_per_call"] == [10.0, 20.0, 30.0]
-    assert result["p50_ns"] == 20.0
-    assert result["mean_ns"] == 20.0
-    assert result["stdev_ns"] == 10.0
-    assert result["p90_ns"] == 28.0
-    assert result["mad_ns"] == 10.0
+    assert math.isclose(result["p50_ns"], 20.0, rel_tol=0.0, abs_tol=0.0)
+    assert math.isclose(result["mean_ns"], 20.0, rel_tol=0.0, abs_tol=0.0)
+    assert math.isclose(result["stdev_ns"], 10.0, rel_tol=0.0, abs_tol=0.0)
+    assert math.isclose(result["p90_ns"], 28.0, rel_tol=0.0, abs_tol=0.0)
+    assert math.isclose(result["mad_ns"], 10.0, rel_tol=0.0, abs_tol=0.0)
     assert result["robust_noise_pct"] == pytest.approx(74.13)
 
 
@@ -410,3 +411,216 @@ def test_submission_chunk_rejects_the_safety_cap_plus_one():
     assert benchmark._submission_chunk_size("64") == 64
     with pytest.raises(argparse.ArgumentTypeError, match="at most 64"):
         benchmark._submission_chunk_size("65")
+
+
+def test_interference_telemetry_excludes_warmups_and_timing_overhead(monkeypatch):
+    benchmark = _load_benchmark()
+    events = []
+    clocks = {"wall": 0, "cpu": 0}
+
+    def call():
+        events.append("call")
+        clocks["wall"] += 3
+        clocks["cpu"] += 2
+
+    def snapshot():
+        events.append("snapshot")
+        clocks["wall"] += 1000
+        clocks["cpu"] += 500
+        return {"snapshot": len(events)}
+
+    monkeypatch.setattr(benchmark.time, "perf_counter_ns", lambda: clocks["wall"])
+    monkeypatch.setattr(benchmark.time, "thread_time_ns", lambda: clocks["cpu"])
+    monkeypatch.setattr(benchmark, "_interference_snapshot", snapshot)
+    monkeypatch.setattr(
+        benchmark,
+        "_interference_delta",
+        lambda before, after: {"before": before, "after": after},
+    )
+    case = benchmark._BenchmarkCase(
+        "case", "interop", 2, 2, call, lambda: None, prime_before_chunk=False
+    )
+    measured = benchmark._measure_case(case, 2, 1, interference_telemetry=True)
+    assert events == [
+        "call",
+        "call",
+        "snapshot",
+        "call",
+        "call",
+        "call",
+        "call",
+        "snapshot",
+    ]
+    assert measured["window_ns"] == [6, 6]
+    assert measured["thread_cpu_window_ns"] == [4, 4]
+    report = benchmark.build_report([measured], {}, {})
+    assert report["results"][0]["interference"] == measured["interference"]
+
+
+def test_interference_telemetry_is_opt_in(monkeypatch):
+    benchmark = _load_benchmark()
+    monkeypatch.setattr(
+        benchmark, "_interference_snapshot", lambda: pytest.fail("must not sample")
+    )
+    case = benchmark._BenchmarkCase("case", "interop", 1, 1, lambda: None, lambda: None)
+    assert "interference" not in benchmark._measure_case(case, 1, 0)
+
+
+@pytest.mark.parametrize("same_cgroup", [True, False])
+def test_interference_deltas_preserve_counter_units_and_missing_data(same_cgroup):
+    benchmark = _load_benchmark()
+    before = {
+        "thread_counters": {"minor_page_faults": 5, "involuntary_context_switches": 10},
+        "cgroup_cpu": {
+            "path": "/cpu",
+            "counters": {"nr_throttled": 3, "throttled_usec": 70},
+        },
+    }
+    after = {
+        "thread_counters": {"minor_page_faults": 7, "involuntary_context_switches": 11},
+        "cgroup_cpu": {
+            "path": "/cpu" if same_cgroup else None,
+            "counters": {"nr_throttled": 4, "throttled_usec": 90},
+        },
+    }
+    result = benchmark._interference_delta(before, after)
+    assert result["thread_counter_delta"] == {
+        "minor_page_faults": 2,
+        "involuntary_context_switches": 1,
+    }
+    assert result["cgroup_counter_delta"] == (
+        {"nr_throttled": 1, "throttled_usec": 20} if same_cgroup else None
+    )
+
+
+@pytest.mark.parametrize(
+    "membership,mount,path",
+    [
+        (
+            "0::/pod/container",
+            "31 20 0:1 / /sys/fs/cgroup rw - cgroup2 cgroup rw",
+            "/sys/fs/cgroup/pod/container",
+        ),
+        ("0::/", "31 20 0:1 / /sys/fs/cgroup rw - cgroup2 cgroup rw", "/sys/fs/cgroup"),
+        (
+            "2:cpu,cpuacct:/pod",
+            "31 20 0:1 / /sys/fs/cgroup/cpu rw - cgroup cgroup rw,cpu,cpuacct",
+            "/sys/fs/cgroup/cpu/pod",
+        ),
+        ("0::/../../host", "31 20 0:1 / /sys/fs/cgroup rw - cgroup2 cgroup rw", None),
+        (None, None, None),
+    ],
+)
+def test_cpu_cgroup_path_resolves_visible_namespace(
+    monkeypatch, membership, mount, path
+):
+    benchmark = _load_benchmark()
+    monkeypatch.setattr(
+        benchmark,
+        "_read_optional",
+        lambda filename: membership if filename.name == "cgroup" else mount,
+    )
+    assert benchmark._cpu_cgroup_path() == (Path(path) if path is not None else None)
+
+
+def test_missing_cgroup_telemetry_is_not_zero_throttling(monkeypatch):
+    benchmark = _load_benchmark()
+    monkeypatch.setattr(benchmark, "_cpu_cgroup_path", lambda: None)
+    result = benchmark._cgroup_cpu_snapshot()
+    assert result["path"] is None
+    assert result["counters"] == {}
+    assert result["cpu_max"] is None
+
+
+@pytest.mark.parametrize("invalid", ["x", "4-2", "1-2-3", "-1", "1,"])
+def test_cpu_lists_reject_invalid_ranges(invalid):
+    benchmark = _load_benchmark()
+    with pytest.raises(ValueError):
+        benchmark._parse_cpu_list(invalid)
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        None,
+        "policy",
+        "uid",
+        "partial_core",
+        "affinity",
+        "shared",
+        "other",
+        "same_pod_other",
+        "incomplete",
+        "null_competitor",
+        "false_competitor",
+        "empty_competitor",
+        "empty_shared_pool",
+        "invalid_container_map",
+        "empty_container_map",
+    ],
+)
+def test_cpu_isolation_requires_checkpoint_cpuset_and_full_unshared_core(
+    tmp_path, monkeypatch, failure
+):
+    benchmark = _load_benchmark()
+    state = {
+        "policyName": "static",
+        "defaultCpuSet": "0-1",
+        "entries": {"pod": {"build-container": "2-3,6-7"}},
+    }
+    if failure == "policy":
+        state["policyName"] = "none"
+    elif failure == "partial_core":
+        state["entries"]["pod"]["build-container"] = "2-3"
+    elif failure == "shared":
+        state["defaultCpuSet"] = "0-2"
+    elif failure == "other":
+        state["entries"]["other"] = {"jnlp": "6"}
+    elif failure == "same_pod_other":
+        state["entries"]["pod"]["set-up-agent"] = "2,6"
+    elif failure == "incomplete":
+        del state["defaultCpuSet"]
+    elif failure in ("null_competitor", "false_competitor", "empty_competitor"):
+        value = {
+            "null_competitor": None,
+            "false_competitor": False,
+            "empty_competitor": "",
+        }[failure]
+        state["entries"]["other"] = {"worker": value}
+    elif failure == "empty_shared_pool":
+        state["defaultCpuSet"] = ""
+    elif failure in ("invalid_container_map", "empty_container_map"):
+        state["entries"]["other"] = {
+            "invalid_container_map": None,
+            "empty_container_map": {},
+        }[failure]
+    checkpoint = tmp_path / "state.json"
+    checkpoint.write_text(json.dumps(state))
+    monkeypatch.setenv("K8S_POD_UID", "other" if failure == "uid" else "pod")
+    allocation = benchmark._parse_cpu_list(state["entries"]["pod"]["build-container"])
+    monkeypatch.setattr(
+        benchmark.os,
+        "sched_getaffinity",
+        lambda thread: {2} if failure == "affinity" else allocation,
+    )
+    read_text = benchmark.Path.read_text
+
+    def read(path, **kwargs):
+        return (
+            "2,6" if path.name == "thread_siblings_list" else read_text(path, **kwargs)
+        )
+
+    monkeypatch.setattr(benchmark.Path, "read_text", read)
+    if failure:
+        with pytest.raises(ValueError, match="CPU isolation"):
+            benchmark._verify_cpu_isolation(checkpoint, 2)
+    else:
+        record = benchmark._verify_cpu_isolation(checkpoint, 2)
+        assert record["allocated_cpus"] == [2, 3, 6, 7]
+        assert record["thread_siblings"] == [2, 6]
+
+
+def test_cpu_isolation_requires_readable_checkpoint(tmp_path):
+    benchmark = _load_benchmark()
+    with pytest.raises(OSError):
+        benchmark._verify_cpu_isolation(tmp_path / "missing", 2)

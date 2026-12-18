@@ -90,6 +90,17 @@ def timer(tag: str) -> Generator[None, None, None]:
     print("--------------------------------")
 
 
+def _validate_output_paths(parser, output_paths, supported_formats):
+    for output_path in output_paths:
+        if output_path.parent and not output_path.parent.exists():
+            parser.error(f"Output directory does not exist: {output_path.parent}")
+        if output_path.suffix.lower() not in supported_formats:
+            parser.error(
+                f"Unsupported output format: {output_path.suffix}. "
+                f"Supported formats: {', '.join(sorted(supported_formats))}"
+            )
+
+
 def main() -> None:
     """Hello world CV-CUDA application."""
     with timer("Parse Arguments"):
@@ -157,14 +168,7 @@ def main() -> None:
                 )
 
         # Validate output paths
-        for output_path in output_paths:
-            if output_path.parent and not output_path.parent.exists():
-                parser.error(f"Output directory does not exist: {output_path.parent}")
-            if output_path.suffix.lower() not in supported_formats:
-                parser.error(
-                    f"Unsupported output format: {output_path.suffix}. "
-                    f"Supported formats: {', '.join(sorted(supported_formats))}"
-                )
+        _validate_output_paths(parser, output_paths, supported_formats)
 
         # Validate that number of inputs matches number of outputs
         if len(input_paths) != len(output_paths):

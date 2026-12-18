@@ -113,6 +113,59 @@ TEST(OpSolarize, varshape_correct_output)
     ew::RunVarShapeCorrect([](uint8_t v) { return SolarizeScalarGold<uint8_t>(v, 100.0); }, invokeThr(100.0));
 }
 
+TEST(OpSolarize, u8_c1_varshape_correct_output)
+{
+    constexpr double threshold = 127.5;
+    ew::RunVarShapeCorrectTyped<uint8_t>(
+        nvcv::FMT_U8, [](uint8_t v) { return SolarizeScalarGold(v, threshold); }, invokeThr(threshold));
+}
+
+TEST(OpSolarize, u16_varshape_all_values_and_threshold_boundaries)
+{
+    const double     inf = std::numeric_limits<double>::infinity();
+    const std::array thresholds{
+        -inf,
+        -std::numeric_limits<double>::max(),
+        -1.0,
+        -0.0,
+        0.0,
+        std::nextafter(0.0, inf),
+        0.5,
+        1.0,
+        std::nextafter(1.0, inf),
+        32767.5,
+        std::nextafter(32768.0, -inf),
+        32768.0,
+        std::nextafter(32768.0, inf),
+        65535.0,
+        std::nextafter(65535.0, inf),
+        65535.5,
+        65536.0,
+        std::numeric_limits<double>::max(),
+        inf,
+        std::numeric_limits<double>::quiet_NaN(),
+    };
+    for (double threshold : thresholds)
+    {
+        SCOPED_TRACE(threshold);
+        ew::RunVarShapeCorrectBufferTyped<uint16_t>(
+            nvcv::FMT_U16,
+            [threshold](const std::vector<uint16_t> &in, int)
+            {
+                std::vector<uint16_t> gold(in.size());
+                for (size_t i = 0; i < in.size(); ++i)
+                {
+                    gold[i] = SolarizeScalarGold(in[i], threshold);
+                }
+                return gold;
+            },
+            invokeThr(threshold), 0,
+            // The deterministic sequence visits all 65536 U16 values before repeating. Each
+            // image exceeds that period, with odd widths to retain padded-row coverage.
+            {257, 259, 263}, {257, 257, 257});
+    }
+}
+
 TEST(OpSolarize, threshold_normalization_covers_round_up_and_nan)
 {
     const double justAboveHalf = std::nextafter(0.5, 1.0);
@@ -806,4 +859,161 @@ TEST(OpSolarize, tensor_f64_threshold_compare_stays_double)
 TEST(OpSolarize_Negative, create_null_handle)
 {
     EXPECT_EQ(NVCV_ERROR_INVALID_ARGUMENT, cvcudaSolarizeCreate(nullptr));
+}
+
+namespace {
+
+struct SolarizeGoldImageLayout
+{
+    size_t offset;
+    size_t rowStride;
+    size_t planeStride;
+    int    planes;
+    int    height;
+    int    rowElements;
+};
+
+template<typename T>
+void FillSolarizeImageInput(std::vector<uint8_t> &input, const SolarizeGoldImageLayout &layout,
+                            const std::vector<T> &values, size_t sample)
+{
+    for (int p = 0; p < layout.planes; ++p)
+        for (int y = 0; y < layout.height; ++y)
+            for (int x = 0; x < layout.rowElements; ++x)
+            {
+                const T      value = values[(x + 3 * y + p + sample) % values.size()];
+                const size_t pos   = layout.offset + p * layout.planeStride + y * layout.rowStride + x * sizeof(T);
+                std::memcpy(input.data() + pos, &value, sizeof(T));
+            }
+}
+
+template<typename T>
+void ApplySolarizeImageGold(std::vector<uint8_t> &gold, const std::vector<uint8_t> &input,
+                            const SolarizeGoldImageLayout &layout, double threshold)
+{
+    for (int p = 0; p < layout.planes; ++p)
+        for (int y = 0; y < layout.height; ++y)
+            for (int x = 0; x < layout.rowElements; ++x)
+            {
+                const size_t pos = layout.offset + p * layout.planeStride + y * layout.rowStride + x * sizeof(T);
+                T            value;
+                std::memcpy(&value, input.data() + pos, sizeof(T));
+                const T expected = SolarizeScalarGold(value, threshold);
+                std::memcpy(gold.data() + pos, &expected, sizeof(T));
+            }
+}
+
+template<typename Input>
+void SubmitSolarizeWithoutThrow(const cvcuda::Solarize &op, const Input &src, const Input &dst, double threshold)
+{
+    ASSERT_NO_THROW(op(nullptr, src, dst, threshold));
+}
+
+template<typename T>
+void RunSolarizeWrappedVarShapeGold(nvcv::ImageFormat format, int baseOffset, const std::vector<T> &values,
+                                    const std::vector<double> &thresholds)
+{
+    const std::array<int, 5>               widths{1, 2, 17, 36, 37};
+    const std::array<int, 5>               heights{1, 2, 3, 2, 4};
+    const int                              planes           = format.numPlanes();
+    const int                              channelsPerPlane = format.numChannels() / planes;
+    std::array<SolarizeGoldImageLayout, 5> layouts{};
+    size_t                                 bytes = baseOffset;
+    for (size_t n = 0; n < widths.size(); ++n)
+    {
+        const int    rowElements = widths[n] * channelsPerPlane;
+        const size_t rowStride   = (rowElements + 5) * sizeof(T);
+        const size_t planeStride = rowStride * heights[n] + sizeof(T);
+        layouts[n]               = {bytes, rowStride, planeStride, planes, heights[n], rowElements};
+        bytes += planes * planeStride + sizeof(T);
+    }
+    NVCVByte *srcPtr{};
+    NVCVByte *dstPtr{};
+    ASSERT_EQ(cudaSuccess, cudaMalloc(&srcPtr, bytes));
+    ASSERT_EQ(cudaSuccess, cudaMalloc(&dstPtr, bytes));
+    nvcv::ImageBatchVarShape src(widths.size());
+    nvcv::ImageBatchVarShape dst(widths.size());
+    auto                     wrap = [&](NVCVByte *ptr, size_t n)
+    {
+        nvcv::ImageDataStridedCuda::Buffer buffer{};
+        buffer.numPlanes = planes;
+        for (int p = 0; p < planes; ++p)
+        {
+            buffer.planes[p].width     = widths[n];
+            buffer.planes[p].height    = heights[n];
+            buffer.planes[p].rowStride = static_cast<int32_t>(layouts[n].rowStride);
+            buffer.planes[p].basePtr   = ptr + layouts[n].offset + p * layouts[n].planeStride;
+        }
+        return nvcv::ImageWrapData(nvcv::ImageDataStridedCuda{format, buffer});
+    };
+    for (size_t n = 0; n < widths.size(); ++n)
+    {
+        src.pushBack(wrap(srcPtr, n));
+        dst.pushBack(wrap(dstPtr, n));
+    }
+    std::vector<uint8_t> input(bytes, 0x3D);
+    for (size_t n = 0; n < widths.size(); ++n) FillSolarizeImageInput(input, layouts[n], values, n);
+    for (bool inPlace : {false, true})
+        for (double threshold : thresholds)
+        {
+            SCOPED_TRACE(testing::Message() << format << ':' << baseOffset << ':' << inPlace << ':' << threshold);
+            std::vector<uint8_t> gold = inPlace ? input : std::vector<uint8_t>(bytes, 0xA5);
+            for (size_t n = 0; n < widths.size(); ++n) ApplySolarizeImageGold<T>(gold, input, layouts[n], threshold);
+            ASSERT_EQ(cudaSuccess, cudaMemcpy(srcPtr, input.data(), bytes, cudaMemcpyHostToDevice));
+            ASSERT_EQ(cudaSuccess, cudaMemset(dstPtr, 0xA5, bytes));
+            cvcuda::Solarize op;
+            ASSERT_NO_FATAL_FAILURE(SubmitSolarizeWithoutThrow(op, src, inPlace ? src : dst, threshold));
+            ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(nullptr));
+            std::vector<uint8_t> actual(bytes);
+            ASSERT_EQ(cudaSuccess, cudaMemcpy(actual.data(), inPlace ? srcPtr : dstPtr, bytes, cudaMemcpyDeviceToHost));
+            EXPECT_EQ(gold, actual);
+            if (!inPlace)
+            {
+                ASSERT_EQ(cudaSuccess, cudaMemcpy(actual.data(), srcPtr, bytes, cudaMemcpyDeviceToHost));
+                EXPECT_EQ(input, actual);
+            }
+        }
+    ASSERT_EQ(cudaSuccess, cudaFree(srcPtr));
+    ASSERT_EQ(cudaSuccess, cudaFree(dstPtr));
+}
+
+} // namespace
+
+TEST(OpSolarize, planar_u16_tensor_cpu_gold)
+{
+    const nvcv::ImageFormat rgb{
+        NVCV_DETAIL_MAKE_COLOR_FMT3(RGB, UNDEFINED, PL, UNSIGNED, XYZ1, ASSOCIATED, X16, X16, X16)};
+    ew::RunTensorCorrect<uint16_t>(17, 3, 2, rgb, goldFor(uint16_t{}), invokeFor(uint16_t{}));
+}
+
+TEST(OpSolarize, planar_f64_varshape_cpu_gold)
+{
+    const nvcv::ImageFormat rgb{
+        NVCV_DETAIL_MAKE_COLOR_FMT3(RGB, UNDEFINED, PL, FLOAT, XYZ1, ASSOCIATED, X64, X64, X64)};
+    ASSERT_NO_FATAL_FAILURE(RunSolarizeWrappedVarShapeGold(
+        rgb, sizeof(double), std::vector<double>{0., 0.25, 0.5, 0.75, 1.}, std::vector<double>{0.5}));
+}
+
+TEST(OpSolarize, u8_varshape_word_alignment_tails_and_thresholds)
+{
+    const double               inf = std::numeric_limits<double>::infinity();
+    const std::vector<uint8_t> values{0, 1, 127, 128, 129, 254, 255};
+    const std::vector<double>  thresholds{-inf,
+                                         -1.,
+                                         -0.,
+                                         0.,
+                                         std::nextafter(0., inf),
+                                         0.5,
+                                         1.,
+                                         std::nextafter(1., inf),
+                                         127.5,
+                                         128.,
+                                         255.,
+                                         std::nextafter(255., inf),
+                                         255.5,
+                                         inf,
+                                         std::numeric_limits<double>::quiet_NaN()};
+    for (auto format : {nvcv::FMT_U8, nvcv::FMT_RGB8})
+        for (int offset : {0, 1})
+            ASSERT_NO_FATAL_FAILURE(RunSolarizeWrappedVarShapeGold(format, offset, values, thresholds));
 }

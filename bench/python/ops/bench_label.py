@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import cvcuda  # noqa: E402
 from python_bench_utils import (  # noqa: E402
+    get_layout,
     parse_shape,
     get_dtype,
     get_dtype_size,
@@ -32,17 +33,62 @@ from python_bench_utils import (  # noqa: E402
 )
 
 
+def _label_optional_tensors(
+    samples, dtype, device_id, run_choice, tensor_shape, tensor_layout
+):
+    bg_label = None
+    min_thresh = None
+    max_thresh = None
+    min_size = None
+    mask = None
+
+    if "BG" in run_choice:
+        bg_label = create_tensor(
+            (samples,), dtype, device_id, layout="N", fill_mode="lcg"
+        )
+    if "MIN" in run_choice:
+        min_thresh = create_tensor(
+            (samples,), dtype, device_id, layout="N", fill_mode=64
+        )
+    if "MAX" in run_choice:
+        max_thresh = create_tensor(
+            (samples,), dtype, device_id, layout="N", fill_mode=192
+        )
+    if "ISLAND" in run_choice:
+        min_size = create_tensor(
+            (samples,), cvcuda.Type.S32, device_id, layout="N", fill_mode=16
+        )
+    if "MASK" in run_choice:
+        mask = create_tensor(
+            tensor_shape,
+            cvcuda.Type.U8,
+            device_id,
+            layout=tensor_layout,
+            fill_mode="checkerboard",
+        )
+
+    count_tensor = None
+    stats_tensor = None
+
+    if "COUNT" in run_choice:
+        count_tensor = create_tensor(
+            (samples,), cvcuda.Type.S32, device_id, layout="N", fill_mode=0
+        )
+    if "STAT" in run_choice:
+        stats_tensor = create_tensor(
+            (samples, 10000, 7), cvcuda.Type.S32, device_id, layout="NMA", fill_mode=0
+        )
+    return bg_label, min_thresh, max_thresh, min_size, mask, count_tensor, stats_tensor
+
+
 def label(state):
     """Label operator benchmark matching C++ BenchLabel.cpp"""
 
     N, H, W = parse_shape(state.get_string("shape"))
     dtype = get_dtype(state.get_string("InOutDataType"))
-    runChoice = state.get_string("runChoice")
+    run_choice = state.get_string("runChoice")
     device_id = state.get_device()
-    try:
-        layout = state.get_string("layout")
-    except (KeyError, RuntimeError):
-        layout = "NHWC"
+    layout = get_layout(state)
 
     if layout not in ("NHWC", "NCHW", "NCHW_FAKE"):
         state.skip("Label benchmark supports only NHWC, NCHW, and NCHW_FAKE layouts")
@@ -51,8 +97,8 @@ def label(state):
     is_planar = layout == "NCHW"
     is_fake_planar = layout == "NCHW_FAKE"
 
-    if runChoice == "DEFAULT":
-        runChoice = ""
+    if run_choice == "DEFAULT":
+        run_choice = ""
 
     dtype_size = get_dtype_size(dtype)
     image_bytes = N * H * W * dtype_size
@@ -75,46 +121,15 @@ def label(state):
         tensor_shape, cvcuda.Type.S32, device_id, layout=tensor_layout, fill_mode=0
     )
 
-    bgLabel = None
-    minThresh = None
-    maxThresh = None
-    minSize = None
-    mask = None
-
-    if "BG" in runChoice:
-        bgLabel = create_tensor((N,), dtype, device_id, layout="N", fill_mode="lcg")
-    if "MIN" in runChoice:
-        minThresh = create_tensor((N,), dtype, device_id, layout="N", fill_mode=64)
-    if "MAX" in runChoice:
-        maxThresh = create_tensor((N,), dtype, device_id, layout="N", fill_mode=192)
-    if "ISLAND" in runChoice:
-        minSize = create_tensor(
-            (N,), cvcuda.Type.S32, device_id, layout="N", fill_mode=16
+    bg_label, min_thresh, max_thresh, min_size, mask, count_tensor, stats_tensor = (
+        _label_optional_tensors(
+            N, dtype, device_id, run_choice, tensor_shape, tensor_layout
         )
-    if "MASK" in runChoice:
-        mask = create_tensor(
-            tensor_shape,
-            cvcuda.Type.U8,
-            device_id,
-            layout=tensor_layout,
-            fill_mode="checkerboard",
-        )
-
-    countTensor = None
-    statsTensor = None
-
-    if "COUNT" in runChoice:
-        countTensor = create_tensor(
-            (N,), cvcuda.Type.S32, device_id, layout="N", fill_mode=0
-        )
-    if "STAT" in runChoice:
-        statsTensor = create_tensor(
-            (N, 10000, 7), cvcuda.Type.S32, device_id, layout="NMA", fill_mode=0
-        )
+    )
 
     conn = cvcuda.ConnectivityType.CONNECTIVITY_4_2D
     alab = cvcuda.LABEL.FAST
-    mType = cvcuda.LabelMaskType.REMOVE_ISLANDS_OUTSIDE_MASK_ONLY
+    mask_type = cvcuda.LabelMaskType.REMOVE_ISLANDS_OUTSIDE_MASK_ONLY
 
     get_stream = create_stream_cache()
 
@@ -138,16 +153,16 @@ def label(state):
                 cvcuda.reformat_into(inter_mask, mask, stream=stream)
             cvcuda.label_into(
                 inter_dst,
-                countTensor,
-                statsTensor,
+                count_tensor,
+                stats_tensor,
                 inter_src,
                 connectivity=conn,
                 assign_labels=alab,
-                mask_type=mType,
-                bg_label=bgLabel,
-                min_thresh=minThresh,
-                max_thresh=maxThresh,
-                min_size=minSize,
+                mask_type=mask_type,
+                bg_label=bg_label,
+                min_thresh=min_thresh,
+                max_thresh=max_thresh,
+                min_size=min_size,
                 mask=inter_mask,
                 stream=stream,
             )
@@ -158,16 +173,16 @@ def label(state):
     def run(launch):
         cvcuda.label_into(
             dst,
-            countTensor,
-            statsTensor,
+            count_tensor,
+            stats_tensor,
             src,
             connectivity=conn,
             assign_labels=alab,
-            mask_type=mType,
-            bg_label=bgLabel,
-            min_thresh=minThresh,
-            max_thresh=maxThresh,
-            min_size=minSize,
+            mask_type=mask_type,
+            bg_label=bg_label,
+            min_thresh=min_thresh,
+            max_thresh=max_thresh,
+            min_size=min_size,
             mask=mask,
             stream=get_stream(launch),
         )

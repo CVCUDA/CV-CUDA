@@ -129,6 +129,26 @@ are found, but there are additional common labels:
 * ``D`` - Depth (3D spatial dimension)
 * ``F`` - Frames (temporal depth for video)
 
+Wrapping External Buffers
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Tensors wrapping external CUDA buffers retain the buffer owner without copying
+its data. Reshaped views retain that owner too, so the original producer and
+tensor may be released while a view is still in use. This does not synchronize
+subsequent producer writes; callers must still follow the producer's stream
+ordering requirements.
+
+BFloat16 Tensors
+~~~~~~~~~~~~~~~~
+
+``cvcuda.Type.BF16`` (and ``_2BF16``, ``_3BF16``, ``_4BF16``) describes bfloat16
+elements: 1 sign, 8 exponent and 7 fraction bits. NumPy has no bfloat16 dtype, so
+these constants and the ``dtype`` of a BF16 tensor are :py:class:`Type <cvcuda.Type>`
+values rather than ``numpy.dtype`` objects. BF16 buffers are exchanged through
+DLPack, for example ``torch.from_dlpack(tensor.cuda())``. The CUDA array interface
+cannot describe bfloat16, so BF16 buffers do not expose ``__cuda_array_interface__``.
+Operators accept BF16 only where their documentation lists it.
+
 Creating Tensors
 ~~~~~~~~~~~~~~~~
 

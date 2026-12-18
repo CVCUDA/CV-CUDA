@@ -74,7 +74,7 @@ TEST(StreamCacheItemAllocator, BasicTest)
 {
     ItemAlloc                        alloc;
     std::vector<ItemAlloc::item_t *> items;
-    std::mt19937_64                  rng;
+    std::mt19937_64                  rng; // NOSONAR: test data only.
     std::bernoulli_distribution      action;
     for (int i = 0; i < 1000; i++)
     {

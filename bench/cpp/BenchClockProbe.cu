@@ -193,12 +193,12 @@ static SmClockMeasurement measureSmClockMHz()
 
 } // namespace
 
-void verifyExpectedSmClock()
+int verifyExpectedSmClock()
 {
     const char *rawExpected = std::getenv("CVCUDA_BENCH_EXPECT_SM_CLOCK_MHZ");
     if (rawExpected == nullptr)
     {
-        return;
+        return 0;
     }
 
     int expected = 0;
@@ -247,6 +247,7 @@ void verifyExpectedSmClock()
         std::_Exit(EXIT_FAILURE);
     }
     emitSmClockMessage(std::cout, kVerifiedPrefix, std::to_string(measured) + " MHz");
+    return expected;
 }
 
 } // namespace benchutils

@@ -49,6 +49,7 @@ modify_and_update_template() {
     sed -i 's/\(.*(\s*c\s*)\).*\(NVIDIA.*\)/\1'" $year "'\2/' "$destination"
     sed -i "s/__OPNAMECAP__/$cap_name/g" "$destination"
     sed -i "s/__OPNAMELOW__/$low_name/g" "$destination"
+    sed -i "s/benchmark_operator_template/$low_name/g" "$destination"
     sed -i "s/__OPNAMESPACE__/$spaced_name/g" "$destination"
     sed -i "s/__OPNAMEUPPER__/$upper_name/g" "$destination"
     return $?

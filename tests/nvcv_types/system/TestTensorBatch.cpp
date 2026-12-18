@@ -92,7 +92,7 @@ TEST(TensorBatch, create)
 
 TEST(TensorBatch, ref_counting)
 {
-    std::mt19937 rg{231};
+    std::mt19937 rg{231}; // NOSONAR: test data only.
     nvcv::Tensor tensor = GetRandomTensor(rg, nvcv::FMT_RGB8);
     {
         auto              reqs = nvcv::TensorBatch::CalcRequirements(1);
@@ -131,7 +131,7 @@ TEST(TensorBatch, properties)
 {
     int32_t                   capacity = 32;
     std::vector<nvcv::Tensor> tensors(capacity / 2);
-    std::mt19937              rg{321};
+    std::mt19937              rg{321}; // NOSONAR: test data only.
     for (int i = 0; i < capacity / 2; ++i)
     {
         tensors[i] = GetRandomTensor(rg, nvcv::FMT_RGB8);
@@ -166,7 +166,7 @@ TEST(TensorBatch, user_pointer)
 
 TEST(TensorBatch, consistency_validation)
 {
-    std::mt19937 rg{321};
+    std::mt19937 rg{321}; // NOSONAR: test data only.
     auto         base_tensor = GetRandomTensor(rg, nvcv::FMT_RGB8);
 
     auto test_inconsistency = [&base_tensor](int32_t rank, nvcv::DataType dtype, nvcv::TensorLayout layout)
@@ -189,7 +189,7 @@ TEST(TensorBatch, push_in_parts)
     const int32_t             iters    = 20;
     const int32_t             capacity = iters * (iters + 1) / 2;
     std::vector<nvcv::Tensor> tensors(capacity);
-    std::mt19937              rg{123};
+    std::mt19937              rg{123}; // NOSONAR: test data only.
     for (int32_t i = 0; i < capacity; ++i)
     {
         tensors[i] = GetRandomTensor(rg, nvcv::FMT_RGB8);
@@ -227,7 +227,7 @@ TEST(TensorBatch, push_in_parts)
 TEST(TensorBatch, push_the_same_tensor)
 {
     const int                 numMul = 32;
-    std::mt19937              rg{123};
+    std::mt19937              rg{123}; // NOSONAR: test data only.
     auto                      tensor = GetRandomTensor(rg, nvcv::FMT_RGB8);
     std::vector<nvcv::Tensor> tensors;
     for (int i = 0; i < numMul; ++i)
@@ -249,7 +249,7 @@ TEST(TensorBatch, clear)
 {
     const int32_t             capacity = 32;
     std::vector<nvcv::Tensor> tensors(capacity);
-    std::mt19937              rg{123};
+    std::mt19937              rg{123}; // NOSONAR: test data only.
     for (int32_t i = 0; i < capacity; ++i)
     {
         tensors[i] = GetRandomTensor(rg, nvcv::FMT_RGB8);
@@ -275,7 +275,7 @@ TEST(TensorBatch, pop_tensors)
 {
     const int32_t             capacity = 32;
     std::vector<nvcv::Tensor> tensors(capacity);
-    std::mt19937              rg{123};
+    std::mt19937              rg{123}; // NOSONAR: test data only.
     for (int32_t i = 0; i < capacity; ++i)
     {
         tensors[i] = GetRandomTensor(rg, nvcv::FMT_RGB8);
@@ -384,7 +384,7 @@ TEST(TensorBatch, iterator_arithm)
 {
     int32_t                   capacity = 4;
     std::vector<nvcv::Tensor> tensors(capacity);
-    std::mt19937              rg{321};
+    std::mt19937              rg{321}; // NOSONAR: test data only.
     for (int i = 0; i < capacity; ++i)
     {
         tensors[i] = GetRandomTensor(rg, nvcv::FMT_RGB8);
@@ -418,7 +418,7 @@ TEST(TensorBatch, indexing_and_iterating)
 {
     int32_t                   capacity = 32;
     std::vector<nvcv::Tensor> tensors(capacity);
-    std::mt19937              rg{321};
+    std::mt19937              rg{321}; // NOSONAR: test data only.
     for (int i = 0; i < capacity; ++i)
     {
         tensors[i] = GetRandomTensor(rg, nvcv::FMT_RGB8);
@@ -445,7 +445,7 @@ TEST(TensorBatch, set_tensor)
 {
     int32_t                   capacity = 32;
     std::vector<nvcv::Tensor> tensors(capacity);
-    std::mt19937              rg{321};
+    std::mt19937              rg{321}; // NOSONAR: test data only.
     for (int i = 0; i < capacity; ++i)
     {
         tensors[i] = GetRandomTensor(rg, nvcv::FMT_RGB8);

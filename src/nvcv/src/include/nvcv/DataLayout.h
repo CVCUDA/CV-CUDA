@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2022-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -263,7 +263,8 @@ typedef enum
     NVCV_DATA_KIND_UNSIGNED,         /**< Channels are unsigned integer values. */
     NVCV_DATA_KIND_SIGNED,           /**< Channels are signed integer values. */
     NVCV_DATA_KIND_FLOAT,            /**< Channels are floating point values. */
-    NVCV_DATA_KIND_COMPLEX           /**< Channels are complex values. */
+    NVCV_DATA_KIND_COMPLEX,          /**< Channels are complex values. */
+    NVCV_DATA_KIND_BFLOAT            /**< Channels are 16-bit Brain floating-point values. */
 } NVCVDataKind;
 
 /** Defines how the 2D plane pixels are laid out in memory.

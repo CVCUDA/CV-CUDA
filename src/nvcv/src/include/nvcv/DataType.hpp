@@ -173,6 +173,15 @@ constexpr DataType TYPE_3S32{NVCV_DATA_TYPE_3S32};
 /** Four interleaved channels of signed 32-bit values. */
 constexpr DataType TYPE_4S32{NVCV_DATA_TYPE_4S32};
 
+/** One channel of 16-bit bfloat16 value (1 sign, 8 exponent and 7 fraction bits). */
+constexpr DataType TYPE_BF16{NVCV_DATA_TYPE_BF16};
+/** Two interleaved channels of 16-bit bfloat16 values. */
+constexpr DataType TYPE_2BF16{NVCV_DATA_TYPE_2BF16};
+/** Three interleaved channels of 16-bit bfloat16 values. */
+constexpr DataType TYPE_3BF16{NVCV_DATA_TYPE_3BF16};
+/** Four interleaved channels of 16-bit bfloat16 values. */
+constexpr DataType TYPE_4BF16{NVCV_DATA_TYPE_4BF16};
+
 /** One channel of 16-bit IEEE 754 floating-point value. */
 constexpr DataType TYPE_F16{NVCV_DATA_TYPE_F16};
 /** Two interleaved channels of 16-bit IEEE 754 floating-point values. */

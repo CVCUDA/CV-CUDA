@@ -287,6 +287,10 @@ std::shared_ptr<Tensor> Tensor::ReshapeTensor(Tensor &tensor, Shape shape, std::
     nvcv::Tensor new_tensor_impl  = tensor_impl.reshape(new_tensor_shape);
     auto         new_tensor       = std::shared_ptr<Tensor>( // NOSONAR: constructor is private.
         new Tensor(std::move(new_tensor_impl), tensor.key()));
+    if (tensor.m_wrappedObject)
+    {
+        new_tensor->m_wrappedObject = tensor.m_wrappedObject;
+    }
 #ifdef NB_FREE_THREADED
     new_tensor->shareSubmissionStates(tensor);
 #endif
@@ -447,7 +451,7 @@ auto Tensor::key() const -> const IKey &
 }
 
 static py::object ToPython(const nvcv::TensorData &tensorData, py::object owner,
-                           Resource::ExportStreamState exportStream)
+                           Resource::ExportStreamState exportStream, const BufferAllocation *ownedBuffer)
 {
     auto stridedData = tensorData.cast<nvcv::TensorDataStrided>();
     if (!stridedData)
@@ -455,9 +459,16 @@ static py::object ToPython(const nvcv::TensorData &tensorData, py::object owner,
         throw TensorError("Only tensors with pitch-linear data can be exported");
     }
 
-    DLPackTensor dlTensor(*stridedData);
+    std::optional<int> owningDevice;
+    if (ownedBuffer
+        && static_cast<const void *>(stridedData->basePtr()) == static_cast<const void *>(ownedBuffer->data.get()))
+    {
+        owningDevice = ownedBuffer->device;
+    }
+
+    DLPackTensor dlTensor(*stridedData, owningDevice);
     return ExternalBuffer::Create(std::move(dlTensor), std::move(owner), std::move(exportStream.handle),
-                                  std::move(exportStream.owner));
+                                  std::move(exportStream.owner), owningDevice.has_value());
 }
 
 py::object Tensor::cuda() const
@@ -470,7 +481,7 @@ py::object Tensor::cuda() const
 
     // Note: we can't cache the returned ExternalBuffer because it is holding
     // a reference to us. Doing so would lead to mem leaks.
-    return ToPython(tensorData, py::cast(SharedContainerFrom(*this)), std::move(exportStream));
+    return ToPython(tensorData, py::cast(SharedContainerFrom(*this)), std::move(exportStream), m_buffer.get());
 }
 
 std::ostream &operator<<(std::ostream &out, const Tensor &tensor)

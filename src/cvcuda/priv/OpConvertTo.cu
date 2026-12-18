@@ -41,6 +41,7 @@
 #include <nvcv/util/Math.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <type_traits>
 
@@ -53,6 +54,33 @@ namespace {
 using uchar  = unsigned char;
 using schar  = signed char;
 using ushort = unsigned short;
+
+static bool ValidateConvertToAddressing(const nvcv::TensorDataStridedCuda &data)
+{
+    int64_t lastByte = data.dtype().strideBytes() - 1;
+    bool    narrow   = true;
+    for (int dimension = 0; dimension < data.rank(); ++dimension)
+    {
+        const int64_t extent = data.shape(dimension);
+        const int64_t stride = data.stride(dimension);
+        if (extent <= 0 || (extent > 1 && stride < 0))
+        {
+            throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT,
+                                  "ConvertTo requires positive extents and nonnegative strides");
+        }
+        narrow = narrow && stride >= 0 && stride <= INT32_MAX;
+        if (extent == 1)
+        {
+            continue;
+        }
+        if (stride != 0 && extent - 1 > (INT64_MAX - lastByte) / stride)
+        {
+            throw nvcv::Exception(nvcv::Status::ERROR_OVERFLOW, "ConvertTo tensor address exceeds signed 64-bit range");
+        }
+        lastByte += (extent - 1) * stride;
+    }
+    return narrow && lastByte <= INT32_MAX;
+}
 
 // True when a kWrap=true kernel instantiation differs from kWrap=false.
 // Float destinations do not clip so wrap is inert; S32 is rejected at the API layer
@@ -150,6 +178,66 @@ __global__ void ConvertFormat(SrcWrapper src, DstWrapper dst, UnOp op, int2 size
     }
 }
 
+template<int Channels, class SourcePixel, class SrcWrapper, class DstWrapper, class UnOp>
+__global__ void ConvertFormat64(SrcWrapper src, DstWrapper dst, UnOp op, int2 size, int64_t samples)
+{
+    const int64_t firstRow    = static_cast<int64_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+    const int64_t firstColumn = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t rowStep     = static_cast<int64_t>(gridDim.y) * blockDim.y;
+    const int64_t columnStep  = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t sample = blockIdx.z; sample < samples;)
+    {
+        for (int64_t row = firstRow; row < size.y; row += rowStep)
+        {
+            for (int64_t column = firstColumn; column < size.x; column += columnStep)
+            {
+                SourcePixel sourcePixel{};
+#pragma unroll
+                for (int channel = 0; channel < Channels; ++channel)
+                {
+                    cuda::GetElement(sourcePixel, channel) = *src.ptr(sample, row, column * Channels + channel);
+                }
+                const auto destinationPixel = op(sourcePixel);
+#pragma unroll
+                for (int channel = 0; channel < Channels; ++channel)
+                {
+                    *dst.ptr(sample, row, column * Channels + channel) = cuda::GetElement(destinationPixel, channel);
+                }
+            }
+        }
+        if (samples - sample <= gridDim.z)
+        {
+            break;
+        }
+        sample += gridDim.z;
+    }
+}
+
+template<typename Source, typename Destination, int Channels, bool Wrap>
+void ConvertToScale64(const nvcv::TensorDataStridedCuda &inData, const nvcv::TensorDataStridedCuda &outData,
+                      const nvcv::TensorDataAccessStridedImagePlanar &inAccess,
+                      const nvcv::TensorDataAccessStridedImagePlanar &outAccess, double alpha, double beta,
+                      bool truncate, cudaStream_t stream)
+{
+    using SourcePixel      = cuda::MakeType<Source, Channels>;
+    using DestinationPixel = cuda::MakeType<Destination, Channels>;
+    using Coefficient      = decltype(float() * Source() * Destination());
+    const int2    size     = {static_cast<int>(inAccess.numCols()), static_cast<int>(inAccess.numRows())};
+    const int64_t samples  = inAccess.numSamples();
+    cuda::Tensor3DWrap<const Source, int64_t> source(inData.basePtr(), samples > 1 ? inAccess.sampleStride() : 0,
+                                                     size.y > 1 ? inAccess.rowStride() : 0);
+    cuda::Tensor3DWrap<Destination, int64_t>  destination(outData.basePtr(), samples > 1 ? outAccess.sampleStride() : 0,
+                                                         size.y > 1 ? outAccess.rowStride() : 0);
+    const Convertor<SourcePixel, DestinationPixel, Coefficient, Wrap> operation{
+        cuda::SaturateCast<Coefficient>(alpha), cuda::SaturateCast<Coefficient>(beta), truncate};
+    const dim3 block(32, 8);
+    const dim3 grid(static_cast<unsigned int>(std::min<int64_t>(util::DivUp<int64_t>(size.x, block.x), 65535)),
+                    static_cast<unsigned int>(std::min<int64_t>(util::DivUp<int64_t>(size.y, block.y), 65535)),
+                    static_cast<unsigned int>(std::min<int64_t>(samples, 65535)));
+    ConvertFormat64<Channels, SourcePixel><<<grid, block, 0, stream>>>(source, destination, operation, size, samples);
+    NVCV_CHECK_THROW(cudaGetLastError());
+}
+
 inline int CurrentDeviceSMOrZero()
 {
     int sm = 0;
@@ -198,9 +286,9 @@ __global__ void __launch_bounds__(kPlanarBulkThreads)
 
 inline bool TryConvertPlanarU8F32Bulk(const nvcv::TensorDataStridedCuda &inData,
                                       const nvcv::TensorDataStridedCuda &outData, double alpha, double beta,
-                                      cudaStream_t stream)
+                                      cudaStream_t stream, int sm)
 {
-    if (CurrentDeviceSMOrZero() != 90)
+    if (sm != 90)
         return false;
 
     auto in  = nvcv::TensorDataAccessStridedImagePlanar::Create(inData);
@@ -236,6 +324,125 @@ inline bool TryConvertPlanarU8F32Bulk(const nvcv::TensorDataStridedCuda &inData,
     return true;
 }
 
+// GB300's cache can retain the converted image for the following Normalize call.
+// Keep this scheduling specialization separate from the SM90 bulk-copy kernel.
+#if CUDART_VERSION >= 12090
+constexpr int kBlackwellConvertTile    = 1024;
+constexpr int kBlackwellConvertThreads = 64;
+
+__global__ void ConvertPlanarU8F32Blackwell(const unsigned char *__restrict__ source, float *__restrict__ destination,
+                                            int64_t count, Convertor<uchar4, float4, float> op)
+{
+    const int64_t base = static_cast<int64_t>(blockIdx.x) * kBlackwellConvertTile;
+#    if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 1030) && CUDART_VERSION >= 12090
+    __shared__ __align__(128) float4 tile[kBlackwellConvertTile / 4];
+    if (base + kBlackwellConvertTile <= count)
+    {
+        if (count <= (int64_t{1} << 27) && threadIdx.x == 0 && (blockIdx.x & 7) == 0)
+        {
+            const int64_t future = base + int64_t{6144} * kBlackwellConvertTile;
+            if (future + 8 * kBlackwellConvertTile <= count)
+            {
+                const auto address = reinterpret_cast<uintptr_t>(source + future) & ~uintptr_t{15};
+                asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(address), "n"(8 * kBlackwellConvertTile)
+                             : "memory");
+            }
+        }
+#        pragma unroll
+        for (int chunk = 0; chunk < kBlackwellConvertTile / (4 * kBlackwellConvertThreads); ++chunk)
+        {
+            const int i = threadIdx.x + chunk * kBlackwellConvertThreads;
+            tile[i]     = op(reinterpret_cast<const uchar4 *>(source + base)[i]);
+        }
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+        __syncthreads();
+        if (threadIdx.x == 0)
+        {
+            const auto address = static_cast<unsigned int>(__cvta_generic_to_shared(tile));
+            const bool retain  = count * 4 <= (int64_t{100} << 20)
+                             || (base + kBlackwellConvertTile) * 4 > count * 4 - (int64_t{75} << 20);
+            if (retain)
+            {
+                unsigned long long policy;
+                asm("createpolicy.fractional.L2::evict_last.b64 %0;" : "=l"(policy));
+                asm volatile("cp.async.bulk.global.shared::cta.bulk_group.L2::cache_hint [%0], [%1], %2, %3;" ::"l"(
+                                 destination + base),
+                             "r"(address), "n"(kBlackwellConvertTile * sizeof(float)), "l"(policy)
+                             : "memory");
+            }
+            else
+            {
+                asm volatile("cp.async.bulk.global.shared::cta.bulk_group [%0], [%1], %2;" ::"l"(destination + base),
+                             "r"(address), "n"(kBlackwellConvertTile * sizeof(float))
+                             : "memory");
+            }
+            asm volatile("cp.async.bulk.commit_group;\ncp.async.bulk.wait_group.read 0;" ::: "memory");
+        }
+        return;
+    }
+#    endif
+    // Also supplies a working device fallback in fat binaries compiled without SM103.
+    const int remaining
+        = static_cast<int>((count - base < kBlackwellConvertTile ? count - base : kBlackwellConvertTile));
+    for (int i = threadIdx.x; i < remaining / 4; i += blockDim.x)
+        reinterpret_cast<float4 *>(destination + base)[i] = op(reinterpret_cast<const uchar4 *>(source + base)[i]);
+    if (threadIdx.x < remaining % 4)
+    {
+        const int64_t i = base + remaining / 4 * 4 + threadIdx.x;
+        destination[i]  = op(make_uchar4(source[i], 0, 0, 0)).x;
+    }
+}
+#endif
+
+inline bool TryConvertPlanarU8F32Blackwell(const nvcv::TensorDataStridedCuda &inData,
+                                           const nvcv::TensorDataStridedCuda &outData, double alpha, double beta,
+                                           cudaStream_t stream, int sm)
+{
+#if CUDART_VERSION >= 12090
+    if (sm != 103)
+        return false;
+
+    constexpr int64_t kElementBytes = sizeof(float);
+    const float       scale         = cuda::SaturateCast<float>(alpha);
+    if (!std::isfinite(scale) || !std::isfinite(cuda::SaturateCast<float>(beta)))
+        return false;
+
+    auto in  = nvcv::TensorDataAccessStridedImagePlanar::Create(inData);
+    auto out = nvcv::TensorDataAccessStridedImagePlanar::Create(outData);
+    if (!in || !out || in->numCols() <= 0 || in->numRows() <= 0 || in->numSamples() <= 0)
+        return false;
+    const int64_t spatial = static_cast<int64_t>(in->numCols()) * in->numRows();
+    if (spatial > INT32_MAX / int64_t{sizeof(float)} / in->numSamples())
+        return false;
+    const int64_t count = spatial * in->numSamples();
+    if (count <= (int64_t{1} << 23) || in->colStride() != 1 || out->colStride() != kElementBytes
+        || in->rowStride() != in->numCols() || out->rowStride() != int64_t{in->numCols()} * kElementBytes
+        || in->sampleStride() != spatial || out->sampleStride() != spatial * kElementBytes)
+        return false;
+    const auto source      = reinterpret_cast<uintptr_t>(inData.basePtr());
+    const auto destination = reinterpret_cast<uintptr_t>(outData.basePtr());
+    if (source % 4 != 0 || destination % 16 != 0)
+        return false;
+    if (source <= destination ? destination - source < static_cast<uintptr_t>(count)
+                              : source - destination < static_cast<uintptr_t>(count * sizeof(float)))
+        return false;
+    ConvertPlanarU8F32Blackwell<<<static_cast<int>((count + kBlackwellConvertTile - 1) / kBlackwellConvertTile),
+                                  kBlackwellConvertThreads, 0, stream>>>(
+        reinterpret_cast<const unsigned char *>(inData.basePtr()), reinterpret_cast<float *>(outData.basePtr()), count,
+        Convertor<uchar4, float4, float>{scale, cuda::SaturateCast<float>(beta), false});
+    NVCV_CHECK_THROW(cudaGetLastError());
+    return true;
+#else
+    (void)inData;
+    (void)outData;
+    (void)alpha;
+    (void)beta;
+    (void)stream;
+    (void)sm;
+    return false;
+#endif
+}
+
 // COLS_PER_ELEM contiguous columns make up one MakeType<DT, NC> element: 1 for the interleaved path
 // (one element is one pixel of NC channels), NC for the wide single-channel path (one element is NC
 // contiguous columns of a 1-channel image). The caller guarantees cols % COLS_PER_ELEM == 0.
@@ -265,14 +472,6 @@ void ConvertToScaleCNImpl(const nvcv::TensorDataStridedCuda &inData, const nvcv:
     op.alpha    = cuda::SaturateCast<DT_AB>(alpha);
     op.beta     = cuda::SaturateCast<DT_AB>(beta);
     op.truncate = truncate;
-
-    auto outMaxStride = outAccess->sampleStride() * outAccess->numSamples();
-    auto inMaxStride  = inAccess->sampleStride() * inAccess->numSamples();
-    if (std::max(outMaxStride, inMaxStride) > cuda::TypeTraits<int32_t>::max)
-    {
-        throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT,
-                              "Input or output size exceeds %d. Tensor is too large.", cuda::TypeTraits<int32_t>::max);
-    }
 
     auto src = cuda::CreateTensorWrapNHW<SRC_DATA_TYPE, int32_t>(inData);
     auto dst = cuda::CreateTensorWrapNHW<DST_DATA_TYPE, int32_t>(outData);
@@ -387,9 +586,6 @@ struct FlatPackPolicy
     // -- is the limit (48% conversion-pipe utilization, MIO-throttle the dominant stall, DRAM 55%), and widening
     // past the four-component group measured 2.4% slower there.
     static constexpr int kElems = (kMaxSize == 2 && kWide > 4) ? 4 : kWide;
-    // Four source accesses in flight cover the load latency once a group carries at least 8 bytes; narrower source
-    // groups move too little per access, so they carry twice as many.
-    static constexpr int kGroups = (kElems * static_cast<int>(sizeof(DT_SOURCE)) < 8) ? 8 : 4;
 };
 
 template<typename DT_SOURCE, typename DT_DEST, int GroupBytes, bool kWrap, typename Enable = void>
@@ -454,6 +650,34 @@ struct ConvertStreamCarrier<DT_SOURCE, DT_DEST, GroupBytes, kWrap,
 
 // Runs the convert as one element stream at the widest group the buffers' alignment allows. `numChannels` only sets
 // how many bytes a column occupies, so the same instantiation serves every channel count.
+template<typename Carrier>
+struct ConvertBulkStreamCarrier : Carrier
+{
+    static constexpr bool kPreferSingleRun = true;
+};
+
+template<typename Carrier, int MaxSingleRunBlockWidth = elem_stream::kBlockThreads,
+         int64_t MaxSingleRunBytes = INT64_MAX>
+bool TryConvertBoundedStream(const nvcv::TensorDataStridedCuda &inData, const nvcv::TensorDataStridedCuda &outData,
+                             const nvcv::TensorDataAccessStridedImagePlanar &inAccess,
+                             const nvcv::TensorDataAccessStridedImagePlanar &outAccess, int numChannels,
+                             typename Carrier::Param param, cudaStream_t stream)
+{
+    static_assert(Carrier::kSupported && !elem_stream::CarrierTraits<Carrier>::kStateful);
+    elem_stream::Plan plan;
+    if (!elem_stream::MakePlanBytes(inAccess, outAccess, numChannels, numChannels, false, plan)
+        || !elem_stream::IsPlanAligned(inData.basePtr(), outData.basePtr(), plan,
+                                       static_cast<int>(alignof(typename Carrier::type)),
+                                       static_cast<int>(alignof(elem_stream::DstCarrier<Carrier>))))
+    {
+        return false;
+    }
+
+    elem_stream::LaunchPlan<1, Carrier, MaxSingleRunBlockWidth, MaxSingleRunBytes>(stream, inData.basePtr(),
+                                                                                   outData.basePtr(), plan, param);
+    return true;
+}
+
 template<typename DT_SOURCE, typename DT_DEST, int GroupBytes, bool kWrap>
 bool TryConvertStream(const nvcv::TensorDataStridedCuda &inData, const nvcv::TensorDataStridedCuda &outData,
                       const nvcv::TensorDataAccessStridedImagePlanar &inAccess,
@@ -467,10 +691,162 @@ bool TryConvertStream(const nvcv::TensorDataStridedCuda &inData, const nvcv::Ten
     }
     else
     {
-        return elem_stream::TryRunBytes<Carrier::Policy::kGroups, Carrier>(
+        if constexpr (std::is_same_v<DT_SOURCE, uchar> && std::is_same_v<DT_DEST, uchar> && GroupBytes == 16)
+        {
+            const int64_t imagePixels = static_cast<int64_t>(inAccess.numRows()) * inAccess.numCols();
+            const auto    samples     = inAccess.numSamples();
+            if (imagePixels > 0 && samples > 0 && numChannels > 0
+                && imagePixels <= 8 * 1024 * 1024 / numChannels / samples)
+            {
+                if (imagePixels <= 1024 * 1024 / numChannels / samples)
+                {
+                    using SmallCarrier = ConvertStreamCarrier<DT_SOURCE, DT_DEST, 4, kWrap>;
+                    return TryConvertBoundedStream<SmallCarrier>(inData, outData, inAccess, outAccess, numChannels,
+                                                                 SmallCarrier::MakeParam(alpha, beta, truncate),
+                                                                 stream);
+                }
+                if (TryConvertBoundedStream<Carrier>(inData, outData, inAccess, outAccess, numChannels,
+                                                     Carrier::MakeParam(alpha, beta, truncate), stream))
+                {
+                    return true;
+                }
+                using MediumCarrier = ConvertStreamCarrier<DT_SOURCE, DT_DEST, 8, kWrap>;
+                return TryConvertBoundedStream<MediumCarrier>(inData, outData, inAccess, outAccess, numChannels,
+                                                              MediumCarrier::MakeParam(alpha, beta, truncate), stream);
+            }
+        }
+        // Four source accesses in flight cover the load latency once a group carries at least 8 bytes; narrower source
+        // groups move too little per access, so they carry twice as many.
+        constexpr int kGroups = (Carrier::kElems * static_cast<int>(sizeof(DT_SOURCE)) < 8) ? 8 : 4;
+        using BulkCarrier
+            = std::conditional_t<std::is_same_v<DT_SOURCE, uchar> && std::is_same_v<DT_DEST, uchar> && GroupBytes <= 8,
+                                 ConvertBulkStreamCarrier<Carrier>, Carrier>;
+        return elem_stream::TryRunBytes<kGroups, BulkCarrier>(
             stream, inData, outData, inAccess, outAccess, numChannels * static_cast<int64_t>(sizeof(DT_SOURCE)),
             numChannels * static_cast<int64_t>(sizeof(DT_DEST)), false, Carrier::MakeParam(alpha, beta, truncate));
     }
+}
+
+struct PackedU8AffineParam
+{
+    uint32_t multiplier, bias;
+};
+
+inline bool MakePackedU8AffineParam(float alpha, float beta, PackedU8AffineParam &param)
+{
+    if (!std::isfinite(alpha) || !std::isfinite(beta) || alpha < -1.0F || alpha > 1.0F || beta < 0.0F || beta > 255.0F)
+        return false;
+    const int offset     = static_cast<int>(beta);
+    const int multiplier = static_cast<int>(alpha * 255.0F + (alpha < 0.0F ? -0.5F : 0.5F));
+    if (beta != static_cast<float>(offset) || offset + multiplier < 0 || offset + multiplier > 255
+        || alpha != static_cast<float>(static_cast<double>(multiplier) / 255.0))
+        return false;
+    const uint32_t bias = static_cast<uint32_t>(offset * 255 + 127);
+    param               = {static_cast<uint32_t>(multiplier), bias | (bias << 16)};
+    return true;
+}
+
+inline __device__ uint32_t PackedU8AffineWord(uint32_t input, PackedU8AffineParam param)
+{
+    constexpr uint32_t kMask = 0x00FF00FFU;
+    uint32_t           even  = (input & kMask) * param.multiplier + param.bias;
+    uint32_t           odd   = ((input >> 8) & kMask) * param.multiplier + param.bias;
+    even                     = ((even + 0x00010001U + ((even >> 8) & kMask)) >> 8) & kMask;
+    odd                      = ((odd + 0x00010001U + ((odd >> 8) & kMask)) >> 8) & kMask;
+    return even | (odd << 8);
+}
+
+template<int GroupBytes>
+struct PackedU8AffineCarrier
+{
+    static constexpr bool kSupported       = true;
+    static constexpr bool kPreferSingleRun = true;
+    using type                             = typename elem_stream::PackType<GroupBytes>::type;
+    using dst_type                         = type;
+    using Param                            = PackedU8AffineParam;
+
+    union Pack
+    {
+        type     wide;
+        uint32_t words[GroupBytes / 4];
+    };
+
+    inline static __device__ type Apply(type source, Param param)
+    {
+        Pack result;
+        result.wide = source;
+#pragma unroll
+        for (int index = 0; index < GroupBytes / 4; ++index)
+            result.words[index] = PackedU8AffineWord(result.words[index], param);
+        return result.wide;
+    }
+
+    inline static __device__ void Tail(const unsigned char *source, unsigned char *destination, int bytes, Param param)
+    {
+        for (int index = 0; index < bytes; ++index)
+            destination[index] = static_cast<uchar>(PackedU8AffineWord(source[index], param));
+    }
+};
+
+struct ByteAlignedPackedU8Carrier : PackedU8AffineCarrier<4>
+{
+    struct type
+    {
+        unsigned char bytes[4];
+    };
+
+    using dst_type = type;
+
+    inline static __device__ type Apply(type source, Param param)
+    {
+        uint32_t word;
+        memcpy(&word, &source, sizeof(word));
+        word = PackedU8AffineWord(word, param);
+        type destination;
+        memcpy(&destination, &word, sizeof(word));
+        return destination;
+    }
+};
+
+inline bool TryPackedU8AffineStream(const nvcv::TensorDataStridedCuda              &inData,
+                                    const nvcv::TensorDataStridedCuda              &outData,
+                                    const nvcv::TensorDataAccessStridedImagePlanar &inAccess,
+                                    const nvcv::TensorDataAccessStridedImagePlanar &outAccess, int numChannels,
+                                    PackedU8AffineParam param, cudaStream_t stream)
+{
+    const int64_t pixels  = static_cast<int64_t>(inAccess.numRows()) * inAccess.numCols();
+    const auto    samples = inAccess.numSamples();
+    if (pixels > 0 && samples > 0 && numChannels > 0 && pixels <= 8 * 1024 * 1024 / numChannels / samples)
+    {
+        if (pixels <= 1024 * 1024 / numChannels / samples)
+        {
+            if (TryConvertBoundedStream<PackedU8AffineCarrier<4>>(inData, outData, inAccess, outAccess, numChannels,
+                                                                  param, stream))
+                return true;
+            return TryConvertBoundedStream<ByteAlignedPackedU8Carrier>(inData, outData, inAccess, outAccess,
+                                                                       numChannels, param, stream);
+        }
+        if (TryConvertBoundedStream<PackedU8AffineCarrier<16>, 256, 2 * 1024 * 1024>(
+                inData, outData, inAccess, outAccess, numChannels, param, stream)
+            || TryConvertBoundedStream<PackedU8AffineCarrier<8>>(inData, outData, inAccess, outAccess, numChannels,
+                                                                 param, stream))
+            return true;
+    }
+    else if (elem_stream::TryRunBytes<4, PackedU8AffineCarrier<16>>(stream, inData, outData, inAccess, outAccess,
+                                                                    numChannels, numChannels, false, param))
+    {
+        return true;
+    }
+    if (numChannels < 4)
+    {
+        using Carrier = ConvertBulkStreamCarrier<PackedU8AffineCarrier<4>>;
+        if (elem_stream::TryRunBytes<8, Carrier>(stream, inData, outData, inAccess, outAccess, numChannels, numChannels,
+                                                 false, param))
+            return true;
+    }
+    using Carrier = ConvertBulkStreamCarrier<ByteAlignedPackedU8Carrier>;
+    return elem_stream::TryRunBytes<8, Carrier>(stream, inData, outData, inAccess, outAccess, numChannels, numChannels,
+                                                false, param);
 }
 
 // The stream only pays when a group carries more elements than a pixel does: an RGBA float32 pixel is already a
@@ -478,15 +854,10 @@ bool TryConvertStream(const nvcv::TensorDataStridedCuda &inData, const nvcv::Ten
 // a byte run or the buffers are not group-aligned.
 template<typename DT_SOURCE, typename DT_DEST, bool kWrap>
 bool TryConvertToStream(const nvcv::TensorDataStridedCuda &inData, const nvcv::TensorDataStridedCuda &outData,
-                        int numChannels, const double alpha, const double beta, bool truncate, cudaStream_t stream)
+                        const nvcv::TensorDataAccessStridedImagePlanar &inAccess,
+                        const nvcv::TensorDataAccessStridedImagePlanar &outAccess, int numChannels, const double alpha,
+                        const double beta, bool truncate, cudaStream_t stream)
 {
-    auto inAccess  = nvcv::TensorDataAccessStridedImagePlanar::Create(inData);
-    auto outAccess = nvcv::TensorDataAccessStridedImagePlanar::Create(outData);
-    if (!inAccess || !outAccess)
-    {
-        return false;
-    }
-
     // A widening convert sizes the group by the destination, so the source side is left carrying only
     // `GroupBytes / sizeof(DT_DEST)` elements -- a 4-byte load for uint8 into float32. That is too
     // little per access to cover the load latency, and it measured slower than the per-pixel path on
@@ -505,8 +876,20 @@ bool TryConvertToStream(const nvcv::TensorDataStridedCuda &inData, const nvcv::T
         return false;
     }
 
+    if constexpr (std::is_same_v<DT_SOURCE, uchar> && std::is_same_v<DT_DEST, uchar>)
+    {
+        if (!truncate)
+        {
+            const auto coefficients = ConvertStreamCarrier<uchar, uchar, 16, false>::MakeParam(alpha, beta, false);
+            PackedU8AffineParam param;
+            if (MakePackedU8AffineParam(coefficients.alpha, coefficients.beta, param)
+                && TryPackedU8AffineStream(inData, outData, inAccess, outAccess, numChannels, param, stream))
+                return true;
+        }
+    }
+
     if (FlatPackPolicy<16, DT_SOURCE, DT_DEST>::kElems > numChannels
-        && TryConvertStream<DT_SOURCE, DT_DEST, 16, kWrap>(inData, outData, *inAccess, *outAccess, numChannels, alpha,
+        && TryConvertStream<DT_SOURCE, DT_DEST, 16, kWrap>(inData, outData, inAccess, outAccess, numChannels, alpha,
                                                            beta, truncate, stream))
     {
         return true;
@@ -515,8 +898,8 @@ bool TryConvertToStream(const nvcv::TensorDataStridedCuda &inData, const nvcv::T
     if constexpr (kFlatPackValid<4, DT_SOURCE, DT_DEST>)
     {
         if (FlatPackPolicy<4, DT_SOURCE, DT_DEST>::kElems > numChannels
-            && TryConvertStream<DT_SOURCE, DT_DEST, 4, kWrap>(inData, outData, *inAccess, *outAccess, numChannels,
-                                                              alpha, beta, truncate, stream))
+            && TryConvertStream<DT_SOURCE, DT_DEST, 4, kWrap>(inData, outData, inAccess, outAccess, numChannels, alpha,
+                                                              beta, truncate, stream))
         {
             return true;
         }
@@ -526,9 +909,34 @@ bool TryConvertToStream(const nvcv::TensorDataStridedCuda &inData, const nvcv::T
 
 template<typename DT_SOURCE, typename DT_DEST, bool kWrap = false>
 void ConvertToScale(const nvcv::TensorDataStridedCuda &inData, const nvcv::TensorDataStridedCuda &outData,
-                    int numChannels, const double alpha, const double beta, bool truncate, cudaStream_t stream)
+                    const nvcv::TensorDataAccessStridedImagePlanar &inAccess,
+                    const nvcv::TensorDataAccessStridedImagePlanar &outAccess, int numChannels, const double alpha,
+                    const double beta, bool truncate, bool narrow, cudaStream_t stream)
 {
-    if (TryConvertToStream<DT_SOURCE, DT_DEST, kWrap>(inData, outData, numChannels, alpha, beta, truncate, stream))
+    if (!narrow)
+    {
+        switch (numChannels)
+        {
+        case 1:
+            ConvertToScale64<DT_SOURCE, DT_DEST, 1, kWrap>(inData, outData, inAccess, outAccess, alpha, beta, truncate,
+                                                           stream);
+            return;
+        case 2:
+            ConvertToScale64<DT_SOURCE, DT_DEST, 2, kWrap>(inData, outData, inAccess, outAccess, alpha, beta, truncate,
+                                                           stream);
+            return;
+        case 3:
+            ConvertToScale64<DT_SOURCE, DT_DEST, 3, kWrap>(inData, outData, inAccess, outAccess, alpha, beta, truncate,
+                                                           stream);
+            return;
+        case 4:
+            ConvertToScale64<DT_SOURCE, DT_DEST, 4, kWrap>(inData, outData, inAccess, outAccess, alpha, beta, truncate,
+                                                           stream);
+            return;
+        }
+    }
+    if (TryConvertToStream<DT_SOURCE, DT_DEST, kWrap>(inData, outData, inAccess, outAccess, numChannels, alpha, beta,
+                                                      truncate, stream))
     {
         return;
     }
@@ -614,8 +1022,11 @@ inline void WithElemType(ElemType type, const Cb &cb)
 // (a runtime branch measured a 0.8–2.4% regression); kWrap=true is only instantiated for
 // U8/S8/U16/S16 via kWrapEligibleDst — other types always use kWrap=false.
 inline void ConvertToScaleDispatch(ElemType inType, ElemType outType, const nvcv::TensorDataStridedCuda &inData,
-                                   const nvcv::TensorDataStridedCuda &outData, int numChannels, const double alpha,
-                                   const double beta, bool truncate, bool wrap, cudaStream_t stream)
+                                   const nvcv::TensorDataStridedCuda              &outData,
+                                   const nvcv::TensorDataAccessStridedImagePlanar &inAccess,
+                                   const nvcv::TensorDataAccessStridedImagePlanar &outAccess, int numChannels,
+                                   const double alpha, const double beta, bool truncate, bool wrap, bool narrow,
+                                   cudaStream_t stream)
 {
     WithElemType(inType,
                  [&](auto srcVal)
@@ -629,13 +1040,14 @@ inline void ConvertToScaleDispatch(ElemType inType, ElemType outType, const nvcv
                                       {
                                           if (wrap)
                                           {
-                                              ConvertToScale<Src, Dst, true>(inData, outData, numChannels, alpha, beta,
-                                                                             truncate, stream);
+                                              ConvertToScale<Src, Dst, true>(inData, outData, inAccess, outAccess,
+                                                                             numChannels, alpha, beta, truncate, narrow,
+                                                                             stream);
                                               return;
                                           }
                                       }
-                                      ConvertToScale<Src, Dst, false>(inData, outData, numChannels, alpha, beta,
-                                                                      truncate, stream);
+                                      ConvertToScale<Src, Dst, false>(inData, outData, inAccess, outAccess, numChannels,
+                                                                      alpha, beta, truncate, narrow, stream);
                                   });
                  });
 }
@@ -697,26 +1109,32 @@ inline void RunConvertTo(cudaStream_t stream, const nvcv::TensorDataStridedCuda 
     auto outAccess = nvcv::TensorDataAccessStridedImagePlanar::Create(outData);
     NVCV_ASSERT(outAccess);
 
-    int batch    = inAccess->numSamples();
-    int channels = inAccess->numChannels();
-    int rows     = inAccess->numRows();
-    int cols     = inAccess->numCols();
+    const int64_t batch    = inAccess->numSamples();
+    int           channels = inAccess->numChannels();
+    int           rows     = inAccess->numRows();
+    int           cols     = inAccess->numCols();
 
     if (outAccess->numRows() != rows || outAccess->numCols() != cols || outAccess->numSamples() != batch
         || outAccess->numChannels() != channels)
     {
-        throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT,
-                              "input/output shape is different (N = %d, H = %d, W = %d, C = %d)/(N = %d, H = %d, W = "
-                              "%d, C = %d)",
-                              batch, rows, cols, channels, static_cast<int>(outAccess->numSamples()),
-                              static_cast<int>(outAccess->numRows()), static_cast<int>(outAccess->numCols()),
-                              static_cast<int>(outAccess->numChannels()));
+        throw nvcv::Exception(
+            nvcv::Status::ERROR_INVALID_ARGUMENT,
+            "input/output shape is different (N = %lld, H = %d, W = %d, C = %d)/(N = %lld, H = %d, W = "
+            "%d, C = %d)",
+            static_cast<long long>(batch), rows, cols, channels, static_cast<long long>(outAccess->numSamples()),
+            static_cast<int>(outAccess->numRows()), static_cast<int>(outAccess->numCols()),
+            static_cast<int>(outAccess->numChannels()));
     }
 
     if (channels > 4)
     {
         throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT, "Invalid channel number %d", channels);
     }
+
+    const bool sourceNarrow      = ValidateConvertToAddressing(inData);
+    const bool destinationNarrow = ValidateConvertToAddressing(outData);
+    const bool narrow
+        = sourceNarrow && destinationNarrow && rows <= 65535 * 8 && cols <= INT32_MAX - 128 && batch <= 65535;
 
     if (inPlanar)
     {
@@ -738,16 +1156,25 @@ inline void RunConvertTo(cudaStream_t stream, const nvcv::TensorDataStridedCuda 
         // cannot represent, with the same status the legacy pair of checks raised.
         auto inView  = cvcuda::priv::PlanarAsSingleChannelView(inData, *inAccess);
         auto outView = cvcuda::priv::PlanarAsSingleChannelView(outData, *outAccess);
-        if (inData.layout() == nvcv::TENSOR_NCHW && outData.layout() == nvcv::TENSOR_NCHW && inType == ElemType::kU8
-            && outType == ElemType::kF32 && TryConvertPlanarU8F32Bulk(inView, outView, alpha, beta, stream))
+        if (narrow && inData.layout() == nvcv::TENSOR_NCHW && outData.layout() == nvcv::TENSOR_NCHW
+            && inType == ElemType::kU8 && outType == ElemType::kF32)
         {
-            return;
+            const int sm = CurrentDeviceSMOrZero();
+            if (channels == 3 && TryConvertPlanarU8F32Blackwell(inView, outView, alpha, beta, stream, sm))
+                return;
+            if (TryConvertPlanarU8F32Bulk(inView, outView, alpha, beta, stream, sm))
+                return;
         }
-        ConvertToScaleDispatch(inType, outType, inView, outView, 1, alpha, beta, truncate, wrap, stream);
+        auto inViewAccess  = nvcv::TensorDataAccessStridedImagePlanar::Create(inView);
+        auto outViewAccess = nvcv::TensorDataAccessStridedImagePlanar::Create(outView);
+        NVCV_ASSERT(inViewAccess && outViewAccess);
+        ConvertToScaleDispatch(inType, outType, inView, outView, *inViewAccess, *outViewAccess, 1, alpha, beta,
+                               truncate, wrap, narrow, stream);
         return;
     }
 
-    ConvertToScaleDispatch(inType, outType, inData, outData, channels, alpha, beta, truncate, wrap, stream);
+    ConvertToScaleDispatch(inType, outType, inData, outData, *inAccess, *outAccess, channels, alpha, beta, truncate,
+                           wrap, narrow, stream);
 }
 
 } // namespace

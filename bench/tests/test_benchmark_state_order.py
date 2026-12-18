@@ -12,6 +12,7 @@ from pathlib import Path
 
 from config.axis_order import order_axis_names
 from config.load_config import ConfigLoader, register_axes_from_config
+from config.workload_axes import DEFAULT_WORKLOAD_SKU
 
 
 BENCH_DIR = Path(__file__).resolve().parent.parent
@@ -185,7 +186,7 @@ def test_all_cartesian_state_orders_match_cpp_and_python(tmp_path):
     for path, operator, entries in documents:
         loader = ConfigLoader(str(path))
         for config_key in entries:
-            config = loader.get_operator_config(config_key)
+            config = loader.get_operator_config(config_key, sku=DEFAULT_WORKLOAD_SKU)
             python_recorder = _AxisRecorder()
             python_recorder.add_string_axis("InOutDataType", config.dtypes)
             register_axes_from_config(python_recorder, config)

@@ -23,7 +23,8 @@ import sys
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from statistics import median
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from _internal.axes import format_axes
 from _internal.baselines import (
@@ -93,6 +94,33 @@ def _axes_from_case_key(case_key: str) -> Tuple[Tuple[str, str], ...]:
     return axes
 
 
+def _sku_config_baseline_rows(ref, sku, rows):
+    baselines = ref.entry.get("baselines", {})
+    if not isinstance(baselines, dict):
+        return
+    for case_key, case_payload in baselines.items():
+        if not isinstance(case_payload, dict) or sku not in case_payload:
+            continue
+        metrics = case_payload[sku]
+        axes = validate_case_key_for_config(case_key, ref, sku=sku)
+        for language, time_field in {
+            "cpp": "gpu_time_us_cpp",
+            "python": "gpu_time_us_python",
+        }.items():
+            if time_field not in metrics:
+                continue
+            key = (ref.key, case_key, language)
+            rows[key] = RowResult(
+                benchmark=ref.benchmark,
+                config_key=ref.key,
+                language=language,
+                axes=axes,
+                base_mean_us=float(metrics[time_field]),
+                cur_gpu_us=0.0,
+                delta=0.0,
+            )
+
+
 def _baseline_rows_for_sku(
     index: ConfigIndex,
     sku: str,
@@ -105,30 +133,7 @@ def _baseline_rows_for_sku(
             continue
         if tiers is not None and ref.tier not in tiers:
             continue
-        baselines = ref.entry.get("baselines", {})
-        if not isinstance(baselines, dict):
-            continue
-        for case_key, case_payload in baselines.items():
-            if not isinstance(case_payload, dict) or sku not in case_payload:
-                continue
-            metrics = case_payload[sku]
-            axes = validate_case_key_for_config(case_key, ref)
-            for language, time_field in {
-                "cpp": "gpu_time_us_cpp",
-                "python": "gpu_time_us_python",
-            }.items():
-                if time_field not in metrics:
-                    continue
-                key = (ref.key, case_key, language)
-                rows[key] = RowResult(
-                    benchmark=ref.benchmark,
-                    config_key=ref.key,
-                    language=language,
-                    axes=axes,
-                    base_mean_us=float(metrics[time_field]),
-                    cur_gpu_us=0.0,
-                    delta=0.0,
-                )
+        _sku_config_baseline_rows(ref, sku, rows)
     return rows
 
 
@@ -163,6 +168,45 @@ def _case_has_other_sku(ref: ConfigRef, case_key: str, sku: str) -> bool:
     return isinstance(case_payload, dict) and case_payload and sku not in case_payload
 
 
+def _compare_matched_baseline(key, baseline, current, result, thresholds):
+    base_row = baseline[key]
+    cur_row = current[key]
+    base_mean = base_row.base_mean_us
+    cur_us = cur_row.cur_gpu_us
+    result.matched += 1
+    if base_mean <= 0:
+        return
+
+    delta = cur_us / base_mean - 1.0
+    result.matched_abs_deltas.append(abs(delta))
+    row = RowResult(
+        benchmark=base_row.benchmark,
+        config_key=base_row.config_key,
+        language=base_row.language,
+        axes=base_row.axes,
+        base_mean_us=base_mean,
+        cur_gpu_us=cur_us,
+        delta=delta,
+    )
+    if delta > thresholds.regression:
+        result.regressions.append(row)
+    elif -delta > thresholds.improvement:
+        result.improvements.append(row)
+
+
+def _filter_comparison_operators(updates, operators, index):
+    if operators is not None:
+        unknown = operators - set(index.refs_by_operator)
+        if unknown:
+            raise BaselineError(f"unknown benchmark operator(s): {sorted(unknown)}")
+        unexpected = {update.benchmark for update in updates} - operators
+        if unexpected:
+            raise BaselineError(
+                f"current JSON contains unselected operator(s): {sorted(unexpected)}"
+            )
+    return updates
+
+
 def compare_updates(
     updates: Sequence[BaselineUpdate],
     *,
@@ -175,15 +219,7 @@ def compare_updates(
     if not updates:
         return result
 
-    if operators is not None:
-        unknown = operators - set(index.refs_by_operator)
-        if unknown:
-            raise BaselineError(f"unknown benchmark operator(s): {sorted(unknown)}")
-        unexpected = {update.benchmark for update in updates} - operators
-        if unexpected:
-            raise BaselineError(
-                f"current JSON contains unselected operator(s): {sorted(unexpected)}"
-            )
+    updates = _filter_comparison_operators(updates, operators, index)
 
     observed_skus = {update.sku for update in updates}
     if observed_skus != {sku}:
@@ -223,72 +259,41 @@ def compare_updates(
             result.new_in_current.append(row)
 
     for key in sorted(baseline_keys & current_keys):
-        base_row = baseline[key]
-        cur_row = current[key]
-        base_mean = base_row.base_mean_us
-        cur_us = cur_row.cur_gpu_us
-        result.matched += 1
-        if base_mean <= 0:
-            continue
-
-        delta = cur_us / base_mean - 1.0
-        result.matched_abs_deltas.append(abs(delta))
-        row = RowResult(
-            benchmark=base_row.benchmark,
-            config_key=base_row.config_key,
-            language=base_row.language,
-            axes=base_row.axes,
-            base_mean_us=base_mean,
-            cur_gpu_us=cur_us,
-            delta=delta,
-        )
-        if delta > thresholds.regression:
-            result.regressions.append(row)
-        elif -delta > thresholds.improvement:
-            result.improvements.append(row)
+        _compare_matched_baseline(key, baseline, current, result, thresholds)
 
     return result
 
 
-def _axes_str(axes: Iterable[Tuple[str, str]]) -> str:
-    return format_axes(axes)
+def _row_label(row, sep: str = " ") -> str:
+    """Identify a row as `key [lang] (axes)`. JUnit test names pass sep="" — CI keys
+    test identity off them, so they must stay unspaced."""
+    return f"{row.config_key}{sep}[{row.language}]{sep}({format_axes(row.axes)})"
 
 
 def _fmt_row(row: RowResult) -> str:
-    label = f"{row.config_key} [{row.language}] ({_axes_str(row.axes)})"
     return (
-        f"{label} -- {row.delta * 100:+.2f}% "
+        f"{_row_label(row)} -- {row.delta * 100:+.2f}% "
         f"({row.base_mean_us:.2f} -> {row.cur_gpu_us:.2f} us)"
     )
 
 
 def _fmt_missing(row: MissingRow) -> str:
     suffix = f" -- {row.reason}" if row.reason else ""
-    return f"{row.config_key} [{row.language}] ({_axes_str(row.axes)}){suffix}"
-
-
-def _median(values: Sequence[float]) -> float:
-    if not values:
-        return 0.0
-    sorted_vals = sorted(values)
-    mid = len(sorted_vals) // 2
-    if len(sorted_vals) % 2:
-        return sorted_vals[mid]
-    return 0.5 * (sorted_vals[mid - 1] + sorted_vals[mid])
+    return f"{_row_label(row)}{suffix}"
 
 
 def _summary_stats_lines(result: CompareResult) -> List[str]:
     if not result.matched_abs_deltas:
         return []
     lines = [
-        f"- all-rows |Delta|: median {_median(result.matched_abs_deltas) * 100:.2f}%, "
+        f"- all-rows |Delta|: median {median(result.matched_abs_deltas) * 100:.2f}%, "
         f"max {max(result.matched_abs_deltas) * 100:.2f}%"
     ]
     flagged_abs = [abs(r.delta) for r in result.regressions + result.improvements]
     if flagged_abs:
         lines.append(
             f"- flagged |Delta|: min {min(flagged_abs) * 100:.2f}%, "
-            f"median {_median(flagged_abs) * 100:.2f}%, "
+            f"median {median(flagged_abs) * 100:.2f}%, "
             f"max {max(flagged_abs) * 100:.2f}%"
         )
     return lines
@@ -390,14 +395,14 @@ def format_junit(result: CompareResult, sku: str) -> bytes:
 
     for row in result.regressions:
         _case(
-            f"{row.config_key}[{row.language}]({_axes_str(row.axes)})",
+            _row_label(row, sep=""),
             "cvcuda.perf.regression",
             f"GPU time increased by {row.delta * 100:+.2f}% vs baseline",
             _fmt_row(row),
         )
     for row in result.improvements:
         _case(
-            f"{row.config_key}[{row.language}]({_axes_str(row.axes)})",
+            _row_label(row, sep=""),
             "cvcuda.perf.unexpected_improvement",
             f"GPU time decreased by {row.delta * 100:+.2f}% vs baseline",
             _fmt_row(row),
@@ -409,7 +414,7 @@ def format_junit(result: CompareResult, sku: str) -> bytes:
     ):
         for row in rows:
             _case(
-                f"{row.config_key}[{row.language}]({_axes_str(row.axes)})",
+                _row_label(row, sep=""),
                 f"cvcuda.perf.{category}",
                 row.reason or category,
                 _fmt_missing(row),
@@ -553,7 +558,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     operators_dir = args.config_dir / "operators"
 
     try:
-        index = load_config_index(operators_dir)
+        index = load_config_index(operators_dir, sku_map_path=sku_map_path)
         _validate_json_baselines(index, sku_map_path)
         operators = None
         if args.operator is not None:
@@ -590,17 +595,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
 
     report = format_markdown(result, sku, operators_dir, args.current, thresholds)
-    if args.markdown:
-        args.markdown.write_text(report)
 
     # CI archives --markdown rather than showing it, so the printed copy is the only on-screen
     # evidence of which rows moved. Print it in full.
     print()
+    print(report)
     if args.markdown:
-        print(format_markdown(result, sku, operators_dir, args.current, thresholds))
+        args.markdown.write_text(report)
         print(f"Full report written to {args.markdown}")
-    else:
-        print(report)
 
     if args.junit:
         args.junit.write_bytes(format_junit(result, sku))

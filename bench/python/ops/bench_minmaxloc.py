@@ -24,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import cupy as cp  # noqa: E402
 import cvcuda  # noqa: E402
 from python_bench_utils import (  # noqa: E402
+    get_layout,
     get_input_kind,
     parse_shape,
     get_dtype,
@@ -35,6 +36,70 @@ from python_bench_utils import (  # noqa: E402
 )
 
 
+def _minmaxloc_value_dtype(dtype):
+    if dtype in (cvcuda.Type.S8, cvcuda.Type.S16, cvcuda.Type.S32):
+        val_dtype = cvcuda.Type.S32
+    elif dtype in (cvcuda.Type.U8, cvcuda.Type.U16, cvcuda.Type.U32):
+        val_dtype = cvcuda.Type.U32
+    else:
+        val_dtype = dtype
+    return val_dtype
+
+
+def _minmaxloc_runner(run_choice, outputs):
+    min_val, min_loc, num_min, max_val, max_loc, num_max = outputs
+
+    def run_op(stream, src):
+        if run_choice == "MIN":
+            cvcuda.min_loc_into(min_val, min_loc, num_min, src, stream=stream)
+        elif run_choice == "MAX":
+            cvcuda.max_loc_into(max_val, max_loc, num_max, src, stream=stream)
+        else:
+            cvcuda.min_max_loc_into(
+                min_val,
+                min_loc,
+                num_min,
+                max_val,
+                max_loc,
+                num_max,
+                src,
+                stream=stream,
+            )
+
+    return run_op
+
+
+def _minmaxloc_batch_format(dtype):
+    if dtype == cvcuda.Type.U8:
+        img_format = cvcuda.Format.U8
+    elif dtype == cvcuda.Type.U16:
+        img_format = cvcuda.Format.U16
+    elif dtype == cvcuda.Type.U32:
+        img_format = cvcuda.Format.U32
+    elif dtype == cvcuda.Type.S16:
+        img_format = cvcuda.Format.S16
+    elif dtype == cvcuda.Type.S32:
+        img_format = cvcuda.Format.S32
+    else:
+        img_format = cvcuda.Format.F32
+    return img_format
+
+
+def _minmaxloc_tensor_source(shape, dtype, device_id, tensor_planar):
+    samples, height, width = shape
+    tensor_shape = (
+        (samples, 1, height, width) if tensor_planar else (samples, height, width, 1)
+    )
+    src = create_tensor(
+        tensor_shape,
+        dtype,
+        device_id,
+        layout="NCHW" if tensor_planar else "NHWC",
+        fill_mode="lcg",
+    )
+    return src
+
+
 def minmaxloc(state):
     """MinMaxLoc operator benchmark matching C++ BenchMinMaxLoc.cpp"""
 
@@ -43,10 +108,7 @@ def minmaxloc(state):
     input_kind = get_input_kind(state.get_string("inputKind"))
     max_locs = state.get_int64("maxLocations")
     run_choice = state.get_string("runChoice")
-    try:
-        layout = state.get_string("layout")
-    except (KeyError, RuntimeError):
-        layout = "NHWC"
+    layout = get_layout(state)
     device_id = state.get_device()
 
     N, H, W = shape
@@ -77,12 +139,7 @@ def minmaxloc(state):
 
     get_stream = create_stream_cache()
 
-    if dtype in (cvcuda.Type.S8, cvcuda.Type.S16, cvcuda.Type.S32):
-        val_dtype = cvcuda.Type.S32
-    elif dtype in (cvcuda.Type.U8, cvcuda.Type.U16, cvcuda.Type.U32):
-        val_dtype = cvcuda.Type.U32
-    else:
-        val_dtype = dtype
+    val_dtype = _minmaxloc_value_dtype(dtype)
 
     val_dtype_map = {
         cvcuda.Type.U32: cp.uint32,
@@ -110,32 +167,13 @@ def minmaxloc(state):
         num_max_data = cp.zeros((N, 1), dtype=cp.int32)
         num_max = cvcuda.as_tensor(num_max_data, "NC")
 
-    def run_op(stream, src):
-        if run_choice == "MIN":
-            cvcuda.min_loc_into(min_val, min_loc, num_min, src, stream=stream)
-        elif run_choice == "MAX":
-            cvcuda.max_loc_into(max_val, max_loc, num_max, src, stream=stream)
-        else:
-            cvcuda.min_max_loc_into(
-                min_val,
-                min_loc,
-                num_min,
-                max_val,
-                max_loc,
-                num_max,
-                src,
-                stream=stream,
-            )
+    run_op = _minmaxloc_runner(
+        run_choice, (min_val, min_loc, num_min, max_val, max_loc, num_max)
+    )
 
+    tensor_planar = is_planar or is_fake_planar
     if input_kind == "Tensor":  # Tensor mode
-        tensor_shape = (N, 1, H, W) if (is_planar or is_fake_planar) else (N, H, W, 1)
-        src = create_tensor(
-            tensor_shape,
-            dtype,
-            device_id,
-            layout="NCHW" if (is_planar or is_fake_planar) else "NHWC",
-            fill_mode="lcg",
-        )
+        src = _minmaxloc_tensor_source(shape, dtype, device_id, tensor_planar)
 
         if is_fake_planar:
             inter_src = create_tensor(
@@ -155,18 +193,7 @@ def minmaxloc(state):
         return run
 
     else:  # ImageBatchVarShape mode
-        if dtype == cvcuda.Type.U8:
-            img_format = cvcuda.Format.U8
-        elif dtype == cvcuda.Type.U16:
-            img_format = cvcuda.Format.U16
-        elif dtype == cvcuda.Type.U32:
-            img_format = cvcuda.Format.U32
-        elif dtype == cvcuda.Type.S16:
-            img_format = cvcuda.Format.S16
-        elif dtype == cvcuda.Type.S32:
-            img_format = cvcuda.Format.S32
-        else:
-            img_format = cvcuda.Format.F32
+        img_format = _minmaxloc_batch_format(dtype)
 
         src = create_image_batch_varshape(
             (N, H, W), 0, img_format, dtype, device_id, fill_mode="lcg"

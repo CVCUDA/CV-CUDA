@@ -51,13 +51,16 @@ def color_labels_nhwc(labels):
     # Create RGB output on CPU (contiguous)
     rgb_shape = (host_labels.shape[0], host_labels.shape[1], host_labels.shape[2], 3)
     a_rgb = np.zeros(rgb_shape, dtype=np.uint8)
+    rng = np.random.Generator(np.random.MT19937(0))
 
     # Colorize labels
     for n in range(host_labels.shape[0]):
         a_labels = np.unique(host_labels[n, :, :, :])
         for label in a_labels:
             np.random.seed(label)
-            rgb_label_color = np.random.randint(0, 256, 3, dtype=np.uint8)
+            rng.bit_generator.state = np.random.get_state()
+            rgb_label_color = rng.integers(0, 256, 3, dtype=np.uint8)
+            np.random.set_state(rng.bit_generator.state)
             mask = host_labels[n] == label
             a_rgb[n][mask[:, :, 0]] = rgb_label_color
 

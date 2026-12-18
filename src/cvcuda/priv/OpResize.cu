@@ -562,6 +562,14 @@ __global__ void LinearResizeExpand2x(SrcWrapper src, DstWrapper dst, int2 srcSiz
         LinearExpand2xBody<false>(src, dst, srcSize, dstSize, k0, j, z);
 }
 
+// Exact-2x specialization of AreaResizeFastDirect: every output is the mean of a fully-in-bounds
+// 2x2 box, so the runtime-bounded box loops and defensive tap clamps collapse to four unrolled
+// taps, and the 2*NIX consecutive source elements each thread needs per row are staged as two
+// vector packs instead of single-element loads (the general integer kernel is L1-transaction-bound
+// on the byte rows: 33% A100 / 24% H100 BWUtil). Accumulation is the same raw sum then one
+// * invArea (0.25f) normalize as AreaResizeFastDirect, so the result is bit-exact with it; the
+// flattened planar view takes this path too.
+
 // Exact-2x bilinear downscale. At src == 2*dst every output has srcCoord = 2*dst + 0.5, so
 // iSrc = 2*dst and both blend weights are exactly 0.5, and the far tap 2*dst + 1 of the last output
 // is src - 1, so no border override ever fires. The general kernel still issues 2*NIX scalar taps
@@ -576,8 +584,8 @@ __global__ void LinearResizeExpand2x(SrcWrapper src, DstWrapper dst, int2 srcSiz
 // 0.5 literals is safe here, unlike the exact-2x upscale's 0.25/0.75 pair, because scaling by a
 // power of two is exact -- every product and every FMA contraction of this sum lands on the same
 // float as the register-weighted form, and only the summation order could change it.
-template<class SrcWrapper, class DstWrapper>
-__global__ void LinearResizeContract2x(SrcWrapper src, DstWrapper dst, int2 dstSize)
+template<bool IS_AREA, class SrcWrapper, class DstWrapper>
+__global__ void ResizeContract2x(SrcWrapper src, DstWrapper dst, int2 dstSize)
 {
     using T = typename DstWrapper::ValueType;
 
@@ -601,7 +609,20 @@ __global__ void LinearResizeContract2x(SrcWrapper src, DstWrapper dst, int2 dstS
 #pragma unroll
     for (int i = 0; i < NIX<T>; ++i)
     {
-        dstPack[i] = LinearBlend(win0[2 * i], win0[2 * i + 1], win1[2 * i], win1[2 * i + 1], float2{0.5f, 0.5f});
+        if constexpr (IS_AREA)
+        {
+            using FT = nvcv::cuda::ConvertBaseTypeTo<float, T>;
+            FT acc   = FT{};
+            acc += cuda::StaticCast<float>(win0[2 * i]);
+            acc += cuda::StaticCast<float>(win0[2 * i + 1]);
+            acc += cuda::StaticCast<float>(win1[2 * i]);
+            acc += cuda::StaticCast<float>(win1[2 * i + 1]);
+            dstPack[i] = cuda::SaturateCast<T>(acc * 0.25f);
+        }
+        else
+        {
+            dstPack[i] = LinearBlend(win0[2 * i], win0[2 * i + 1], win1[2 * i], win1[2 * i + 1], float2{0.5f, 0.5f});
+        }
     }
 
     StoreOutputPack(dst.ptr(z, y), x0, dstPack, validCount);
@@ -1350,51 +1371,6 @@ __global__ void AreaResizeFastDirect(SrcWrapper src, DstWrapper dst, int2 srcSiz
     StoreOutputPack(dstRow, dstX0, dstPack, validCount);
 }
 
-// Exact-2x specialization of AreaResizeFastDirect: every output is the mean of a fully-in-bounds
-// 2x2 box, so the runtime-bounded box loops and defensive tap clamps collapse to four unrolled
-// taps, and the 2*NIX consecutive source elements each thread needs per row are staged as two
-// vector packs instead of single-element loads (the general integer kernel is L1-transaction-bound
-// on the byte rows: 33% A100 / 24% H100 BWUtil). Accumulation is the same raw sum then one
-// * invArea (0.25f) normalize as AreaResizeFastDirect, so the result is bit-exact with it; the
-// flattened planar view takes this path too.
-template<class SrcWrapper, class DstWrapper>
-__global__ void AreaResizeContract2x(SrcWrapper src, DstWrapper dst, int2 dstSize)
-{
-    using T  = typename DstWrapper::ValueType;
-    using FT = nvcv::cuda::ConvertBaseTypeTo<float, T>;
-
-    const int z  = blockIdx.z;
-    const int y  = blockIdx.y * blockDim.y + threadIdx.y;
-    const int x0 = (blockIdx.x * blockDim.x + threadIdx.x) * NIX<T>;
-
-    if (y >= dstSize.y || x0 >= dstSize.x)
-        return;
-
-    const T *row0 = src.ptr(z, 2 * y);
-    const T *row1 = src.ptr(z, 2 * y + 1);
-
-    const int sx0        = 2 * x0;
-    const int validCount = cuda::min(NIX<T>, dstSize.x - x0);
-
-    alignas(DPT<T>) T win0[2 * NIX<T>], win1[2 * NIX<T>];
-    StageContract2xRows(row0, row1, sx0, validCount, dstSize.x, win0, win1);
-
-    alignas(DPT<T>) T dstPack[NIX<T>];
-#pragma unroll
-    for (int i = 0; i < NIX<T>; ++i)
-    {
-        FT acc = FT{};
-        acc += cuda::StaticCast<float>(win0[2 * i]);
-        acc += cuda::StaticCast<float>(win0[2 * i + 1]);
-        acc += cuda::StaticCast<float>(win1[2 * i]);
-        acc += cuda::StaticCast<float>(win1[2 * i + 1]);
-        dstPack[i] = cuda::SaturateCast<T>(acc * 0.25f);
-    }
-
-    T *dstRow = dst.ptr(z, y);
-    StoreOutputPack(dstRow, x0, dstPack, validCount);
-}
-
 inline bool UseContract2xSingleOutputPack()
 {
     int sm = 0;
@@ -1603,14 +1579,16 @@ void RunResizeInterp(cudaStream_t stream, const nvcv::TensorDataStridedCuda &src
     {
     case NVCV_INTERP_NEAREST:
         if (scaleRatio.x < 1)
-            NearestResize<true, true><<<blocks1, threads1, 0, stream>>>(srcTW, dstTW, srcSize, dstSize, scaleRatio);
+            NearestResize<(NIX<T> > 1), true>
+                <<<blocks1, threads1, 0, stream>>>(srcTW, dstTW, srcSize, dstSize, scaleRatio);
         else
             NearestResize<false, true><<<blocks1, threads1, 0, stream>>>(srcTW, dstTW, srcSize, dstSize, scaleRatio);
         break;
 
     case NVCV_INTERP_NEAREST_FLOOR:
         if (scaleRatio.x < 1)
-            NearestResize<true, false><<<blocks1, threads1, 0, stream>>>(srcTW, dstTW, srcSize, dstSize, scaleRatio);
+            NearestResize<(NIX<T> > 1), false>
+                <<<blocks1, threads1, 0, stream>>>(srcTW, dstTW, srcSize, dstSize, scaleRatio);
         else
             NearestResize<false, false><<<blocks1, threads1, 0, stream>>>(srcTW, dstTW, srcSize, dstSize, scaleRatio);
         break;
@@ -1653,7 +1631,7 @@ void RunResizeInterp(cudaStream_t stream, const nvcv::TensorDataStridedCuda &src
             // keep the general kernel.
             if (srcSize.x == 2 * dstSize.x && srcSize.y == 2 * dstSize.y)
             {
-                LinearResizeContract2x<<<blocks1, threads1, 0, stream>>>(srcTW, dstTW, dstSize);
+                ResizeContract2x<false><<<blocks1, threads1, 0, stream>>>(srcTW, dstTW, dstSize);
                 break;
             }
         }
@@ -1709,7 +1687,7 @@ void RunResizeInterp(cudaStream_t stream, const nvcv::TensorDataStridedCuda &src
         }
         else if (scaleRatio.x < 2
                  && !(cuda::NumElements<T> == 1 && kIsByteElem<T> && scaleRatio.x < 1.f && scaleRatio.y < 1.f))
-            LinearResize<true><<<blocks1, threads1, 0, stream>>>(srcTW, dstTW, srcSize, dstSize, scaleRatio);
+            LinearResize<(NIX<T> > 1)><<<blocks1, threads1, 0, stream>>>(srcTW, dstTW, srcSize, dstSize, scaleRatio);
         else
             LinearResize<false><<<blocks1, threads1, 0, stream>>>(srcTW, dstTW, srcSize, dstSize, scaleRatio);
         break;
@@ -1770,7 +1748,7 @@ void RunResizeInterp(cudaStream_t stream, const nvcv::TensorDataStridedCuda &src
                 break;
             }
         }
-        if constexpr (sizeof(cuda::BaseType<T>) == 4)
+        if constexpr (sizeof(cuda::BaseType<T>) == 4 && cuda::NumElements<T> != 1)
         {
             if (scaleRatio.x < 1.f && scaleRatio.y < 1.f && UseSharedMemoryCubicExpand())
             {
@@ -1827,7 +1805,7 @@ void RunResizeInterp(cudaStream_t stream, const nvcv::TensorDataStridedCuda &src
                 useContract2x = useContract2x && UseContract2xSingleOutputPack();
 
             if (useContract2x)
-                AreaResizeContract2x<<<blocks1, threads1, 0, stream>>>(srcTW, dstTW, dstSize);
+                ResizeContract2x<true><<<blocks1, threads1, 0, stream>>>(srcTW, dstTW, dstSize);
             else
                 AreaResizeFastDirect<<<blocks1, threads1, 0, stream>>>(srcTW, dstTW, srcSize, dstSize, int2{isx, isy});
         }
@@ -1942,9 +1920,9 @@ enum class VarShapeScale
 // The interleaved (one plane, channels baked into T) and planar (one scalar plane per channel)
 // var-shape paths compute the same per-pixel math. Both index grid-z by image; the planar kernels
 // loop the channel planes per thread, which lets them hoist the plane-invariant coordinate work out
-// of that loop. AREA shares one plane-aware __device__ body between the two paths (the interleaved
-// kernel passes plane 0, and ptr(s, 0, y, x) == ptr(s, y, x) keeps its codegen unchanged); the other
-// interpolations keep separate kernels because their fast paths differ beyond the plane mapping.
+// of that loop. AREA shares plane-aware kernel templates between the two paths; the interleaved
+// specialization uses plane 0. The other interpolations keep separate kernels because their fast
+// paths differ beyond the plane mapping.
 
 //******************** NN = Nearest Neighbor
 
@@ -2321,7 +2299,6 @@ __global__ void resize_bicubic_smem(cuda::ImageBatchVarShapeWrap<const T> src, c
     T                                            *tile = reinterpret_cast<T *>(smemRaw);
 
     using work_type = cuda::ConvertBaseTypeTo<float, T>;
-    const float A   = -0.75f;
 
     const int   b     = blockIdx.z;
     const int   width = src.width(b), height = src.height(b);
@@ -2334,14 +2311,6 @@ __global__ void resize_bicubic_smem(cuda::ImageBatchVarShapeWrap<const T> src, c
 
     // Uniform across the block (depends only on the image): keeps the __syncthreads() below uniform.
     const bool expand = (scale_x < 1.f && scale_y < 1.f);
-
-    auto coeffs = [&](float f, float c[4])
-    {
-        c[0] = ((A * (f + 1) - 5 * A) * (f + 1) + 8 * A) * (f + 1) - 4 * A;
-        c[1] = ((A + 2) * f - (A + 3)) * f * f + 1;
-        c[2] = ((A + 2) * (1 - f) - (A + 3)) * (1 - f) * (1 - f) + 1;
-        c[3] = 1.f - c[0] - c[1] - c[2];
-    };
 
     if (expand)
     {
@@ -2370,8 +2339,8 @@ __global__ void resize_bicubic_smem(cuda::ImageBatchVarShapeWrap<const T> src, c
         fy -= sy;
 
         float cX[4], cY[4];
-        coeffs(fx, cX);
-        coeffs(fy, cY);
+        GetCubicCoeffs(fx, cX[0], cX[1], cX[2], cX[3]);
+        GetCubicCoeffs(fy, cY[0], cY[1], cY[2], cY[3]);
 
         work_type accum = cuda::SetAll<work_type>(0);
 #pragma unroll
@@ -2400,8 +2369,8 @@ __global__ void resize_bicubic_smem(cuda::ImageBatchVarShapeWrap<const T> src, c
         fy -= sy;
 
         float cX[4], cY[4];
-        coeffs(fx, cX);
-        coeffs(fy, cY);
+        GetCubicCoeffs(fx, cX[0], cX[1], cX[2], cX[3]);
+        GetCubicCoeffs(fy, cY[0], cY[1], cY[2], cY[3]);
 
         const T *rowPtr[4];
 #pragma unroll
@@ -2422,217 +2391,9 @@ __global__ void resize_bicubic_smem(cuda::ImageBatchVarShapeWrap<const T> src, c
 
 //******************** Integrate area
 
-template<typename T>
-__device__ __forceinline__ void resizeAreaPlane(const cuda::ImageBatchVarShapeWrap<const T>                   src,
-                                                const cuda::BorderVarShapeWrap<const T, NVCV_BORDER_CONSTANT> brd_src,
-                                                cuda::ImageBatchVarShapeWrap<T> dst, int batch_idx, int plane, int x,
-                                                int y)
-{
-    int dstWidth  = dst.width(batch_idx);
-    int dstHeight = dst.height(batch_idx);
-
-    if (x >= dstWidth || y >= dstHeight)
-        return;
-    int height = src.height(batch_idx), width = src.width(batch_idx);
-
-    float scale_x = static_cast<float>(width) / dstWidth;
-    float scale_y = static_cast<float>(height) / dstHeight;
-
-    // Coordinate-space inverse scales kept in FP32: they only feed back into the
-    // per-pixel float fy/fx computation below.  FP64 here was throughput-pinning
-    // the kernel on consumer GPUs where FP64 runs at 1/64 of FP32.
-    float inv_scale_x  = 1.f / scale_x;
-    float inv_scale_y  = 1.f / scale_y;
-    int   iscale_x     = cuda::SaturateCast<int>(scale_x);
-    int   iscale_y     = cuda::SaturateCast<int>(scale_y);
-    bool  is_area_fast = abs(scale_x - iscale_x) < DBL_EPSILON && abs(scale_y - iscale_y) < DBL_EPSILON;
-
-    if (scale_x >= 1.0f && scale_y >= 1.0f) // zoom out
-    {
-        if (is_area_fast) // integer multiples
-        {
-            float scale = 1.f / (scale_x * scale_y);
-            float fsx1  = x * scale_x;
-            float fsx2  = fsx1 + scale_x;
-
-            int sx1 = cuda::round<cuda::RoundMode::UP, int>(fsx1);
-            int sx2 = cuda::round<cuda::RoundMode::DOWN, int>(fsx2);
-
-            float fsy1 = y * scale_y;
-            float fsy2 = fsy1 + scale_y;
-
-            int sy1 = cuda::round<cuda::RoundMode::UP, int>(fsy1);
-            int sy2 = cuda::round<cuda::RoundMode::DOWN, int>(fsy2);
-
-            using work_type = cuda::ConvertBaseTypeTo<float, T>;
-            work_type out   = {0};
-
-            // Integer downscale: the box [sx1,sx2) x [sy1,sy2) is fully in-bounds, so read the source
-            // rows directly (pointer hoisted per row) instead of paying the per-tap border-wrap bounds
-            // check. Bit-exact: same values, same per-tap scale, same accumulation order as brd_src[].
-            for (int dy = sy1; dy < sy2; ++dy)
-            {
-                const T *srcRow = src.ptr(batch_idx, plane, dy, 0);
-
-                for (int dx = sx1; dx < sx2; ++dx)
-                {
-                    out = out + srcRow[dx] * scale;
-                }
-            }
-            *dst.ptr(batch_idx, plane, y, x) = cuda::SaturateCast<T>(out);
-            return;
-        }
-
-        float fsx1 = x * scale_x;
-        float fsx2 = fsx1 + scale_x;
-
-        int sx1 = cuda::round<cuda::RoundMode::UP, int>(fsx1);
-        int sx2 = cuda::round<cuda::RoundMode::DOWN, int>(fsx2);
-
-        float fsy1 = y * scale_y;
-        float fsy2 = fsy1 + scale_y;
-
-        int sy1 = cuda::round<cuda::RoundMode::UP, int>(fsy1);
-        int sy2 = cuda::round<cuda::RoundMode::DOWN, int>(fsy2);
-
-        float scale
-            = 1.f / (fminf(scale_x, src.width(batch_idx) - fsx1) * fminf(scale_y, src.height(batch_idx) - fsy1));
-
-        using work_type = cuda::ConvertBaseTypeTo<float, T>;
-        work_type out   = {0};
-
-        int4 srcCoord = {0, 0, plane, batch_idx};
-
-        for (int dy = sy1; dy < sy2; ++dy)
-        {
-            srcCoord.y = dy;
-
-            // Interior box columns [sx1,sx2) are in-bounds for a downscale, so read the row directly
-            // (pointer hoisted once) instead of the per-tap border-wrap. Fractional edge taps below may
-            // sit at sx1-1 / sx2 and keep the border-wrapped access. Bit-exact with the scalar path.
-            const T *srcRow = src.ptr(batch_idx, plane, dy, 0);
-
-            for (int dx = sx1; dx < sx2; ++dx)
-            {
-                out = out + srcRow[dx] * scale;
-            }
-
-            if (sx1 > fsx1)
-            {
-                srcCoord.x = sx1 - 1;
-                out        = out + brd_src.value(srcCoord) * ((sx1 - fsx1) * scale);
-            }
-
-            if (sx2 < fsx2)
-            {
-                srcCoord.x = sx2;
-                out        = out + brd_src.value(srcCoord) * ((fsx2 - sx2) * scale);
-            }
-        }
-
-        if (sy1 > fsy1)
-        {
-            srcCoord.y = sy1 - 1;
-            for (int dx = sx1; dx < sx2; ++dx)
-            {
-                srcCoord.x = dx;
-                out        = out + brd_src.value(srcCoord) * ((sy1 - fsy1) * scale);
-            }
-        }
-
-        if (sy2 < fsy2)
-        {
-            srcCoord.y = sy2;
-            for (int dx = sx1; dx < sx2; ++dx)
-            {
-                srcCoord.x = dx;
-                out        = out + brd_src.value(srcCoord) * ((fsy2 - sy2) * scale);
-            }
-        }
-
-        if ((sy1 > fsy1) && (sx1 > fsx1))
-        {
-            srcCoord.y = (sy1 - 1);
-            srcCoord.x = (sx1 - 1);
-            out        = out + brd_src.value(srcCoord) * ((sy1 - fsy1) * (sx1 - fsx1) * scale);
-        }
-
-        if ((sy1 > fsy1) && (sx2 < fsx2))
-        {
-            srcCoord.y = (sy1 - 1);
-            srcCoord.x = sx2;
-            out        = out + brd_src.value(srcCoord) * ((sy1 - fsy1) * (fsx2 - sx2) * scale);
-        }
-
-        if ((sy2 < fsy2) && (sx2 < fsx2))
-        {
-            srcCoord.y = sy2;
-            srcCoord.x = sx2;
-            out        = out + brd_src.value(srcCoord) * ((fsy2 - sy2) * (fsx2 - sx2) * scale);
-        }
-
-        if ((sy2 < fsy2) && (sx1 > fsx1))
-        {
-            srcCoord.y = sy2;
-            srcCoord.x = sx1 - 1;
-            out        = out + brd_src.value(srcCoord) * ((fsy2 - sy2) * (sx1 - fsx1) * scale);
-        }
-
-        *dst.ptr(batch_idx, plane, y, x) = cuda::SaturateCast<T>(out);
-        return;
-    }
-
-    // zoom in, it is emulated using some variant of bilinear interpolation
-    int   sy = cuda::round<cuda::RoundMode::DOWN, int>(y * scale_y);
-    float fy = (y + 1) - (sy + 1) * inv_scale_y;
-    fy       = fy <= 0 ? 0.f : fy - cuda::round<cuda::RoundMode::DOWN, int>(fy);
-
-    float cbufy[2];
-    cbufy[0] = 1.f - fy;
-    cbufy[1] = fy;
-
-    int   sx = cuda::round<cuda::RoundMode::DOWN, int>(x * scale_x);
-    float fx = (x + 1) - (sx + 1) * inv_scale_x;
-    fx       = fx < 0 ? 0.f : fx - cuda::round<cuda::RoundMode::DOWN, int>(fx);
-
-    if (sx < 0)
-    {
-        fx = 0, sx = 0;
-    }
-
-    if (sx >= src.width(batch_idx) - 1)
-    {
-        fx = 0, sx = src.width(batch_idx) - 2;
-    }
-    if (sy >= src.height(batch_idx) - 1)
-    {
-        sy = src.height(batch_idx) - 2;
-    }
-
-    float cbufx[2];
-    cbufx[0] = 1.f - fx;
-    cbufx[1] = fx;
-
-    *dst.ptr(batch_idx, plane, y, x)
-        = cuda::SaturateCast<T>((*src.ptr(batch_idx, plane, sy, sx) * cbufx[0] * cbufy[0]
-                                 + *src.ptr(batch_idx, plane, sy + 1, sx) * cbufx[0] * cbufy[1]
-                                 + *src.ptr(batch_idx, plane, sy, sx + 1) * cbufx[1] * cbufy[0]
-                                 + *src.ptr(batch_idx, plane, sy + 1, sx + 1) * cbufx[1] * cbufy[1]));
-}
-
-template<typename T>
-__global__ void resize_area_ocv_align(const cuda::ImageBatchVarShapeWrap<const T>                   src,
-                                      const cuda::BorderVarShapeWrap<const T, NVCV_BORDER_CONSTANT> brd_src,
-                                      cuda::ImageBatchVarShapeWrap<T>                               dst)
-{
-    const int x = blockDim.x * blockIdx.x + threadIdx.x;
-    const int y = blockDim.y * blockIdx.y + threadIdx.y;
-    resizeAreaPlane<T>(src, brd_src, dst, blockIdx.z, 0, x, y);
-}
-
 // Exact-2x AREA downscale body shared by the interleaved and planar kernels: every output is the
 // mean of a fully-in-bounds 2x2 source box (sx1 = 2x, sy1 = 2y, scale = 1/(2*2) = 0.25f -- the same
-// values resizeAreaPlane's integer branch derives), so the per-pixel coordinate rounding and the
+// values resize_area_ocv_align's integer branch derives), so the per-pixel coordinate rounding and the
 // runtime-bounded box loops collapse to four unrolled taps. Each thread emits NIX consecutive
 // outputs of one row as a vector pack instead of single-element stores (the general kernel is
 // issue-bound on the U8 rows: SM 71%, IPC 2.8, DRAM 40% local). Accumulation order matches the
@@ -2655,26 +2416,7 @@ __device__ __forceinline__ void resizeAreaContract2xPlane(const cuda::ImageBatch
     // body was L1/TEX-transaction-bound (99% L1 SOL, DRAM 70%, SM 29%). The staged values are
     // identical, so the accumulation below is unchanged.
     alignas(DPT<T>) T win0[2 * NIX<T>], win1[2 * NIX<T>];
-    if (validCount == NIX<T> && CheckRowAlign(row0 + sx0) && CheckRowAlign(row1 + sx0))
-    {
-#pragma unroll
-        for (int p = 0; p < 2; ++p)
-        {
-            reinterpret_cast<DPT<T> *>(win0)[p] = reinterpret_cast<const DPT<T> *>(row0 + sx0)[p];
-            reinterpret_cast<DPT<T> *>(win1)[p] = reinterpret_cast<const DPT<T> *>(row1 + sx0)[p];
-        }
-    }
-    else
-    {
-        // Source width is exactly 2*dstWidth, so tail loads stay guarded per element.
-#pragma unroll
-        for (int c = 0; c < 2 * NIX<T>; ++c)
-        {
-            const int sx = sx0 + c;
-            win0[c]      = (sx < 2 * dstWidth) ? row0[sx] : T{};
-            win1[c]      = (sx < 2 * dstWidth) ? row1[sx] : T{};
-        }
-    }
+    StageContract2xRows(row0, row1, sx0, validCount, dstWidth, win0, win1);
 
     alignas(DPT<T>) T out[NIX<T>];
 #pragma unroll
@@ -2702,8 +2444,9 @@ __device__ __forceinline__ void resizeAreaContract2xPlane(const cuda::ImageBatch
     }
 }
 
-template<typename T>
-__global__ void resize_area_contract2x(cuda::ImageBatchVarShapeWrap<const T> src, cuda::ImageBatchVarShapeWrap<T> dst)
+template<bool PLANAR, typename T>
+__global__ void resize_area_contract2x(cuda::ImageBatchVarShapeWrap<const T> src, cuda::ImageBatchVarShapeWrap<T> dst,
+                                       int channels = 1)
 {
     const int batch_idx = blockIdx.z;
     const int x0        = (blockDim.x * blockIdx.x + threadIdx.x) * NIX<T>;
@@ -2712,21 +2455,7 @@ __global__ void resize_area_contract2x(cuda::ImageBatchVarShapeWrap<const T> src
     if (x0 >= dst.width(batch_idx) || y >= dst.height(batch_idx))
         return;
 
-    resizeAreaContract2xPlane<T>(src, dst, batch_idx, 0, x0, y, dst.width(batch_idx));
-}
-
-template<typename T>
-__global__ void resize_area_contract2x_planar(cuda::ImageBatchVarShapeWrap<const T> src,
-                                              cuda::ImageBatchVarShapeWrap<T> dst, int channels)
-{
-    const int batch_idx = blockIdx.z;
-    const int x0        = (blockDim.x * blockIdx.x + threadIdx.x) * NIX<T>;
-    const int y         = blockDim.y * blockIdx.y + threadIdx.y;
-
-    if (x0 >= dst.width(batch_idx) || y >= dst.height(batch_idx))
-        return;
-
-    for (int plane = 0; plane < channels; ++plane)
+    for (int plane = 0; plane < (PLANAR ? channels : 1); ++plane)
     {
         resizeAreaContract2xPlane<T>(src, dst, batch_idx, plane, x0, y, dst.width(batch_idx));
     }
@@ -2740,7 +2469,7 @@ __global__ void resize_area_contract2x_planar(cuda::ImageBatchVarShapeWrap<const
 // vector pack instead of scalar stores (the general kernel is issue/L1-bound: SM 75%, IPC 2.8,
 // L1 83%, DRAM 34% local). Per-output term order -- interior rows (cols ascending, then left,
 // then right edge), top row, bottom row, then TL/TR/BR/BL corners, each * scale -- replicates
-// resizeAreaPlane exactly, so the result is bit-exact. Integer ratios and zoom-ins keep their
+// resize_area_ocv_align exactly, so the result is bit-exact. Integer ratios and zoom-ins keep their
 // existing kernels.
 template<typename T>
 __device__ __forceinline__ void ResizeAreaFractionalPackBody(cuda::ImageBatchVarShapeWrap<const T> src,
@@ -2752,7 +2481,7 @@ __device__ __forceinline__ void ResizeAreaFractionalPackBody(cuda::ImageBatchVar
     // column bound (dispatch guarantees x scale < 3, so at most kMaxC interior columns): the
     // serial one-output walk was memory-latency bound. Per-output term order is unchanged
     // (interior columns ascending, then left, then right edge per row; top row; bottom row; then
-    // TL/TR/BR/BL corners), so the result stays bit-exact with resizeAreaPlane.
+    // TL/TR/BR/BL corners), so the result stays bit-exact with resize_area_ocv_align.
     // Three-channel elements lose to L1 pressure with four chains: GN = 4 regressed the uchar3
     // row +14% on A100 against its reference baseline (locally it was +5%); GN = 2 matches the
     // tensor kernel's measured split.
@@ -3103,7 +2832,7 @@ __global__ void resize_bicubic_planar(cuda::ImageBatchVarShapeWrap<const T> src,
 // of one row and loops the channel planes. The x/y box geometry (bounds, edge weights, scale) is
 // hoisted into per-column arrays outside the plane loop -- keeping the cross-channel amortization
 // of the general planar kernel while adding the consecutive-column/pack-store and in-bounds
-// row-pointer wins of resize_area_fractional_pack. Per-output term order matches resizeAreaPlane
+// row-pointer wins of resize_area_fractional_pack. Per-output term order matches resize_area_ocv_align
 // exactly, so the result is bit-exact with the general planar kernel and the interleaved path.
 template<typename T>
 __global__ void resize_area_fractional_pack_planar(cuda::ImageBatchVarShapeWrap<const T> src,
@@ -3250,25 +2979,25 @@ __global__ void resize_area_fractional_pack_planar(cuda::ImageBatchVarShapeWrap<
     }
 }
 
-// Channel-amortized planar area: one thread per output pixel per image (grid.z = numImages) loops the
-// channel planes. The area geometry (scale factors, integer box bounds, fractional edge weights, and
-// the zoom-in coordinates/weights) depends only on (x, y), not the channel, so it is computed once
-// and reused for every plane; only the box accumulation reads the per-plane data. Per-plane results
-// are identical to resizeAreaPlane, so output stays bit-exact with the interleaved path.
-template<typename T>
-__global__ void resize_area_ocv_align_planar(const cuda::ImageBatchVarShapeWrap<const T>                   src,
-                                             const cuda::BorderVarShapeWrap<const T, NVCV_BORDER_CONSTANT> brd_src,
-                                             cuda::ImageBatchVarShapeWrap<T> dst, int channels)
+// Channel-amortized area: one thread per output pixel per image (grid.z = numImages) loops the
+// channel planes; the interleaved specialization uses plane 0. The area geometry (scale factors,
+// integer box bounds, fractional edge weights, and zoom-in coordinates/weights) depends only on
+// (x, y), not the channel, so it is computed once and reused for every plane; only the box
+// accumulation reads the per-plane data. Output stays bit-exact with the original per-plane path.
+template<bool PLANAR, typename T>
+__device__ __forceinline__ void ResizeAreaBody(const cuda::ImageBatchVarShapeWrap<const T>                   src,
+                                               const cuda::BorderVarShapeWrap<const T, NVCV_BORDER_CONSTANT> brd_src,
+                                               cuda::ImageBatchVarShapeWrap<T> dst, int batch_idx, int channels, int x,
+                                               int y)
 {
-    const int x         = blockDim.x * blockIdx.x + threadIdx.x;
-    const int y         = blockDim.y * blockIdx.y + threadIdx.y;
-    const int batch_idx = blockIdx.z;
-
     const int dstWidth  = dst.width(batch_idx);
     const int dstHeight = dst.height(batch_idx);
 
-    if (x >= dstWidth || y >= dstHeight)
-        return;
+    if constexpr (!PLANAR)
+    {
+        if (x >= dstWidth || y >= dstHeight)
+            return;
+    }
 
     const int height = src.height(batch_idx), width = src.width(batch_idx);
 
@@ -3285,6 +3014,43 @@ __global__ void resize_area_ocv_align_planar(const cuda::ImageBatchVarShapeWrap<
 
     if (scale_x >= 1.0f && scale_y >= 1.0f) // zoom out
     {
+        if constexpr (!PLANAR)
+        {
+            if (is_area_fast) // integer multiples
+            {
+                float scale = 1.f / (scale_x * scale_y);
+                float fsx1  = x * scale_x;
+                float fsx2  = fsx1 + scale_x;
+
+                int sx1 = cuda::round<cuda::RoundMode::UP, int>(fsx1);
+                int sx2 = cuda::round<cuda::RoundMode::DOWN, int>(fsx2);
+
+                float fsy1 = y * scale_y;
+                float fsy2 = fsy1 + scale_y;
+
+                int sy1 = cuda::round<cuda::RoundMode::UP, int>(fsy1);
+                int sy2 = cuda::round<cuda::RoundMode::DOWN, int>(fsy2);
+
+                using work_type = cuda::ConvertBaseTypeTo<float, T>;
+                work_type out   = {0};
+
+                // Integer downscale: the box [sx1,sx2) x [sy1,sy2) is fully in-bounds, so read the source
+                // rows directly (pointer hoisted per row) instead of paying the per-tap border-wrap bounds
+                // check. Bit-exact: same values, same per-tap scale, same accumulation order as brd_src[].
+                for (int dy = sy1; dy < sy2; ++dy)
+                {
+                    const T *srcRow = src.ptr(batch_idx, 0, dy, 0);
+
+                    for (int dx = sx1; dx < sx2; ++dx)
+                    {
+                        out = out + srcRow[dx] * scale;
+                    }
+                }
+                *dst.ptr(batch_idx, 0, y, x) = cuda::SaturateCast<T>(out);
+                return;
+            }
+        }
+
         const float fsx1 = x * scale_x;
         const float fsx2 = fsx1 + scale_x;
         const int   sx1  = cuda::round<cuda::RoundMode::UP, int>(fsx1);
@@ -3294,32 +3060,35 @@ __global__ void resize_area_ocv_align_planar(const cuda::ImageBatchVarShapeWrap<
         const int   sy1  = cuda::round<cuda::RoundMode::UP, int>(fsy1);
         const int   sy2  = cuda::round<cuda::RoundMode::DOWN, int>(fsy2);
 
-        if (is_area_fast) // integer multiples
+        if constexpr (PLANAR)
         {
-            const float scale = 1.f / (scale_x * scale_y);
-
-            // Integer downscale: the box is fully in-bounds; read source rows directly (pointer hoisted
-            // per row) instead of the per-tap border-wrap. Bit-exact and identical to the interleaved path.
-            for (int plane = 0; plane < channels; ++plane)
+            if (is_area_fast) // integer multiples
             {
-                work_type out = {0};
-                for (int dy = sy1; dy < sy2; ++dy)
+                const float scale = 1.f / (scale_x * scale_y);
+
+                // Integer downscale: the box is fully in-bounds; read source rows directly (pointer hoisted
+                // per row) instead of the per-tap border-wrap. Bit-exact and identical to the interleaved path.
+                for (int plane = 0; plane < (PLANAR ? channels : 1); ++plane)
                 {
-                    const T *srcRow = src.ptr(batch_idx, plane, dy, 0);
-                    for (int dx = sx1; dx < sx2; ++dx)
+                    work_type out = {0};
+                    for (int dy = sy1; dy < sy2; ++dy)
                     {
-                        out = out + srcRow[dx] * scale;
+                        const T *srcRow = src.ptr(batch_idx, plane, dy, 0);
+                        for (int dx = sx1; dx < sx2; ++dx)
+                        {
+                            out = out + srcRow[dx] * scale;
+                        }
                     }
+                    *dst.ptr(batch_idx, plane, y, x) = cuda::SaturateCast<T>(out);
                 }
-                *dst.ptr(batch_idx, plane, y, x) = cuda::SaturateCast<T>(out);
+                return;
             }
-            return;
         }
 
         const float scale
             = 1.f / (fminf(scale_x, src.width(batch_idx) - fsx1) * fminf(scale_y, src.height(batch_idx) - fsy1));
 
-        for (int plane = 0; plane < channels; ++plane)
+        for (int plane = 0; plane < (PLANAR ? channels : 1); ++plane)
         {
             work_type out      = {0};
             int4      srcCoord = {0, 0, plane, batch_idx};
@@ -3422,7 +3191,7 @@ __global__ void resize_area_ocv_align_planar(const cuda::ImageBatchVarShapeWrap<
     cbufx[0] = 1.f - fx;
     cbufx[1] = fx;
 
-    for (int plane = 0; plane < channels; ++plane)
+    for (int plane = 0; plane < (PLANAR ? channels : 1); ++plane)
     {
         *dst.ptr(batch_idx, plane, y, x)
             = cuda::SaturateCast<T>((*src.ptr(batch_idx, plane, sy, sx) * cbufx[0] * cbufy[0]
@@ -3430,6 +3199,25 @@ __global__ void resize_area_ocv_align_planar(const cuda::ImageBatchVarShapeWrap<
                                      + *src.ptr(batch_idx, plane, sy, sx + 1) * cbufx[1] * cbufy[0]
                                      + *src.ptr(batch_idx, plane, sy + 1, sx + 1) * cbufx[1] * cbufy[1]));
     }
+}
+
+template<bool PLANAR, typename T>
+__global__ void resize_area_ocv_align(const cuda::ImageBatchVarShapeWrap<const T>                   src,
+                                      const cuda::BorderVarShapeWrap<const T, NVCV_BORDER_CONSTANT> brd_src,
+                                      cuda::ImageBatchVarShapeWrap<T> dst, int channels = 1)
+{
+    const int x = blockDim.x * blockIdx.x + threadIdx.x;
+    const int y = blockDim.y * blockIdx.y + threadIdx.y;
+
+    if constexpr (PLANAR)
+    {
+        const int dstWidth  = dst.width(blockIdx.z);
+        const int dstHeight = dst.height(blockIdx.z);
+        if (x >= dstWidth || y >= dstHeight)
+            return;
+    }
+
+    ResizeAreaBody<PLANAR>(src, brd_src, dst, blockIdx.z, channels, x, y);
 }
 
 // Host run resize var-shape functions ------------------------------------------
@@ -3550,7 +3338,7 @@ void RunResizeVarShape(const nvcv::ImageBatchVarShapeDataStridedCuda &in,
         {
             const dim3 c2Grid(util::DivUp(outMaxSize.w, blockSize.x * NIX<T>), util::DivUp(outMaxSize.h, blockSize.y),
                               in.numImages());
-            resize_area_contract2x<T><<<c2Grid, blockSize, 0, stream>>>(src_ptr, dst_ptr);
+            resize_area_contract2x<false, T><<<c2Grid, blockSize, 0, stream>>>(src_ptr, dst_ptr);
             break;
         }
         // Fractional zoom-out fast path (see resize_area_fractional_pack); every tap is in bounds,
@@ -3569,7 +3357,7 @@ void RunResizeVarShape(const nvcv::ImageBatchVarShapeDataStridedCuda &in,
                             in.numImages());
 
         cuda::BorderVarShapeWrap<const T, NVCV_BORDER_CONSTANT> brdSrc(in);
-        resize_area_ocv_align<T><<<gridSize, blockSize, 0, stream>>>(src_ptr, brdSrc, dst_ptr);
+        resize_area_ocv_align<false, T><<<gridSize, blockSize, 0, stream>>>(src_ptr, brdSrc, dst_ptr);
         break;
     }
 
@@ -3639,7 +3427,7 @@ void RunResizeVarShapePlanar(const nvcv::ImageBatchVarShapeDataStridedCuda &in,
         {
             const dim3 c2Grid(util::DivUp(outMaxSize.w, planarBlock.x * NIX<T>),
                               util::DivUp(outMaxSize.h, planarBlock.y), in.numImages());
-            resize_area_contract2x_planar<T><<<c2Grid, planarBlock, 0, stream>>>(src_ptr, dst_ptr, channels);
+            resize_area_contract2x<true, T><<<c2Grid, planarBlock, 0, stream>>>(src_ptr, dst_ptr, channels);
             break;
         }
         // Fractional zoom-out fast path with cross-channel geometry amortization (see
@@ -3652,7 +3440,7 @@ void RunResizeVarShapePlanar(const nvcv::ImageBatchVarShapeDataStridedCuda &in,
             break;
         }
         cuda::BorderVarShapeWrap<const T, NVCV_BORDER_CONSTANT> brdSrc(in);
-        resize_area_ocv_align_planar<T><<<planarGrid, planarBlock, 0, stream>>>(src_ptr, brdSrc, dst_ptr, channels);
+        resize_area_ocv_align<true, T><<<planarGrid, planarBlock, 0, stream>>>(src_ptr, brdSrc, dst_ptr, channels);
         break;
     }
 
@@ -3817,14 +3605,31 @@ void Resize::operator()(cudaStream_t stream, const nvcv::ImageBatchVarShape &in,
     CVCUDA_NVTX_RANGE("cvcuda::Resize::operator()[ImageBatchVarShape]");
     if (interpolation == NVCV_INTERP_LINEAR)
     {
-        for (const auto &img : in)
+        const int32_t numImages = in.numImages();
+        if (numImages > 0)
         {
-            auto sz = img.size();
+            auto sz = in[0].size();
             if (sz.w < 2 || sz.h < 2)
             {
                 throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT,
                                       "Linear interpolation requires source dimensions of at least 2x2");
             }
+        }
+        constexpr int32_t kChunkSize = 32;
+        for (int32_t offset = 1; offset < numImages;)
+        {
+            const int32_t          count = std::min(kChunkSize, numImages - offset);
+            const ImageHandleBatch inHandles(in.handle(), count, offset);
+            for (int32_t index = 0; index < count; ++index)
+            {
+                auto sz = inHandles.size(index);
+                if (sz.w < 2 || sz.h < 2)
+                {
+                    throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT,
+                                          "Linear interpolation requires source dimensions of at least 2x2");
+                }
+            }
+            offset += count;
         }
     }
 
@@ -3844,26 +3649,50 @@ void Resize::operator()(cudaStream_t stream, const nvcv::ImageBatchVarShape &in,
     // the batch handles (the exported imageList is device memory). The fractional zoom-out check
     // replicates the kernel's float scale/is_area_fast computation so dispatch and per-image
     // branch agree exactly.
-    const bool sameCount      = in.numImages() == out.numImages() && in.numImages() > 0;
-    bool       allExpand2x    = sameCount;
-    bool       allContract2x  = sameCount;
-    bool       allFracZoomOut = sameCount;
-    for (int32_t i = 0; i < in.numImages(); ++i)
+    const int32_t numImages      = inData->numImages();
+    const bool    sameCount      = numImages == outData->numImages() && numImages > 0;
+    bool          allExpand2x    = sameCount && interpolation == NVCV_INTERP_LINEAR;
+    bool          allContract2x  = sameCount && interpolation == NVCV_INTERP_AREA;
+    bool          allFracZoomOut = allContract2x;
+    if (allExpand2x || allContract2x || allFracZoomOut)
     {
-        if (!(allExpand2x || allContract2x || allFracZoomOut))
+        constexpr int32_t kChunkSize = 32;
+        for (int32_t offset = 0; offset < numImages && (allExpand2x || allContract2x || allFracZoomOut);)
         {
-            break;
-        }
-        auto srcSize  = in[i].size();
-        auto dstSize  = out[i].size();
-        allExpand2x   = allExpand2x && dstSize.w == 2 * srcSize.w && dstSize.h == 2 * srcSize.h;
-        allContract2x = allContract2x && srcSize.w == 2 * dstSize.w && srcSize.h == 2 * dstSize.h;
+            const int32_t          count = offset == 0 ? 1 : std::min(kChunkSize, numImages - offset);
+            const ImageHandleBatch inHandles(in.handle(), count, offset);
+            const ImageHandleBatch outHandles(out.handle(), count, offset);
+            for (int32_t index = 0; index < count; ++index)
+            {
+                if (!(allExpand2x || allContract2x || allFracZoomOut))
+                {
+                    break;
+                }
+                auto srcSize          = inHandles.size(index);
+                auto dstSize          = outHandles.size(index);
+                allExpand2x           = allExpand2x && dstSize.w == 2 * srcSize.w && dstSize.h == 2 * srcSize.h;
+                const bool contract2x = srcSize.w == 2 * dstSize.w && srcSize.h == 2 * dstSize.h;
+                allContract2x         = allContract2x && contract2x;
 
-        const float scaleX     = static_cast<float>(srcSize.w) / static_cast<float>(dstSize.w);
-        const float scaleY     = static_cast<float>(srcSize.h) / static_cast<float>(dstSize.h);
-        const bool  isAreaFast = std::abs(scaleX - static_cast<float>(static_cast<int>(scaleX))) < DBL_EPSILON
-                             && std::abs(scaleY - static_cast<float>(static_cast<int>(scaleY))) < DBL_EPSILON;
-        allFracZoomOut = allFracZoomOut && scaleX >= 1.f && scaleY >= 1.f && scaleX < 3.f && !isAreaFast;
+                if (allFracZoomOut)
+                {
+                    if (contract2x)
+                    {
+                        allFracZoomOut = false;
+                    }
+                    else
+                    {
+                        const float scaleX = static_cast<float>(srcSize.w) / static_cast<float>(dstSize.w);
+                        const float scaleY = static_cast<float>(srcSize.h) / static_cast<float>(dstSize.h);
+                        const bool  isAreaFast
+                            = std::abs(scaleX - static_cast<float>(static_cast<int>(scaleX))) < DBL_EPSILON
+                           && std::abs(scaleY - static_cast<float>(static_cast<int>(scaleY))) < DBL_EPSILON;
+                        allFracZoomOut = scaleX >= 1.f && scaleY >= 1.f && scaleX < 3.f && !isAreaFast;
+                    }
+                }
+            }
+            offset += count;
+        }
     }
 
     VarShapeScale batchScale = VarShapeScale::kGeneric;

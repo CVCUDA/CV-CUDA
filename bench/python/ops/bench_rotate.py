@@ -39,6 +39,39 @@ from python_bench_utils import (  # noqa: E402
 )
 
 
+def _clip_rotate_polygon(in_pts, axis, bound, keep_above):
+    if not in_pts:
+        return []
+    out = []
+    for index, current in enumerate(in_pts):
+        previous = in_pts[index - 1]
+        current_inside = (
+            (current[axis] >= bound) if keep_above else (current[axis] <= bound)
+        )
+        previous_inside = (
+            (previous[axis] >= bound) if keep_above else (previous[axis] <= bound)
+        )
+        if current_inside:
+            if not previous_inside:
+                fraction = (bound - previous[axis]) / (current[axis] - previous[axis])
+                out.append(
+                    (
+                        previous[0] + fraction * (current[0] - previous[0]),
+                        previous[1] + fraction * (current[1] - previous[1]),
+                    )
+                )
+            out.append(current)
+        elif previous_inside:
+            fraction = (bound - previous[axis]) / (current[axis] - previous[axis])
+            out.append(
+                (
+                    previous[0] + fraction * (current[0] - previous[0]),
+                    previous[1] + fraction * (current[1] - previous[1]),
+                )
+            )
+    return out
+
+
 def _rotate_in_bounds_fraction(angle_deg, x_shift, y_shift, w, h):
     """Fraction of dst pixels in [0,W]x[0,H] whose inverse rotation lands inside source.
 
@@ -55,35 +88,10 @@ def _rotate_in_bounds_fraction(angle_deg, x_shift, y_shift, w, h):
 
     poly = [m(0.0, 0.0), m(w, 0.0), m(w, h), m(0.0, h)]
 
-    def clip(in_pts, axis, bound, keep_above):
-        if not in_pts:
-            return []
-        out = []
-        for i, cur in enumerate(in_pts):
-            prev = in_pts[i - 1]
-            ci = (cur[axis] >= bound) if keep_above else (cur[axis] <= bound)
-            pi = (prev[axis] >= bound) if keep_above else (prev[axis] <= bound)
-            if ci:
-                if not pi:
-                    t = (bound - prev[axis]) / (cur[axis] - prev[axis])
-                    out.append(
-                        (
-                            prev[0] + t * (cur[0] - prev[0]),
-                            prev[1] + t * (cur[1] - prev[1]),
-                        )
-                    )
-                out.append(cur)
-            elif pi:
-                t = (bound - prev[axis]) / (cur[axis] - prev[axis])
-                out.append(
-                    (prev[0] + t * (cur[0] - prev[0]), prev[1] + t * (cur[1] - prev[1]))
-                )
-        return out
-
-    poly = clip(poly, 0, 0.0, True)
-    poly = clip(poly, 0, w, False)
-    poly = clip(poly, 1, 0.0, True)
-    poly = clip(poly, 1, h, False)
+    poly = _clip_rotate_polygon(poly, 0, 0.0, True)
+    poly = _clip_rotate_polygon(poly, 0, w, False)
+    poly = _clip_rotate_polygon(poly, 1, 0.0, True)
+    poly = _clip_rotate_polygon(poly, 1, h, False)
     if len(poly) < 3:
         return 0.0
     area = 0.0

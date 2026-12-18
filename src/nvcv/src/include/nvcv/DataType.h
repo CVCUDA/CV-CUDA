@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2022-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -109,6 +109,15 @@ typedef uint64_t NVCVDataType;
 #define NVCV_DATA_TYPE_3S32 NVCV_DETAIL_MAKE_PIX_TYPE(SIGNED, X32_Y32_Z32)
 /** Four interleaved channels of signed 32-bit values. */
 #define NVCV_DATA_TYPE_4S32 NVCV_DETAIL_MAKE_PIX_TYPE(SIGNED, X32_Y32_Z32_W32)
+
+/** One channel of 16-bit bfloat16 value (1 sign, 8 exponent and 7 fraction bits). */
+#define NVCV_DATA_TYPE_BF16  NVCV_DETAIL_MAKE_PIX_TYPE(BFLOAT, X16)
+/** Two interleaved channels of 16-bit bfloat16 values. */
+#define NVCV_DATA_TYPE_2BF16 NVCV_DETAIL_MAKE_PIX_TYPE(BFLOAT, X16_Y16)
+/** Three interleaved channels of 16-bit bfloat16 values. */
+#define NVCV_DATA_TYPE_3BF16 NVCV_DETAIL_MAKE_PIX_TYPE(BFLOAT, X16_Y16_Z16)
+/** Four interleaved channels of 16-bit bfloat16 values. */
+#define NVCV_DATA_TYPE_4BF16 NVCV_DETAIL_MAKE_PIX_TYPE(BFLOAT, X16_Y16_Z16_W16)
 
 /** One channel of 16-bit IEEE 754 floating-point value. */
 #define NVCV_DATA_TYPE_F16  NVCV_DETAIL_MAKE_PIX_TYPE(FLOAT, X16)

@@ -16,6 +16,15 @@
 project(cvcuda_tests)
 set(CMAKE_FOLDER tests)
 
+# Compile the tests to native objects that ccache can reuse. Under Clang's ThinLTO their code
+# generation otherwise runs uncached at link time, which made cvcuda_test_system's link alone take
+# minutes on ARM. Their links still need LTO: Clang writes the src/ static archives they pull in
+# (nvcv_util, the *_priv libraries) as bitcode only, with no native fallback like GCC's fat objects.
+if(LTO_ENABLED AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    set(CMAKE_INTERPROCEDURAL_OPTIMIZATION OFF)
+    add_link_options("$<$<LINK_LANGUAGE:C,CXX>:-flto=thin;${CMAKE_CXX_LINK_OPTIONS_IPO}>")
+endif()
+
 # Tests require C++20:
 # The goal for the infrastructure written for tests is to make it easy to
 # - add test cases for new parameter ranges,
@@ -25,6 +34,16 @@ set(CMAKE_FOLDER tests)
 # In order to achieve this, we created "tests/common/ValueList.hpp" that implements a domain-specific embedded language making it easier to define the above.
 # NOTE: certain tests require C++20 class-instance NTTPs and are excluded for GCC-10 builds.
 set(CMAKE_CXX_STANDARD 20)
+
+# Some tests use class-type and floating-point non-type template parameters, deduce class
+# template arguments through alias templates, or omit `typename` before dependent types. GCC
+# accepts all of this from GCC 11 and Clang from Clang 18; older compilers build the rest.
+if((CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 11.0)
+   OR (CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 18.0))
+    set(NVCV_TESTS_CXX20_NTTP OFF)
+else()
+    set(NVCV_TESTS_CXX20_NTTP ON)
+endif()
 
 enable_testing()
 

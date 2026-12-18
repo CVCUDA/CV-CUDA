@@ -7,6 +7,7 @@ Utility functions for CV-CUDA Python benchmarks using nvbench.
 Python equivalent of C++ CppBenchUtils.hpp
 """
 
+import math
 import os
 import re
 import sys
@@ -227,7 +228,7 @@ def get_dtype(dtype_str: str):
         return dtype_map[base_type]
     else:
         raise ValueError(
-            f"Unsupported dtype: {dtype_str}. " f"Supported: {list(dtype_map.keys())}"
+            f"Unsupported dtype: {dtype_str}. Supported: {list(dtype_map.keys())}"
         )
 
 
@@ -242,6 +243,13 @@ def get_input_kind(value: str) -> str:
     if value not in ("Tensor", "VarShape"):
         raise ValueError(f"Unexpected inputKind = {value}")
     return value
+
+
+def get_layout(state, default="NHWC"):
+    try:
+        return state.get_string("layout")
+    except (KeyError, RuntimeError):
+        return default
 
 
 def get_num_channels(dtype_str: str) -> int:
@@ -331,6 +339,7 @@ def get_format_from_dtype(
     # Map (base_type, channels) to Format
     format_map = {
         (cvcuda.Type.U8, 1): cvcuda.Format.U8,
+        (cvcuda.Type.U8, 2): cvcuda.Format._2U8,
         (cvcuda.Type.U8, 3): cvcuda.Format.RGB8,
         (cvcuda.Type.U8, 4): cvcuda.Format.RGBA8,
         (cvcuda.Type.F16, 1): cvcuda.Format.F16,
@@ -351,6 +360,7 @@ def get_format_from_dtype(
     key = (base_dtype, num_channels)
     if planar:
         planar_format_map = {
+            (cvcuda.Type.U8, 2): cvcuda.Format._2U8p,
             (cvcuda.Type.U8, 3): cvcuda.Format.RGB8p,
             (cvcuda.Type.U8, 4): cvcuda.Format.RGBA8p,
             (cvcuda.Type.F16, 3): cvcuda.Format.RGBf16p,
@@ -566,7 +576,7 @@ def _verify_expected_sm_clock():
         os._exit(1)
 
     normalized_expected = raw_expected.strip()
-    if re.fullmatch(r"[+-]?[0-9]+", normalized_expected) is None:
+    if re.fullmatch("[+-]?(?a:\\d)+", normalized_expected) is None:
         fail(f"invalid expected clock '{raw_expected}'")
     expected = int(normalized_expected)
     if expected <= 0 or expected > _EXPECTED_SM_CLOCK_INT_MAX:
@@ -614,28 +624,48 @@ def _verify_expected_sm_clock():
             prefix=_SM_CLOCK_MISMATCH_PREFIX,
         )
     print(f"{_SM_CLOCK_VERIFIED_PREFIX} {measured} MHz", flush=True)
+    return expected
 
 
-def as_torch_cuda_stream(cuda_stream, device_id: int = 0):
-    """
-    Convert a CUDA stream to a PyTorch CUDA stream.
+def _configure_blocked_cold_clock(state, verified_expected_mhz):
+    if verified_expected_mhz is None:
+        return
+    try:
+        import cupy as cp
 
-    Args:
-        cuda_stream: A CUDA stream object (e.g., from cuda.bench launch.get_stream())
-        device_id: The GPU device ID
+        # ClockRate is cudaDevAttrClockRate in kHz, the same advertised clock NVBench uses.
+        advertised_khz = cp.cuda.Device().attributes["ClockRate"]
+        fraction = state.get_throttle_threshold()
+        if (
+            isinstance(verified_expected_mhz, bool)
+            or not isinstance(verified_expected_mhz, int)
+            or not 0 < verified_expected_mhz <= _EXPECTED_SM_CLOCK_INT_MAX
+        ):
+            raise ValueError("invalid verified clock target")
+        for value in (advertised_khz, fraction):
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError("invalid advertised clock or throttle fraction")
+        if (
+            not math.isfinite(advertised_khz)
+            or advertised_khz <= 0
+            or not math.isfinite(fraction)
+            or not 0 <= fraction <= 1
+        ):
+            raise ValueError("invalid advertised clock or throttle fraction")
+        adjusted = fraction * (verified_expected_mhz * 1000.0 / advertised_khz)
+        if not math.isfinite(adjusted) or adjusted > 3.4028234663852886e38:
+            raise ValueError("invalid adjusted throttle fraction")
+        state.set_throttle_threshold(adjusted)
+    except Exception as exc:
+        print(
+            f"{_SM_CLOCK_VERIFICATION_ERROR_PREFIX} blocked measurement clock setup failed: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+        os._exit(1)
 
-    Returns:
-        torch.cuda.Stream: A PyTorch CUDA stream wrapping the given stream
-    """
-    import torch
 
-    return torch.cuda.ExternalStream(
-        cuda_stream.addressof(),
-        device=torch.device(f"cuda:{device_id}"),
-    )
-
-
-def run_benchmark(operator_name: str, benchmark_func):
+def run_benchmark(operator_name: str, benchmark_func, *, execution_selector=None):
     """
     Standard entry point for benchmark scripts.
 
@@ -645,6 +675,9 @@ def run_benchmark(operator_name: str, benchmark_func):
     Args:
         operator_name: The operator name for config lookup (e.g., "resize", "gaussian")
         benchmark_func: The benchmark function that returns a run(launch) callable
+        execution_selector: Optional state selector returning Sync, BlockedCold,
+            or None after skipping an unsupported state. BlockedCold requires an
+            audited asynchronous launcher and retains isolated cold measurements.
 
     Usage:
         from python_bench_utils import run_benchmark
@@ -662,6 +695,9 @@ def run_benchmark(operator_name: str, benchmark_func):
     import gc
     import cuda.bench as bench
 
+    if execution_selector is not None and not callable(execution_selector):
+        raise TypeError("execution_selector must be callable")
+
     gc.disable()
 
     config, bench_args = load_operator_config(operator_name)
@@ -674,11 +710,27 @@ def run_benchmark(operator_name: str, benchmark_func):
         cvcuda.clear_cache()
         run_fn = None
         try:
+            execution = (
+                "Sync" if execution_selector is None else execution_selector(state)
+            )
+            if execution is None:
+                return
+            if not isinstance(execution, str) or execution not in (
+                "Sync",
+                "BlockedCold",
+            ):
+                raise ValueError(
+                    "execution_selector must return Sync, BlockedCold, or None"
+                )
             run_fn = benchmark_func(state)
             if run_fn is not None:
                 run_warmup(run_fn, warmup_iterations)
-                _verify_expected_sm_clock()
-                state.exec(run_fn, sync=True)
+                verified_expected_mhz = _verify_expected_sm_clock()
+                if execution == "Sync":
+                    state.exec(run_fn, sync=True)
+                else:
+                    _configure_blocked_cold_clock(state, verified_expected_mhz)
+                    state.exec(run_fn, sync=False, batched=False)
         finally:
             run_fn = None
             cvcuda.clear_cache()
@@ -834,13 +886,13 @@ def _lcg_kernel_for(dtype):
 
     np_dtype = cp.dtype(dtype)
     spec = next(s for s in _LCG_TYPE_SPECS if cp.dtype(s[1]) == np_dtype)
-    tag, _, T, is_float, kInv_lit = spec
+    tag, _, T, is_float, k_inv_literal = spec
     if tag not in _lcg_kernel_cache:
         if tag == "f16":
             src = _LCG_SRC_F16
         else:
             tmpl = _LCG_SRC_FLT if is_float else _LCG_SRC_INT
-            src = tmpl.format(tag=tag, T=T, kInv_lit=kInv_lit or "")
+            src = tmpl.format(tag=tag, T=T, kInv_lit=k_inv_literal or "")
             if tag in ("i64", "u64"):
                 src = src.replace(
                     f"data[idx] = ({T})s;",
@@ -999,6 +1051,182 @@ def _checkerboard_fill_image(arr) -> None:
         _checkerboard_fill(arr)
 
 
+def _random_fill(shape, cupy_dtype, is_integer):
+    import cupy as cp
+
+    if is_integer:
+        # Integer types: random in valid range
+        max_val = min(65536, cp.iinfo(cupy_dtype).max + 1)
+        return cp.random.randint(0, max_val, shape, dtype=cupy_dtype)
+    # Float types: random in [0, 1]
+    return cp.random.random(shape).astype(cupy_dtype)
+
+
+def _image_shape(shape):
+    # Parse shape
+    if len(shape) == 3:
+        batch_size, base_height, base_width = shape
+        num_channels = 1
+    elif len(shape) == 4:
+        batch_size, base_height, base_width, num_channels = shape
+    else:
+        raise ValueError(f"shape must be (N, H, W) or (N, H, W, C), got {shape}")
+
+    return batch_size, base_height, base_width, num_channels
+
+
+def _horizontal_gradient(shape, layout, cupy_dtype, is_integer):
+    import cupy as cp
+
+    # Match C++ benchmark image patterns for layout-parity runs.
+    if len(shape) != len(layout):
+        raise ValueError(
+            f"gradient_h shape/layout mismatch: shape={shape}, layout={layout}"
+        )
+    try:
+        width_axis = layout.index("W")
+    except ValueError as exc:
+        raise ValueError(f"gradient_h not supported for layout {layout}") from exc
+
+    width = shape[width_axis]
+    gradient = (255 - (cp.arange(width, dtype=cp.int32) % 256)).astype(cupy_dtype)
+    if not is_integer:
+        gradient = gradient / 255.0
+    gradient_shape = [1] * len(shape)
+    gradient_shape[width_axis] = width
+    array = cp.broadcast_to(gradient.reshape(tuple(gradient_shape)), shape).copy()
+    return array
+
+
+def _make_tensor_data(shape, cupy_dtype, is_integer, layout, fill_mode):
+    import cupy as cp
+
+    # Fill tensor according to fill_mode
+    if fill_mode == "lcg":
+        # Deterministic varied fill that's byte-identical to the C++ side's
+        # launchRandomFillTyped (BenchFillKernels.cu). Use this in place of
+        # "random" whenever the C++ bench uses RandomValues<T>(): it gives
+        # the same statistical properties (uniform over full type range for
+        # ints, [-1, +1] for floats) but produces matching bytes.
+        array = cp.empty(shape, dtype=cupy_dtype)
+        _lcg_fill(array, _LCG_SEED)
+    elif fill_mode == "random":
+        array = _random_fill(shape, cupy_dtype, is_integer)
+    elif fill_mode == "checkerboard":
+        # Per-element checkerboard: (sum-of-coords & 1) ? hi : lo. Matches the
+        # C++ helper benchutils::CheckerboardValues<T> in CppBenchUtils.hpp,
+        # which uses (x + y + z + w) & 1 across all dims (incl. channel).
+        #
+        # Channel must participate in the alternation: data-dependent ops
+        # like RGB2HSV branch on min(R,G,B)==max(R,G,B). A per-pixel pattern
+        # (broadcasting across C) makes every pixel either pure-black or
+        # pure-white, hitting the kernel's uniform-RGB fast path and giving
+        # Python a ~10% spurious speedup vs the per-element C++ fill.
+        array = cp.empty(shape, dtype=cupy_dtype)
+        _checkerboard_fill(array)
+    elif fill_mode == "gradient_h":
+        array = _horizontal_gradient(shape, layout, cupy_dtype, is_integer)
+    elif isinstance(fill_mode, dict) and "random_int" in fill_mode:
+        # Random integers in specified range (matching C++ RandomValues<T>(low, high))
+        low, high = fill_mode["random_int"]
+        array = cp.random.randint(low, high + 1, shape, dtype=cupy_dtype)
+    elif isinstance(fill_mode, (list, tuple)):
+        # Broadcast tuple/list to shape (e.g., [3, 5] repeated for each row)
+        # Convert to array and broadcast/tile to match shape
+        fill_array = cp.array(fill_mode, dtype=cupy_dtype)
+        # If shape is (N, len(fill_mode)), tile the fill_array N times
+        if len(shape) == 2 and shape[1] == len(fill_mode):
+            array = cp.tile(fill_array, (shape[0], 1))
+        else:
+            # General broadcast
+            array = cp.broadcast_to(fill_array, shape).copy()
+    else:
+        # Fill with constant value
+        array = cp.full(shape, fill_mode, dtype=cupy_dtype)
+
+    return array
+
+
+def _image_dtype(dtype, img_format):
+    # Convert string to cvcuda.Type if needed (matches create_tensor pattern)
+    if dtype is None:
+        format_name = str(img_format).upper()
+        if "F16" in format_name:
+            cvcuda_dtype = cvcuda.Type.F16
+        elif "F32" in format_name:
+            cvcuda_dtype = cvcuda.Type.F32
+        elif "F64" in format_name:
+            cvcuda_dtype = cvcuda.Type.F64
+        else:
+            cvcuda_dtype = cvcuda.Type.U8
+    elif isinstance(dtype, str):
+        cvcuda_dtype = get_dtype(dtype)
+    else:
+        cvcuda_dtype = dtype
+
+    return cvcuda_dtype
+
+
+def _image_size(index, batch_size, base_height, base_width, size_variation):
+    if size_variation == 0:
+        return base_height, base_width
+    img_h = base_height + (
+        index * size_variation
+        if index < batch_size // 2
+        else -(index - batch_size // 2) * size_variation
+    )
+    img_w = base_width + (
+        index * size_variation
+        if index < batch_size // 2
+        else -(index - batch_size // 2) * size_variation
+    )
+    return max(1, img_h), max(1, img_w)
+
+
+def _make_image_data(img_shape, fill_mode, cupy_dtype, is_integer, image_index):
+    import cupy as cp
+
+    img_w = img_shape[1]
+    # Generate fill data according to fill_mode
+    if fill_mode == "lcg":
+        # Per-image deterministic LCG fill, byte-identical to the C++
+        # FillImageBatch GPU fast path (BenchFillKernels.cu): seed is
+        # _LCG_SEED + i to match the per-image offset on the C++ side.
+        cupy_data = cp.empty(img_shape, dtype=cupy_dtype)
+        _lcg_fill(cupy_data, _LCG_SEED + image_index)
+    elif fill_mode == "random":
+        cupy_data = _random_fill(img_shape, cupy_dtype, is_integer)
+    elif fill_mode == "gradient_h":
+        # Match C++ benchmark image patterns for per-image parity runs.
+        gradient = (255 - (cp.arange(img_w, dtype=cp.int32) % 256)).astype(cupy_dtype)
+        if not is_integer:
+            gradient = gradient / 255.0  # normalize to [0, 1] for float
+        if len(img_shape) == 2:
+            cupy_data = cp.broadcast_to(gradient.reshape(1, img_w), img_shape).copy()
+        else:
+            cupy_data = cp.broadcast_to(gradient.reshape(1, img_w, 1), img_shape).copy()
+    elif isinstance(fill_mode, dict) and "random_int" in fill_mode:
+        # Random integers in specified range (matching C++ RandomValues<T>(low, high))
+        low, high = fill_mode["random_int"]
+        cupy_data = cp.random.randint(low, high + 1, img_shape, dtype=cupy_dtype)
+    else:
+        # Fill with constant value
+        cupy_data = cp.full(img_shape, fill_mode, dtype=cupy_dtype)
+
+    return cupy_data
+
+
+def _fill_image_data(target, fill_mode, cupy_dtype, is_integer, image_index):
+    if fill_mode == "checkerboard":
+        _checkerboard_fill_image(target)
+    elif isinstance(fill_mode, (int, float)):
+        target.fill(fill_mode)
+    else:
+        target[...] = _make_image_data(
+            target.shape, fill_mode, cupy_dtype, is_integer, image_index
+        )
+
+
 def create_tensor(
     shape: Tuple[int, ...],
     dtype,
@@ -1032,10 +1260,7 @@ def create_tensor(
     import cupy as cp
 
     # Convert string to cvcuda.Type if needed
-    if isinstance(dtype, str):
-        cvcuda_dtype = get_dtype(dtype)
-    else:
-        cvcuda_dtype = dtype
+    cvcuda_dtype = get_dtype(dtype) if isinstance(dtype, str) else dtype
 
     # Map cvcuda.Type to cupy dtype
     dtype_map = {
@@ -1067,75 +1292,7 @@ def create_tensor(
 
     # Set CuPy device
     with cp.cuda.Device(device):
-        # Fill tensor according to fill_mode
-        if fill_mode == "lcg":
-            # Deterministic varied fill that's byte-identical to the C++ side's
-            # launchRandomFillTyped (BenchFillKernels.cu). Use this in place of
-            # "random" whenever the C++ bench uses RandomValues<T>(): it gives
-            # the same statistical properties (uniform over full type range for
-            # ints, [-1, +1] for floats) but produces matching bytes.
-            array = cp.empty(shape, dtype=cupy_dtype)
-            _lcg_fill(array, _LCG_SEED)
-        elif fill_mode == "random":
-            # Generate random data
-            if is_integer:
-                # Integer types: random in valid range
-                max_val = 256 if cvcuda_dtype == cvcuda.Type.U8 else 65536
-                array = cp.random.randint(0, max_val, shape, dtype=cupy_dtype)
-            else:
-                # Float types: random in [0, 1]
-                array = cp.random.random(shape).astype(cupy_dtype)
-        elif fill_mode == "checkerboard":
-            # Per-element checkerboard: (sum-of-coords & 1) ? hi : lo. Matches the
-            # C++ helper benchutils::CheckerboardValues<T> in CppBenchUtils.hpp,
-            # which uses (x + y + z + w) & 1 across all dims (incl. channel).
-            #
-            # Channel must participate in the alternation: data-dependent ops
-            # like RGB2HSV branch on min(R,G,B)==max(R,G,B). A per-pixel pattern
-            # (broadcasting across C) makes every pixel either pure-black or
-            # pure-white, hitting the kernel's uniform-RGB fast path and giving
-            # Python a ~10% spurious speedup vs the per-element C++ fill.
-            array = cp.empty(shape, dtype=cupy_dtype)
-            _checkerboard_fill(array)
-        elif fill_mode == "gradient_h":
-            # Match C++ benchmark image patterns for layout-parity runs.
-            if len(shape) != len(layout):
-                raise ValueError(
-                    f"gradient_h shape/layout mismatch: shape={shape}, layout={layout}"
-                )
-            try:
-                width_axis = layout.index("W")
-            except ValueError as exc:
-                raise ValueError(
-                    f"gradient_h not supported for layout {layout}"
-                ) from exc
-
-            W = shape[width_axis]
-            gradient = (255 - (cp.arange(W, dtype=cp.int32) % 256)).astype(cupy_dtype)
-            if not is_integer:
-                gradient = gradient / 255.0
-            gradient_shape = [1] * len(shape)
-            gradient_shape[width_axis] = W
-            array = cp.broadcast_to(
-                gradient.reshape(tuple(gradient_shape)), shape
-            ).copy()
-        elif isinstance(fill_mode, dict) and "random_int" in fill_mode:
-            # Random integers in specified range (matching C++ RandomValues<T>(low, high))
-            low, high = fill_mode["random_int"]
-            array = cp.random.randint(low, high + 1, shape, dtype=cupy_dtype)
-        elif isinstance(fill_mode, (list, tuple)):
-            # Broadcast tuple/list to shape (e.g., [3, 5] repeated for each row)
-            # Convert to array and broadcast/tile to match shape
-            fill_array = cp.array(fill_mode, dtype=cupy_dtype)
-            # If shape is (N, len(fill_mode)), tile the fill_array N times
-            if len(shape) == 2 and shape[1] == len(fill_mode):
-                array = cp.tile(fill_array, (shape[0], 1))
-            else:
-                # General broadcast
-                array = cp.broadcast_to(fill_array, shape).copy()
-        else:
-            # Fill with constant value
-            array = cp.full(shape, fill_mode, dtype=cupy_dtype)
+        array = _make_tensor_data(shape, cupy_dtype, is_integer, layout, fill_mode)
 
         if native_allocation:
             tensor = cvcuda.Tensor(shape, cvcuda_dtype, layout)
@@ -1190,30 +1347,9 @@ def create_image_batch_varshape(
     """
     import cupy as cp
 
-    # Parse shape
-    if len(shape) == 3:
-        batch_size, base_height, base_width = shape
-        num_channels = 1
-    elif len(shape) == 4:
-        batch_size, base_height, base_width, num_channels = shape
-    else:
-        raise ValueError(f"shape must be (N, H, W) or (N, H, W, C), got {shape}")
+    batch_size, base_height, base_width, num_channels = _image_shape(shape)
 
-    # Convert string to cvcuda.Type if needed (matches create_tensor pattern)
-    if dtype is None:
-        format_name = str(img_format).upper()
-        if "F16" in format_name:
-            cvcuda_dtype = cvcuda.Type.F16
-        elif "F32" in format_name:
-            cvcuda_dtype = cvcuda.Type.F32
-        elif "F64" in format_name:
-            cvcuda_dtype = cvcuda.Type.F64
-        else:
-            cvcuda_dtype = cvcuda.Type.U8
-    elif isinstance(dtype, str):
-        cvcuda_dtype = get_dtype(dtype)
-    else:
-        cvcuda_dtype = dtype
+    cvcuda_dtype = _image_dtype(dtype, img_format)
 
     # Map cvcuda.Type to cupy dtype
     dtype_map = {
@@ -1243,23 +1379,6 @@ def create_image_batch_varshape(
         cvcuda.Type.U64,
     ]
 
-    # Helper to calculate image size for each index (matches C++ FillImageBatch)
-    def get_image_size(i):
-        if size_variation == 0:
-            return base_height, base_width
-        else:
-            img_h = base_height + (
-                i * size_variation
-                if i < batch_size // 2
-                else -(i - batch_size // 2) * size_variation
-            )
-            img_w = base_width + (
-                i * size_variation
-                if i < batch_size // 2
-                else -(i - batch_size // 2) * size_variation
-            )
-            return max(1, img_h), max(1, img_w)
-
     if batch is None:
         batch = cvcuda.ImageBatchVarShape(batch_size)
     elif batch.capacity != batch_size:
@@ -1272,58 +1391,9 @@ def create_image_batch_varshape(
     # Set CuPy device (matches create_tensor pattern)
     with cp.cuda.Device(device):
         for i in range(batch_size):
-            img_h, img_w = get_image_size(i)
-
-            def make_cupy_data(img_shape):
-                # Generate fill data according to fill_mode
-                if fill_mode == "lcg":
-                    # Per-image deterministic LCG fill, byte-identical to the C++
-                    # FillImageBatch GPU fast path (BenchFillKernels.cu): seed is
-                    # _LCG_SEED + i to match the per-image offset on the C++ side.
-                    cupy_data = cp.empty(img_shape, dtype=cupy_dtype)
-                    _lcg_fill(cupy_data, _LCG_SEED + i)
-                elif fill_mode == "random":
-                    if is_integer:
-                        max_val = 256 if cvcuda_dtype == cvcuda.Type.U8 else 65536
-                        cupy_data = cp.random.randint(
-                            0, max_val, img_shape, dtype=cupy_dtype
-                        )
-                    else:
-                        cupy_data = cp.random.random(img_shape).astype(cupy_dtype)
-                elif fill_mode == "gradient_h":
-                    # Match C++ benchmark image patterns for per-image parity runs.
-                    gradient = (255 - (cp.arange(img_w, dtype=cp.int32) % 256)).astype(
-                        cupy_dtype
-                    )
-                    if not is_integer:
-                        gradient = gradient / 255.0  # normalize to [0, 1] for float
-                    if len(img_shape) == 2:
-                        cupy_data = cp.broadcast_to(
-                            gradient.reshape(1, img_w), img_shape
-                        ).copy()
-                    else:
-                        cupy_data = cp.broadcast_to(
-                            gradient.reshape(1, img_w, 1), img_shape
-                        ).copy()
-                elif isinstance(fill_mode, dict) and "random_int" in fill_mode:
-                    # Random integers in specified range (matching C++ RandomValues<T>(low, high))
-                    low, high = fill_mode["random_int"]
-                    cupy_data = cp.random.randint(
-                        low, high + 1, img_shape, dtype=cupy_dtype
-                    )
-                else:
-                    # Fill with constant value
-                    cupy_data = cp.full(img_shape, fill_mode, dtype=cupy_dtype)
-
-                return cupy_data
-
-            def fill_image_data(target):
-                if fill_mode == "checkerboard":
-                    _checkerboard_fill_image(target)
-                elif isinstance(fill_mode, (int, float)):
-                    target.fill(fill_mode)
-                else:
-                    target[...] = make_cupy_data(target.shape)
+            img_h, img_w = _image_size(
+                i, batch_size, base_height, base_width, size_variation
+            )
 
             num_planes = img_format.planes
             if len(shape) == 4 and num_planes > 1 and num_channels != num_planes:
@@ -1339,7 +1409,7 @@ def create_image_batch_varshape(
                 # only and produces a spurious parity gap.
                 img = cvcuda.Image((img_w, img_h), img_format)
                 view = cp.asarray(img.cuda())
-                fill_image_data(view)
+                _fill_image_data(view, fill_mode, cupy_dtype, is_integer, i)
             else:
                 # Keep the same per-plane deterministic data as the previous
                 # as_image([plane...]) path, but use NVCV allocation so planar
@@ -1347,7 +1417,13 @@ def create_image_batch_varshape(
                 img = cvcuda.Image((img_w, img_h), img_format)
                 view = cp.asarray(img.cuda())
                 for plane in range(num_planes):
-                    fill_image_data(view[plane, ...])
+                    _fill_image_data(
+                        view[plane, ...],
+                        fill_mode,
+                        cupy_dtype,
+                        is_integer,
+                        i,
+                    )
 
             batch.pushback(img)
 

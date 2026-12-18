@@ -1016,6 +1016,7 @@ inline DTypeCode ClassifyBitDepth(int32_t bpc, nvcv::DataKind kind)
         throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT, "Invalid bpc(%d) for unsigned cuda op type ", bpc);
 
     case nvcv::DataKind::COMPLEX:
+    case nvcv::DataKind::BFLOAT:
     case nvcv::DataKind::UNSPECIFIED:
         break;
     }

@@ -431,6 +431,55 @@ __global__ void PosterizePlanarVarShapePacked(cuda::ImageBatchVarShapeWrap<const
     }
 }
 
+// The mask is channel-independent, so an RGB row can use the same byte carriers as a Tensor.
+// Rows keep their own alignment gate: wrapped images may have unrelated source/destination pitches.
+template<int NGroups>
+__global__ void PosterizeInterleavedU8C3VarShapePacked(cuda::ImageBatchVarShapeWrap<const uchar3> src,
+                                                       cuda::ImageBatchVarShapeWrap<uchar3> dst, uint32_t maskWord)
+{
+    const uint32_t g0    = blockIdx.x * blockDim.x * NGroups + threadIdx.x;
+    const int      y     = blockIdx.y * blockDim.y + threadIdx.y;
+    const int      batch = blockIdx.z;
+    const uint32_t bytes = static_cast<uint32_t>(dst.width(batch)) * 3;
+    if (g0 * 16 >= bytes || y >= dst.height(batch))
+    {
+        return;
+    }
+
+    const auto *srow = reinterpret_cast<const unsigned char *>(src.ptr(batch, y, 0));
+    auto       *drow = reinterpret_cast<unsigned char *>(dst.ptr(batch, y, 0));
+    const bool  wide = (reinterpret_cast<uintptr_t>(srow) | reinterpret_cast<uintptr_t>(drow)) % 16 == 0;
+    using Carrier    = PosterizeStreamCarrier<unsigned char>;
+    const typename Carrier::Param param{maskWord};
+
+    uint32_t offsets[NGroups];
+    bool     full[NGroups];
+    uint4    values[NGroups];
+#pragma unroll
+    for (int i = 0; i < NGroups; ++i)
+    {
+        offsets[i] = (g0 + i * blockDim.x) * 16;
+        full[i]    = wide && offsets[i] + 16 <= bytes;
+        if (full[i])
+        {
+            values[i] = *reinterpret_cast<const uint4 *>(srow + offsets[i]);
+        }
+    }
+
+#pragma unroll
+    for (int i = 0; i < NGroups; ++i)
+    {
+        if (full[i])
+        {
+            *reinterpret_cast<uint4 *>(drow + offsets[i]) = Carrier::Apply(values[i], param);
+        }
+        else if (offsets[i] < bytes)
+        {
+            Carrier::Tail(srow + offsets[i], drow + offsets[i], min(bytes - offsets[i], uint32_t{16}), param);
+        }
+    }
+}
+
 // Run Posterize kernel -------------------------------------------------------------------
 
 template<bool isPlanar, typename ValueT, class SrcData, class DstData>
@@ -503,6 +552,24 @@ inline void RunPosterize(cudaStream_t stream, const SrcData &srcData, const DstD
         const auto prep = same_shape::MakeVarShapeLaunchPrep(dstData);
 
         const int numPlanes = dstData.uniqueFormat().numPlanes();
+
+        if constexpr (!isPlanar && std::is_same_v<ValueT, uchar3>)
+        {
+            if (prep.maxSize.x <= cuda::TypeTraits<int32_t>::max / 3
+                && static_cast<int64_t>(prep.maxSize.y) <= static_cast<int64_t>(elem_stream::kMaxGridYZ) * block.y)
+            {
+                constexpr int NGroups = 2;
+                dim3 grid(static_cast<unsigned int>(util::DivUp<int64_t>(static_cast<int64_t>(prep.maxSize.x) * 3,
+                                                                         static_cast<int64_t>(block.x) * NGroups * 16)),
+                          util::DivUp(prep.maxSize.y, static_cast<int>(block.y)), prep.gridZ);
+                cuda::ImageBatchVarShapeWrap<const uchar3> src(srcData);
+                cuda::ImageBatchVarShapeWrap<uchar3>       dst(dstData);
+                PosterizeInterleavedU8C3VarShapePacked<NGroups>
+                    <<<grid, block, 0, stream>>>(src, dst, elem_stream::BroadcastToWord(mask));
+                NVCV_CHECK_THROW(cudaGetLastError());
+                return;
+            }
+        }
 
         // U8 benefits from broadcasting its plane descriptor, while U16 and F16
         // keep one vector group live at a time to bound register residency.

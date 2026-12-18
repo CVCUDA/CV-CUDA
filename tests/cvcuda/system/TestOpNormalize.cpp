@@ -19,6 +19,7 @@
 #include "HalfTestUtils.hpp"
 #include "PlanarParityUtils.hpp"
 
+#include <common/DeviceBuffer.hpp>
 #include <common/TensorDataUtils.hpp>
 #include <common/ValueTests.hpp>
 #include <cuda_fp16.h>
@@ -390,7 +391,7 @@ static void ExpectPlanarVectorsNear(const std::vector<T> &gold, const std::vecto
 // floats in [0, hi], upload one float per channel via the tensor's channel stride, and return the
 // host values for use in the reference computation.
 static std::vector<float> MakeAndUploadRandomParam(nvcv::Tensor &param, nvcv::ImageFormat fmt, int channels, float hi,
-                                                   std::default_random_engine &rng)
+                                                   std::default_random_engine &rng) // NOSONAR: test data only.
 {
     param = nvcv::util::CreateTensor(1, 1, 1, fmt);
 
@@ -665,7 +666,7 @@ TEST_P(OpNormalize, tensor_correct_output)
 
     nvcv::ImageFormat fmt = nvcv::FMT_RGBA8;
 
-    std::default_random_engine rng;
+    std::default_random_engine rng; // NOSONAR: test data only.
 
     // Create input tensor
     nvcv::Tensor imgSrc  = nvcv::util::CreateTensor(numImages, width, height, fmt);
@@ -2419,7 +2420,7 @@ TEST_P(OpNormalize, varshape_correct_output)
 
     nvcv::ImageFormat fmt = nvcv::FMT_RGBA8;
 
-    std::default_random_engine rng;
+    std::default_random_engine rng; // NOSONAR: test data only.
 
     // Create input varshape
 
@@ -2594,7 +2595,7 @@ static void RunPlanarParamSweepCase(int width, int height, int numImages, bool s
     const int         baseChannels   = baseFormat.numChannels();
     const int         scaleChannels  = scaleFormat.numChannels();
 
-    std::default_random_engine rng;
+    std::default_random_engine rng; // NOSONAR: test data only.
 
     std::vector<std::vector<uint8_t>> srcVec(numImages);
     std::vector<int>                  rowStride(numImages);
@@ -2939,9 +2940,11 @@ enum class HalfPlanarStorage
 
 struct HalfPlanarCase
 {
-    int                channels, width;
+    int                channels;
+    int                width;
     nvcv::TensorLayout layout;
-    bool               varShape, byValue;
+    bool               varShape;
+    bool               byValue;
     HalfPlanarParams   params;
     HalfPlanarStorage  storage;
     uint32_t           flags;
@@ -2975,8 +2978,9 @@ static float HalfPlanarParamValue(const HalfPlanarCase &config, const std::array
         + column % extent[3];
     if (side == 0)
         return static_cast<float>((ordinal * 7) % 15 - 7) * 0x1p-10f;
-    return config.epsilon != 0.f ? 3.f
-                                 : std::ldexp(config.flags == normalScale && ordinal % 2 ? -1.f : 1.f, ordinal % 4 - 2);
+    if (config.epsilon != 0.f)
+        return 3.f;
+    return std::ldexp(config.flags == normalScale && ordinal % 2 ? -1.f : 1.f, ordinal % 4 - 2);
 }
 
 static void FillHalfPlanarParams(const HalfPlanarCase &config, const std::array<std::array<int64_t, 4>, 2> &paramShapes,
@@ -2996,10 +3000,10 @@ static void FillHalfPlanarParams(const HalfPlanarCase &config, const std::array<
             std::vector<float> values(extent[1] * extent[2] * extent[3]);
             for (size_t index = 0; index < values.size(); ++index)
             {
-                const int channel = index % extent[1];
-                const int column  = (index / extent[1]) % extent[3];
-                const int row     = index / (extent[1] * extent[3]);
-                values[index]     = HalfPlanarParamValue(config, extent, side, sample, channel, row, column);
+                const auto channel = static_cast<int>(index % extent[1]);
+                const auto column  = static_cast<int>((index / extent[1]) % extent[3]);
+                const auto row     = static_cast<int>(index / (extent[1] * extent[3]));
+                values[index]      = HalfPlanarParamValue(config, extent, side, sample, channel, row, column);
             }
             ASSERT_NO_FATAL_FAILURE(
                 UploadPlanarTensorSample<float>(*access, sample, values, extent[3], extent[2], extent[1]));
@@ -3016,8 +3020,8 @@ static void FillHalfPlanarGold(const HalfPlanarCase &config, int samples, int he
     const int width    = config.width;
     for (int sample = 0; sample < samples; ++sample)
     {
-        const int sampleHeight = height - (config.varShape && sample != 0);
-        const int sampleWidth  = width - (config.varShape && sample != 0 && width > 1);
+        const int sampleHeight = height - static_cast<int>(config.varShape && sample != 0);
+        const int sampleWidth  = width - static_cast<int>(config.varShape && sample != 0 && width > 1);
         for (int pixel = 0; pixel < channels * sampleHeight * sampleWidth; ++pixel)
         {
             const int   channel = pixel / (sampleHeight * sampleWidth);
@@ -3061,9 +3065,9 @@ static void RunHalfPlanarVarShape(const HalfPlanarCase &config, int samples, int
             buffer.numPlanes = config.channels;
             for (int channel = 0; channel < config.channels; ++channel)
             {
-                buffer.planes[channel].width     = config.width - (sample != 0 && config.width > 1);
-                buffer.planes[channel].height    = height - (sample != 0);
-                buffer.planes[channel].rowStride = strides[side][2];
+                buffer.planes[channel].width     = config.width - static_cast<int>(sample != 0 && config.width > 1);
+                buffer.planes[channel].height    = height - static_cast<int>(sample != 0);
+                buffer.planes[channel].rowStride = static_cast<int32_t>(strides[side][2]);
                 buffer.planes[channel].basePtr
                     = buffers[side].basePtr + sample * strides[side][0] + channel * strides[side][1];
             }
@@ -3082,7 +3086,9 @@ static void RunPlanarHalfExactCase(const HalfPlanarCase &config)
     const std::array<int, 2> offsets{
         config.storage == HalfPlanarStorage::Offset || config.storage == HalfPlanarStorage::SourceOffset ? 2 : 0,
         config.storage == HalfPlanarStorage::Offset || config.storage == HalfPlanarStorage::DestinationOffset ? 2 : 0};
-    std::array<nvcv::Tensor, 2>                        owners, images, params;
+    std::array<nvcv::Tensor, 2>                        owners;
+    std::array<nvcv::Tensor, 2>                        images;
+    std::array<nvcv::Tensor, 2>                        params;
     std::array<nvcv::TensorDataStridedCuda::Buffer, 2> buffers{};
     std::array<std::vector<uint8_t>, 2>                bytes;
     std::array<std::array<int64_t, 4>, 2>              strides{};
@@ -3102,7 +3108,7 @@ static void RunPlanarHalfExactCase(const HalfPlanarCase &config)
         ASSERT_NE(nullptr, data);
         buffers[side].basePtr = reinterpret_cast<NVCVByte *>(data->basePtr()) + offsets[side];
         for (int axis = 0; axis < shape.rank(); ++axis)
-            buffers[side].strides[axis] = strides[side][axis + (shape.rank() == 3)];
+            buffers[side].strides[axis] = strides[side][axis + static_cast<int>(shape.rank() == 3)];
         images[side] = nvcv::TensorWrapData(nvcv::TensorDataStridedCuda{shape, nvcv::TYPE_F16, buffers[side]});
         ASSERT_EQ(cudaSuccess,
                   cudaMemcpy(data->basePtr(), bytes[side].data(), bytes[side].size(), cudaMemcpyHostToDevice));
@@ -3117,11 +3123,12 @@ static void RunPlanarHalfExactCase(const HalfPlanarCase &config)
         ASSERT_NO_FATAL_FAILURE(RunHalfPlanarVarShape(config, samples, height, params, buffers, strides, op));
     else if (config.byValue)
     {
-        std::vector<float> base(paramShapes[0][1]), scale(paramShapes[1][1]);
+        std::vector<float> base(paramShapes[0][1]);
+        std::vector<float> scale(paramShapes[1][1]);
         for (size_t channel = 0; channel < base.size(); ++channel)
-            base[channel] = HalfPlanarParamValue(config, paramShapes[0], 0, 0, channel, 0, 0);
+            base[channel] = HalfPlanarParamValue(config, paramShapes[0], 0, 0, static_cast<int>(channel), 0, 0);
         for (size_t channel = 0; channel < scale.size(); ++channel)
-            scale[channel] = HalfPlanarParamValue(config, paramShapes[1], 1, 0, channel, 0, 0);
+            scale[channel] = HalfPlanarParamValue(config, paramShapes[1], 1, 0, static_cast<int>(channel), 0, 0);
         ASSERT_NO_THROW(op(0, images[0], MakeFloat4(base), MakeFloat4(scale), base.size(), scale.size(), images[1],
                            1.5f, 0.25f, config.epsilon, config.flags));
     }
@@ -3139,40 +3146,42 @@ static void RunPlanarHalfExactCase(const HalfPlanarCase &config)
 
 TEST(OpNormalize, planar_f16_independent_exact)
 {
-    using Params                 = HalfPlanarParams;
-    using Storage                = HalfPlanarStorage;
-    const HalfPlanarCase cases[] = {
-        {1,   1, nvcv::TENSOR_NCHW, false, false,     Params::Scalar,           Storage::Aligned, scaleIsStdDev, 7.f},
-        {1, 131, nvcv::TENSOR_NCHW, false, false,     Params::Scalar,           Storage::Aligned, scaleIsStdDev, 7.f},
-        {1,   4, nvcv::TENSOR_NCHW, false, false,     Params::Scalar,           Storage::Aligned,   normalScale, 0.f},
-        {3, 129, nvcv::TENSOR_NCHW, false, false,     Params::Sample,           Storage::Aligned, scaleIsStdDev, 0.f},
-        {3, 131, nvcv::TENSOR_NCHW, false, false,    Params::Channel,           Storage::Aligned,   normalScale, 0.f},
-        {3, 130, nvcv::TENSOR_NCHW, false, false,    Params::RowBase,           Storage::Aligned, scaleIsStdDev, 0.f},
-        {3, 131, nvcv::TENSOR_NCHW, false, false, Params::ColumnBase,           Storage::Aligned,   normalScale, 0.f},
-        {3, 131, nvcv::TENSOR_NCHW, false, false, Params::ColumnBase,           Storage::Aligned, scaleIsStdDev, 0.f},
-        {4, 129,  nvcv::TENSOR_CHW, false, false,    Params::Channel,            Storage::Offset, scaleIsStdDev, 0.f},
-        {3, 130,  nvcv::TENSOR_CHW, false, false,    Params::Channel,           Storage::Pitched,   normalScale, 0.f},
-        {3, 131, nvcv::TENSOR_NCHW, false,  true,    Params::Channel,           Storage::Aligned,   normalScale, 0.f},
-        {4, 130, nvcv::TENSOR_NCHW, false,  true,    Params::Channel,           Storage::Pitched, scaleIsStdDev, 0.f},
-        {1,   1,  nvcv::TENSOR_CHW, false,  true,     Params::Scalar,           Storage::Aligned, scaleIsStdDev, 7.f},
-        {1, 131,  nvcv::TENSOR_CHW, false,  true,     Params::Scalar,           Storage::Aligned, scaleIsStdDev, 7.f},
-        {1, 131, nvcv::TENSOR_NCHW, false,  true,     Params::Scalar,           Storage::Aligned,   normalScale, 0.f},
-        {3, 131, nvcv::TENSOR_NCHW, false,  true,    Params::Channel,           Storage::Aligned, scaleIsStdDev, 7.f},
-        {4, 131,  nvcv::TENSOR_CHW, false,  true,    Params::Channel,           Storage::Aligned,   normalScale, 0.f},
-        {3, 259, nvcv::TENSOR_NCHW, false, false,     Params::Sample,           Storage::Aligned, scaleIsStdDev, 7.f},
-        {3, 259, nvcv::TENSOR_NCHW, false, false, Params::ColumnBase,           Storage::Aligned,   normalScale, 0.f},
-        {3, 259,  nvcv::TENSOR_CHW, false,  true,    Params::Channel,           Storage::Aligned,   normalScale, 0.f},
-        {4, 131,  nvcv::TENSOR_CHW, false, false,    Params::Channel,           Storage::Aligned, scaleIsStdDev, 7.f},
-        {4, 131,  nvcv::TENSOR_CHW, false,  true,    Params::Channel,           Storage::Aligned, scaleIsStdDev, 7.f},
-        {3, 131, nvcv::TENSOR_NCHW, false, false,    Params::Channel,      Storage::SourceOffset, scaleIsStdDev, 0.f},
-        {3, 131, nvcv::TENSOR_NCHW, false, false,    Params::Channel, Storage::DestinationOffset, scaleIsStdDev, 0.f},
-        {3, 130,  nvcv::TENSOR_CHW, false, false,    Params::Channel,           Storage::Pitched, scaleIsStdDev, 0.f},
-        {3, 131, nvcv::TENSOR_NCHW,  true, false,    Params::Channel,           Storage::Aligned, scaleIsStdDev, 0.f},
-        {4, 129, nvcv::TENSOR_NCHW,  true, false,     Params::Scalar,            Storage::Offset,   normalScale, 0.f},
-        {3, 130, nvcv::TENSOR_NCHW,  true, false,    Params::Channel,           Storage::Pitched, scaleIsStdDev, 0.f},
-        {4,   1, nvcv::TENSOR_NCHW,  true, false,     Params::Scalar,           Storage::Aligned, scaleIsStdDev, 7.f},
-        {4, 131, nvcv::TENSOR_NCHW,  true, false,     Params::Scalar,           Storage::Aligned,   normalScale, 0.f},
-        {4, 131, nvcv::TENSOR_NCHW,  true, false,     Params::Scalar,           Storage::Aligned, scaleIsStdDev, 7.f},
+    using Params  = HalfPlanarParams;
+    using Storage = HalfPlanarStorage;
+    const std::array<HalfPlanarCase, 31> cases{
+        {
+         {1, 1, nvcv::TENSOR_NCHW, false, false, Params::Scalar, Storage::Aligned, scaleIsStdDev, 7.f},
+         {1, 131, nvcv::TENSOR_NCHW, false, false, Params::Scalar, Storage::Aligned, scaleIsStdDev, 7.f},
+         {1, 4, nvcv::TENSOR_NCHW, false, false, Params::Scalar, Storage::Aligned, normalScale, 0.f},
+         {3, 129, nvcv::TENSOR_NCHW, false, false, Params::Sample, Storage::Aligned, scaleIsStdDev, 0.f},
+         {3, 131, nvcv::TENSOR_NCHW, false, false, Params::Channel, Storage::Aligned, normalScale, 0.f},
+         {3, 130, nvcv::TENSOR_NCHW, false, false, Params::RowBase, Storage::Aligned, scaleIsStdDev, 0.f},
+         {3, 131, nvcv::TENSOR_NCHW, false, false, Params::ColumnBase, Storage::Aligned, normalScale, 0.f},
+         {3, 131, nvcv::TENSOR_NCHW, false, false, Params::ColumnBase, Storage::Aligned, scaleIsStdDev, 0.f},
+         {4, 129, nvcv::TENSOR_CHW, false, false, Params::Channel, Storage::Offset, scaleIsStdDev, 0.f},
+         {3, 130, nvcv::TENSOR_CHW, false, false, Params::Channel, Storage::Pitched, normalScale, 0.f},
+         {3, 131, nvcv::TENSOR_NCHW, false, true, Params::Channel, Storage::Aligned, normalScale, 0.f},
+         {4, 130, nvcv::TENSOR_NCHW, false, true, Params::Channel, Storage::Pitched, scaleIsStdDev, 0.f},
+         {1, 1, nvcv::TENSOR_CHW, false, true, Params::Scalar, Storage::Aligned, scaleIsStdDev, 7.f},
+         {1, 131, nvcv::TENSOR_CHW, false, true, Params::Scalar, Storage::Aligned, scaleIsStdDev, 7.f},
+         {1, 131, nvcv::TENSOR_NCHW, false, true, Params::Scalar, Storage::Aligned, normalScale, 0.f},
+         {3, 131, nvcv::TENSOR_NCHW, false, true, Params::Channel, Storage::Aligned, scaleIsStdDev, 7.f},
+         {4, 131, nvcv::TENSOR_CHW, false, true, Params::Channel, Storage::Aligned, normalScale, 0.f},
+         {3, 259, nvcv::TENSOR_NCHW, false, false, Params::Sample, Storage::Aligned, scaleIsStdDev, 7.f},
+         {3, 259, nvcv::TENSOR_NCHW, false, false, Params::ColumnBase, Storage::Aligned, normalScale, 0.f},
+         {3, 259, nvcv::TENSOR_CHW, false, true, Params::Channel, Storage::Aligned, normalScale, 0.f},
+         {4, 131, nvcv::TENSOR_CHW, false, false, Params::Channel, Storage::Aligned, scaleIsStdDev, 7.f},
+         {4, 131, nvcv::TENSOR_CHW, false, true, Params::Channel, Storage::Aligned, scaleIsStdDev, 7.f},
+         {3, 131, nvcv::TENSOR_NCHW, false, false, Params::Channel, Storage::SourceOffset, scaleIsStdDev, 0.f},
+         {3, 131, nvcv::TENSOR_NCHW, false, false, Params::Channel, Storage::DestinationOffset, scaleIsStdDev, 0.f},
+         {3, 130, nvcv::TENSOR_CHW, false, false, Params::Channel, Storage::Pitched, scaleIsStdDev, 0.f},
+         {3, 131, nvcv::TENSOR_NCHW, true, false, Params::Channel, Storage::Aligned, scaleIsStdDev, 0.f},
+         {4, 129, nvcv::TENSOR_NCHW, true, false, Params::Scalar, Storage::Offset, normalScale, 0.f},
+         {3, 130, nvcv::TENSOR_NCHW, true, false, Params::Channel, Storage::Pitched, scaleIsStdDev, 0.f},
+         {4, 1, nvcv::TENSOR_NCHW, true, false, Params::Scalar, Storage::Aligned, scaleIsStdDev, 7.f},
+         {4, 131, nvcv::TENSOR_NCHW, true, false, Params::Scalar, Storage::Aligned, normalScale, 0.f},
+         {4, 131, nvcv::TENSOR_NCHW, true, false, Params::Scalar, Storage::Aligned, scaleIsStdDev, 7.f},
+         }
     };
     for (size_t index = 0; index < std::size(cases); ++index)
     {
@@ -3361,6 +3370,688 @@ static void RunScalarBitIdentityCase(nvcv::DataType dtype, nvcv::TensorLayout la
     }
 
     ASSERT_EQ(cudaSuccess, cudaStreamDestroy(stream));
+}
+
+struct FlatPlanarF32GoldShape
+{
+    int     batch;
+    int     height;
+    int     width;
+    int     sourceOffset;
+    int     outputOffset;
+    int64_t rowStride;
+    int64_t planeStride;
+};
+
+static float FlatPlanarF32SourceValue(int64_t ordinal, float base)
+{
+    const std::array<float, 10> exceptional{0.f,
+                                            -0.f,
+                                            std::numeric_limits<float>::denorm_min(),
+                                            -std::numeric_limits<float>::denorm_min(),
+                                            std::numeric_limits<float>::max(),
+                                            std::numeric_limits<float>::lowest(),
+                                            std::numeric_limits<float>::infinity(),
+                                            -std::numeric_limits<float>::infinity(),
+                                            std::numeric_limits<float>::quiet_NaN(),
+                                            0.5f};
+    if (ordinal % 32 < 10)
+        return exceptional[ordinal % 32];
+    if (ordinal % 32 == 10)
+        return base;
+    return static_cast<float>((ordinal * 17) % 257 - 128) * 0.125f;
+}
+
+static float FlatPlanarF32GoldElement(float value, float base, float multiplier, float globalScale, float globalShift)
+{
+    volatile float delta = value - base; // NOSONAR - Force F32 subtraction rounding independently of device arithmetic.
+    volatile float product = delta * multiplier; // NOSONAR - Preserve the separate F32 multiply before the final FMA.
+    return std::fma(product, globalScale, globalShift);
+}
+
+static void FillFlatPlanarF32Gold(const FlatPlanarF32GoldShape &shape, const std::vector<float> &baseValues,
+                                  const std::vector<float> &scaleValues, uint32_t flags, float globalScale,
+                                  float globalShift, std::vector<uint8_t> &input, std::vector<uint8_t> &gold)
+{
+    constexpr int channels = 3;
+    for (int plane = 0; plane < shape.batch * channels; ++plane)
+    {
+        const int   channel    = plane % channels;
+        const float b          = baseValues[baseValues.size() == 1 ? 0 : channel];
+        const float scale      = scaleValues[scaleValues.size() == 1 ? 0 : channel];
+        const float multiplier = flags & CVCUDA_NORMALIZE_SCALE_IS_STDDEV ? 1.f / std::sqrt(scale * scale) : scale;
+        for (int row = 0; row < shape.height; ++row)
+        {
+            for (int column = 0; column < shape.width; ++column)
+            {
+                const int64_t ordinal  = (static_cast<int64_t>(plane) * shape.height + row) * shape.width + column;
+                const float   value    = FlatPlanarF32SourceValue(ordinal, b);
+                const float   expected = FlatPlanarF32GoldElement(value, b, multiplier, globalScale, globalShift);
+                const int64_t offset
+                    = static_cast<int64_t>(plane) * shape.planeStride + row * shape.rowStride + column * sizeof(float);
+                std::memcpy(input.data() + shape.sourceOffset + offset, &value, sizeof(value));
+                std::memcpy(gold.data() + shape.outputOffset + offset, &expected, sizeof(expected));
+            }
+        }
+    }
+}
+
+static void MatchFlatPlanarF32GoldNaNRow(int width, int64_t rowOffset, std::vector<uint8_t> &gold,
+                                         const std::vector<uint8_t> &actual)
+{
+    for (int column = 0; column < width; ++column)
+    {
+        const int64_t offset = rowOffset + column * sizeof(float);
+        float         expected;
+        float         observed;
+        std::memcpy(&expected, gold.data() + offset, sizeof(expected));
+        std::memcpy(&observed, actual.data() + offset, sizeof(observed));
+        if (std::isnan(expected))
+        {
+            ASSERT_TRUE(std::isnan(observed)) << "at byte " << offset;
+            // NaN payload propagation is not part of the host/device arithmetic contract.
+            std::memcpy(gold.data() + offset, &observed, sizeof(observed));
+        }
+    }
+}
+
+static void MatchFlatPlanarF32GoldNaNs(const FlatPlanarF32GoldShape &shape, std::vector<uint8_t> &gold,
+                                       const std::vector<uint8_t> &actual)
+{
+    constexpr int channels = 3;
+    for (int plane = 0; plane < shape.batch * channels; ++plane)
+    {
+        for (int row = 0; row < shape.height; ++row)
+        {
+            const int64_t rowOffset
+                = shape.outputOffset + static_cast<int64_t>(plane) * shape.planeStride + row * shape.rowStride;
+            ASSERT_NO_FATAL_FAILURE(MatchFlatPlanarF32GoldNaNRow(shape.width, rowOffset, gold, actual));
+        }
+    }
+}
+
+// Dense large tensors and their storage/parameter fallbacks must preserve both the old GPU
+// expression and an independently rounded host reference, including signed zero and non-finites.
+static void RunFlatPlanarF32Case(int batch, int height, int width, int sourceOffset = 0, int destinationOffset = 0,
+                                 int rowPadding = 0, bool inPlace = false, bool scalarBase = false,
+                                 bool scalarScale = false, int preset = 0, uint32_t flags = 0, float globalScale = 1.f,
+                                 float globalShift = 0.f)
+{
+    SCOPED_TRACE(testing::Message() << "N=" << batch << " H=" << height << " W=" << width << " srcOffset="
+                                    << sourceOffset << " dstOffset=" << destinationOffset << " padding=" << rowPadding
+                                    << " inPlace=" << inPlace << " scalarBase=" << scalarBase
+                                    << " scalarScale=" << scalarScale << " preset=" << preset << " flags=" << flags);
+    constexpr int               channels     = 3;
+    const int64_t               rowStride    = static_cast<int64_t>(width) * sizeof(float) + rowPadding;
+    const int64_t               planeStride  = rowStride * height;
+    const int64_t               sampleStride = planeStride * channels;
+    const int                   outputOffset = inPlace ? sourceOffset : destinationOffset;
+    const int64_t               bytes        = sampleStride * batch + std::max(sourceOffset, outputOffset) + 64;
+    const nvcv::TensorShape     shape({batch, channels, height, width}, nvcv::TENSOR_NCHW);
+    std::array<nvcv::Tensor, 3> owners;
+    std::array<nvcv::Tensor, 3> tensors;
+    std::array<nvcv::TensorDataStridedCuda::Buffer, 3> buffers{};
+    for (int side = 0; side < 3; ++side)
+    {
+        owners[side]    = nvcv::Tensor(nvcv::TensorShape({bytes}, "W"), nvcv::TYPE_U8);
+        const auto data = owners[side].exportData<nvcv::TensorDataStridedCuda>();
+        ASSERT_TRUE(data);
+        buffers[side].basePtr
+            = reinterpret_cast<NVCVByte *>(data->basePtr()) + (side == 0 ? sourceOffset : outputOffset);
+        buffers[side].strides[0] = sampleStride;
+        buffers[side].strides[1] = planeStride;
+        buffers[side].strides[2] = rowStride;
+        buffers[side].strides[3] = sizeof(float);
+        tensors[side] = nvcv::TensorWrapData(nvcv::TensorDataStridedCuda{shape, nvcv::TYPE_F32, buffers[side]});
+    }
+    const float                               nan  = std::numeric_limits<float>::quiet_NaN();
+    const float                               inf  = std::numeric_limits<float>::infinity();
+    const float                               tiny = std::numeric_limits<float>::denorm_min();
+    const float                               huge = std::numeric_limits<float>::max();
+    const std::array<std::array<float, 3>, 6> bases{
+        {{0.5f, 0.5f, 0.5f},
+         {0.485f, 0.456f, 0.406f},
+         {0.25f, -0.5f, 0.f},
+         {nan, inf, -inf},
+         {0.f, -0.f, 1.f},
+         {tiny, -tiny, huge}}
+    };
+    const std::array<std::array<float, 3>, 6> scales{
+        {{2.f, 2.f, 2.f},
+         {float(1.0 / 0.229), float(1.0 / 0.224), float(1.0 / 0.225)},
+         {-1.25f, -0.f, -2.f},
+         {1.f, -2.f, 0.5f},
+         {nan, inf, -inf},
+         {huge, -huge, tiny}}
+    };
+    const std::vector<float> baseValues(bases[preset].begin(), bases[preset].begin() + (scalarBase ? 1 : channels));
+    const std::vector<float> scaleValues(scales[preset].begin(), scales[preset].begin() + (scalarScale ? 1 : channels));
+    nvcv::Tensor base(nvcv::TensorShape({1, static_cast<int64_t>(baseValues.size()), 1, 1}, "NCHW"), nvcv::TYPE_F32);
+    nvcv::Tensor scale(nvcv::TensorShape({1, static_cast<int64_t>(scaleValues.size()), 1, 1}, "NCHW"), nvcv::TYPE_F32);
+    ASSERT_NO_FATAL_FAILURE(FillPlanarParamTensor(base, baseValues));
+    ASSERT_NO_FATAL_FAILURE(FillPlanarParamTensor(scale, scaleValues));
+    constexpr uint8_t            sentinel = 0xA5;
+    std::vector<uint8_t>         input(bytes, sentinel);
+    std::vector<uint8_t>         gold(bytes, sentinel);
+    std::vector<uint8_t>         actual(bytes);
+    std::vector<uint8_t>         reference(bytes);
+    const FlatPlanarF32GoldShape goldShape{batch, height, width, sourceOffset, outputOffset, rowStride, planeStride};
+    FillFlatPlanarF32Gold(goldShape, baseValues, scaleValues, flags, globalScale, globalShift, input, gold);
+    test::StreamGuard streamGuard;
+    const auto        stream = streamGuard.get();
+    ASSERT_NE(nullptr, stream);
+    const auto sourceData = owners[0].exportData<nvcv::TensorDataStridedCuda>();
+    ASSERT_EQ(cudaSuccess, cudaMemcpyAsync(sourceData->basePtr(), input.data(), bytes, cudaMemcpyHostToDevice, stream));
+    for (int side : {1, 2})
+    {
+        const auto data = owners[side].exportData<nvcv::TensorDataStridedCuda>();
+        ASSERT_EQ(cudaSuccess, cudaMemsetAsync(data->basePtr(), sentinel, bytes, stream));
+    }
+    cvcuda::Normalize op;
+    ASSERT_NO_THROW(op(stream, tensors[0], base, scale, tensors[1], globalScale, globalShift, 0.f, flags));
+    ASSERT_NO_THROW(op(stream, tensors[0], MakeFloat4(baseValues), MakeFloat4(scaleValues), baseValues.size(),
+                       scaleValues.size(), inPlace ? tensors[0] : tensors[2], globalScale, globalShift, 0.f, flags));
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream));
+    const auto referenceData = owners[1].exportData<nvcv::TensorDataStridedCuda>();
+    const auto actualData    = owners[inPlace ? 0 : 2].exportData<nvcv::TensorDataStridedCuda>();
+    ASSERT_EQ(cudaSuccess, cudaMemcpy(reference.data(), referenceData->basePtr(), bytes, cudaMemcpyDeviceToHost));
+    ASSERT_EQ(cudaSuccess, cudaMemcpy(actual.data(), actualData->basePtr(), bytes, cudaMemcpyDeviceToHost));
+    ASSERT_EQ(0, std::memcmp(reference.data(), actual.data(), bytes))
+        << "by-value differs from the retained tensor path";
+    ASSERT_NO_FATAL_FAILURE(MatchFlatPlanarF32GoldNaNs(goldShape, gold, actual));
+    EXPECT_EQ(0, std::memcmp(gold.data(), actual.data(), bytes)) << "pixels or sentinel padding differ from CPU gold";
+}
+
+enum class NormalizeAlignmentPath
+{
+    TensorPlanar,
+    TensorInterleaved,
+    VarShapePlanar,
+    TensorPlanarSpatial,
+    VarShapeInterleaved
+};
+
+struct NormalizeAlignmentSpec
+{
+    bool              varShape;
+    bool              planar;
+    bool              spatial;
+    int               width;
+    int               height;
+    int               channels;
+    int               rowStride;
+    int               planeStride;
+    int               bytes;
+    int               sourceOffset;
+    int               destinationOffset;
+    nvcv::DataType    dtype;
+    nvcv::ImageFormat format;
+};
+
+template<typename T>
+static nvcv::DataType NormalizeAlignmentDataType()
+{
+    if constexpr (std::is_same_v<T, float>)
+        return nvcv::TYPE_F32;
+    else if constexpr (std::is_same_v<T, __half>)
+        return nvcv::TYPE_F16;
+    else
+        return nvcv::TYPE_U8;
+}
+
+template<typename T>
+static nvcv::ImageFormat NormalizeAlignmentFormat(bool planar)
+{
+    if constexpr (std::is_same_v<T, float>)
+        return planar ? nvcv::FMT_RGBf32p : nvcv::FMT_F32;
+    else if constexpr (std::is_same_v<T, __half>)
+        return planar ? nvcv::FMT_RGBf16p : nvcv::FMT_F16;
+    else
+        return planar ? nvcv::FMT_RGB8p : nvcv::FMT_U8;
+}
+
+template<typename T>
+static NormalizeAlignmentSpec MakeNormalizeAlignmentSpec(NormalizeAlignmentPath path, bool offsetDestination)
+{
+    const bool varShape = path != NormalizeAlignmentPath::TensorPlanar
+                       && path != NormalizeAlignmentPath::TensorPlanarSpatial
+                       && path != NormalizeAlignmentPath::TensorInterleaved;
+    const bool planar
+        = path != NormalizeAlignmentPath::TensorInterleaved && path != NormalizeAlignmentPath::VarShapeInterleaved;
+    const bool    spatial           = path == NormalizeAlignmentPath::TensorPlanarSpatial;
+    constexpr int width             = 37;
+    constexpr int height            = 3;
+    const int     channels          = planar ? 3 : 1;
+    const int     rowStride         = ((width * sizeof(T) + 15) / 16) * 16;
+    const int     planeStride       = rowStride * height + 16;
+    const int     bytes             = planeStride * channels + sizeof(T) + 32;
+    const int     sourceOffset      = offsetDestination ? 0 : sizeof(T);
+    const int     destinationOffset = offsetDestination ? sizeof(T) : 0;
+    return {varShape,
+            planar,
+            spatial,
+            width,
+            height,
+            channels,
+            rowStride,
+            planeStride,
+            bytes,
+            sourceOffset,
+            destinationOffset,
+            NormalizeAlignmentDataType<T>(),
+            NormalizeAlignmentFormat<T>(planar)};
+}
+
+template<typename T>
+static void WrapNormalizeAlignmentStorage(const NormalizeAlignmentSpec &spec, int offset, nvcv::Tensor &owner,
+                                          nvcv::Tensor &tensor, nvcv::ImageBatchVarShape &batch)
+{
+    owner           = nvcv::Tensor(nvcv::TensorShape({spec.bytes}, "W"), nvcv::TYPE_U8);
+    const auto data = owner.exportData<nvcv::TensorDataStridedCuda>();
+    ASSERT_TRUE(data);
+    auto pointer = reinterpret_cast<NVCVByte *>(data->basePtr()) + offset;
+    if (spec.varShape)
+    {
+        nvcv::ImageDataStridedCuda::Buffer buffer{};
+        buffer.numPlanes = spec.channels;
+        for (int channel = 0; channel < spec.channels; ++channel)
+        {
+            buffer.planes[channel].width     = spec.width;
+            buffer.planes[channel].height    = spec.height;
+            buffer.planes[channel].rowStride = spec.rowStride;
+            buffer.planes[channel].basePtr   = pointer + channel * spec.planeStride;
+        }
+        batch.pushBack(nvcv::ImageWrapData(nvcv::ImageDataStridedCuda{spec.format, buffer}));
+    }
+    else
+    {
+        const auto shape = MakeScalarTensorShape(spec.planar ? nvcv::TENSOR_NCHW : nvcv::TENSOR_NHWC, 1, spec.channels,
+                                                 spec.height, spec.width);
+        nvcv::TensorDataStridedCuda::Buffer buffer{};
+        buffer.basePtr    = pointer;
+        buffer.strides[0] = spec.channels * spec.planeStride;
+        buffer.strides[1] = spec.planar ? spec.planeStride : spec.rowStride;
+        buffer.strides[2] = spec.planar ? spec.rowStride : sizeof(T);
+        buffer.strides[3] = sizeof(T);
+        tensor            = nvcv::TensorWrapData(nvcv::TensorDataStridedCuda{shape, spec.dtype, buffer});
+    }
+}
+
+template<typename T>
+static void FillNormalizeAlignmentGold(const NormalizeAlignmentSpec &spec, std::vector<uint8_t> &input,
+                                       std::vector<uint8_t> &gold)
+{
+    constexpr bool isHalf = std::is_same_v<T, __half>;
+    const auto     encode = [](float value) -> T
+    {
+        if constexpr (isHalf)
+            return __float2half_rn(value);
+        else
+            return static_cast<T>(value);
+    };
+    for (int channel = 0; channel < spec.channels; ++channel)
+        for (int row = 0; row < spec.height; ++row)
+            for (int column = 0; column < spec.width; ++column)
+            {
+                const int ordinal  = (channel * spec.height + row) * spec.width + column;
+                const T   value    = encode(static_cast<float>((ordinal % 64) * 2 + 1));
+                const T   expected = encode(static_cast<float>(ordinal % 64));
+                const int offset   = channel * spec.planeStride + row * spec.rowStride + column * sizeof(T);
+                std::memcpy(input.data() + spec.sourceOffset + offset, &value, sizeof(T));
+                std::memcpy(gold.data() + spec.destinationOffset + offset, &expected, sizeof(T));
+            }
+}
+
+template<typename T>
+static void RunNormalizeVectorAlignmentCase(NormalizeAlignmentPath path, bool offsetDestination)
+{
+    const auto spec = MakeNormalizeAlignmentSpec<T>(path, offsetDestination);
+    SCOPED_TRACE(testing::Message() << "path=" << static_cast<int>(path) << " dtype=" << spec.dtype
+                                    << " offsetDestination=" << offsetDestination);
+    std::array<nvcv::Tensor, 2>             owners;
+    std::array<nvcv::Tensor, 2>             tensors;
+    std::array<nvcv::ImageBatchVarShape, 2> batches{nvcv::ImageBatchVarShape(1), nvcv::ImageBatchVarShape(1)};
+    for (int side = 0; side < 2; ++side)
+    {
+        const int offset = side == 0 ? spec.sourceOffset : spec.destinationOffset;
+        ASSERT_NO_FATAL_FAILURE(
+            WrapNormalizeAlignmentStorage<T>(spec, offset, owners[side], tensors[side], batches[side]));
+    }
+    const auto   paramLayout = spec.planar ? nvcv::TENSOR_NCHW : nvcv::TENSOR_NHWC;
+    const auto   baseShape   = MakeScalarTensorShape(paramLayout, 1, spec.channels, spec.spatial ? spec.height : 1, 1);
+    const auto   scaleShape  = MakeScalarTensorShape(paramLayout, 1, spec.channels, 1, 1);
+    nvcv::Tensor base(baseShape, nvcv::TYPE_F32);
+    nvcv::Tensor scale(scaleShape, nvcv::TYPE_F32);
+    const auto   baseData  = base.exportData<nvcv::TensorDataStridedCuda>();
+    const auto   scaleData = scale.exportData<nvcv::TensorDataStridedCuda>();
+    ASSERT_TRUE(baseData && scaleData);
+    auto baseAccess  = nvcv::TensorDataAccessStridedImagePlanar::Create(*baseData);
+    auto scaleAccess = nvcv::TensorDataAccessStridedImagePlanar::Create(*scaleData);
+    ASSERT_TRUE(baseAccess && scaleAccess);
+    ASSERT_NO_FATAL_FAILURE(UploadScalarTensorSample<float>(
+        *baseAccess, 0, std::vector<float>(spec.channels * (spec.spatial ? spec.height : 1), 1.f), 1,
+        spec.spatial ? spec.height : 1, spec.channels, spec.planar));
+    ASSERT_NO_FATAL_FAILURE(UploadScalarTensorSample<float>(*scaleAccess, 0,
+                                                            std::vector<float>(spec.channels, spec.planar ? 0.5f : 2.f),
+                                                            1, 1, spec.channels, spec.planar));
+    constexpr uint8_t    sentinel = 0xA5;
+    std::vector<uint8_t> input(spec.bytes, sentinel);
+    std::vector<uint8_t> gold(spec.bytes, sentinel);
+    std::vector<uint8_t> actual(spec.bytes);
+    std::vector<uint8_t> sourceAfter(spec.bytes);
+    FillNormalizeAlignmentGold<T>(spec, input, gold);
+    test::StreamGuard streamGuard;
+    const auto        stream = streamGuard.get();
+    ASSERT_NE(nullptr, stream);
+    const auto sourceData      = owners[0].exportData<nvcv::TensorDataStridedCuda>();
+    const auto destinationData = owners[1].exportData<nvcv::TensorDataStridedCuda>();
+    ASSERT_EQ(cudaSuccess,
+              cudaMemcpyAsync(sourceData->basePtr(), input.data(), spec.bytes, cudaMemcpyHostToDevice, stream));
+    cvcuda::Normalize op;
+    const auto        submit = [&](bool byValue)
+    {
+        ASSERT_EQ(cudaSuccess, cudaMemsetAsync(destinationData->basePtr(), sentinel, spec.bytes, stream));
+        const uint32_t flags = spec.planar ? normalScale : scaleIsStdDev;
+        if (spec.varShape)
+            ASSERT_NO_THROW(op(stream, batches[0], base, scale, batches[1], 1.f, 0.f, 0.f, flags));
+        else if (byValue)
+            ASSERT_NO_THROW(op(stream, tensors[0], float4{1.f, 1.f, 1.f, 1.f},
+                               spec.planar ? float4{0.5f, 0.5f, 0.5f, 0.5f} : float4{2.f, 2.f, 2.f, 2.f}, spec.channels,
+                               spec.channels, tensors[1], 1.f, 0.f, 0.f, flags));
+        else
+            ASSERT_NO_THROW(op(stream, tensors[0], base, scale, tensors[1], 1.f, 0.f, 0.f, flags));
+        ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream));
+        ASSERT_EQ(cudaSuccess,
+                  cudaMemcpy(actual.data(), destinationData->basePtr(), spec.bytes, cudaMemcpyDeviceToHost));
+        EXPECT_EQ(gold, actual);
+    };
+    ASSERT_NO_FATAL_FAILURE(submit(false));
+    if (!spec.varShape)
+    {
+        ASSERT_NO_FATAL_FAILURE(submit(true));
+    }
+    ASSERT_EQ(cudaSuccess, cudaMemcpy(sourceAfter.data(), sourceData->basePtr(), spec.bytes, cudaMemcpyDeviceToHost));
+    EXPECT_EQ(input, sourceAfter);
+}
+
+TEST(OpNormalize, wrapped_tensor_planar_vector_alignment)
+{
+    for (bool offsetDestination : {false, true})
+    {
+        RunNormalizeVectorAlignmentCase<float>(NormalizeAlignmentPath::TensorPlanar, offsetDestination);
+        RunNormalizeVectorAlignmentCase<uint8_t>(NormalizeAlignmentPath::TensorPlanar, offsetDestination);
+        RunNormalizeVectorAlignmentCase<uint8_t>(NormalizeAlignmentPath::TensorPlanarSpatial, offsetDestination);
+        RunNormalizeVectorAlignmentCase<__half>(NormalizeAlignmentPath::TensorPlanar, offsetDestination);
+    }
+}
+
+TEST(OpNormalize, wrapped_tensor_interleaved_stddev_vector_alignment)
+{
+    for (bool offsetDestination : {false, true})
+    {
+        RunNormalizeVectorAlignmentCase<float>(NormalizeAlignmentPath::TensorInterleaved, offsetDestination);
+        RunNormalizeVectorAlignmentCase<uint8_t>(NormalizeAlignmentPath::TensorInterleaved, offsetDestination);
+    }
+}
+
+TEST(OpNormalize, wrapped_varshape_planar_vector_alignment)
+{
+    for (bool offsetDestination : {false, true})
+    {
+        RunNormalizeVectorAlignmentCase<float>(NormalizeAlignmentPath::VarShapePlanar, offsetDestination);
+        RunNormalizeVectorAlignmentCase<uint8_t>(NormalizeAlignmentPath::VarShapePlanar, offsetDestination);
+        RunNormalizeVectorAlignmentCase<__half>(NormalizeAlignmentPath::VarShapePlanar, offsetDestination);
+    }
+}
+
+TEST(OpNormalize, wrapped_varshape_interleaved_stddev_vector_alignment)
+{
+    for (bool offsetDestination : {false, true})
+    {
+        RunNormalizeVectorAlignmentCase<float>(NormalizeAlignmentPath::VarShapeInterleaved, offsetDestination);
+        RunNormalizeVectorAlignmentCase<uint8_t>(NormalizeAlignmentPath::VarShapeInterleaved, offsetDestination);
+    }
+}
+
+TEST(OpNormalize, large_varshape_stddev_alignment_dispatch_bit_identity)
+{
+    // Cross the host handle chunk boundary and exercise the large-image vector body plus its tail.
+    constexpr int                            samples  = 33;
+    constexpr int                            height   = 1024;
+    constexpr int                            width    = 1537;
+    constexpr uint8_t                        sentinel = 0xA5;
+    std::array<std::vector<nvcv::Tensor>, 2> owners;
+    std::array<nvcv::ImageBatchVarShape, 2>  batches{nvcv::ImageBatchVarShape(samples),
+                                                    nvcv::ImageBatchVarShape(samples)};
+    for (auto &side : owners) side.reserve(samples);
+    nvcv::Tensor base(nvcv::TensorShape({1, 1, 1, 1}, "NHWC"), nvcv::TYPE_F32);
+    nvcv::Tensor scale(nvcv::TensorShape({1, 1, 1, 1}, "NHWC"), nvcv::TYPE_F32);
+    const auto   baseData  = base.exportData<nvcv::TensorDataStridedCuda>();
+    const auto   scaleData = scale.exportData<nvcv::TensorDataStridedCuda>();
+    ASSERT_TRUE(baseData && scaleData);
+    auto baseAccess  = nvcv::TensorDataAccessStridedImagePlanar::Create(*baseData);
+    auto scaleAccess = nvcv::TensorDataAccessStridedImagePlanar::Create(*scaleData);
+    ASSERT_TRUE(baseAccess && scaleAccess);
+    ASSERT_NO_FATAL_FAILURE(UploadScalarTensorSample<float>(*baseAccess, 0, {1.f}, 1, 1, 1, false));
+    ASSERT_NO_FATAL_FAILURE(UploadScalarTensorSample<float>(*scaleAccess, 0, {2.f}, 1, 1, 1, false));
+    test::StreamGuard streamGuard;
+    const auto        stream = streamGuard.get();
+    cvcuda::Normalize op;
+
+    const auto runMode = [&](int mode)
+    {
+        SCOPED_TRACE(testing::Message() << "mode=" << mode);
+        const auto storage = [&](int side, int sample)
+        {
+            const int offset = (side == 0 ? 4 : 8) + ((mode == 1 && side == 0 && sample == samples - 1) ? 1 : 0);
+            const int pitch  = ((width + 3) & ~3) + ((mode == 2 && side == 1 && sample == samples / 2) ? 1 : 0);
+            return std::array<int, 3>{offset, pitch, offset + height * pitch + 8};
+        };
+        const auto gold = [&](int side, int sample)
+        {
+            const auto [offset, pitch, bytes] = storage(side, sample);
+            std::vector<uint8_t> values(bytes, sentinel);
+            for (int row = 0; row < height; ++row)
+                for (int column = 0; column < width; ++column)
+                {
+                    const int value = (sample * 37 + row * 11 + column * 3) % 128;
+                    // Odd inputs make (input - 1) / sqrt(2 * 2) exact integer output, independently of casting.
+                    values[offset + row * pitch + column] = static_cast<uint8_t>(side == 0 ? 2 * value + 1 : value);
+                }
+            return values;
+        };
+        // Reuse the batch handles after changing alignment so selection cannot be cached by handle.
+        for (int side = 0; side < 2; ++side)
+        {
+            batches[side].clear();
+            owners[side].clear();
+            for (int sample = 0; sample < samples; ++sample)
+            {
+                const auto [offset, pitch, bytes] = storage(side, sample);
+                owners[side].emplace_back(nvcv::TensorShape({bytes}, "W"), nvcv::TYPE_U8);
+                const auto data = owners[side].back().exportData<nvcv::TensorDataStridedCuda>();
+                ASSERT_TRUE(data);
+                nvcv::ImageDataStridedCuda::Buffer buffer{};
+                buffer.numPlanes           = 1;
+                buffer.planes[0].width     = width;
+                buffer.planes[0].height    = height;
+                buffer.planes[0].rowStride = pitch;
+                buffer.planes[0].basePtr   = reinterpret_cast<NVCVByte *>(data->basePtr()) + offset;
+                ASSERT_EQ(side == 0 && mode == 1 && sample == samples - 1 ? 1u : 0u,
+                          reinterpret_cast<uintptr_t>(buffer.planes[0].basePtr) % alignof(uchar4));
+                batches[side].pushBack(nvcv::ImageWrapData(nvcv::ImageDataStridedCuda{nvcv::FMT_U8, buffer}));
+                if (side == 0)
+                {
+                    const auto input = gold(side, sample);
+                    ASSERT_EQ(cudaSuccess,
+                              cudaMemcpyAsync(data->basePtr(), input.data(), bytes, cudaMemcpyHostToDevice, stream));
+                    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream));
+                }
+                else
+                {
+                    ASSERT_EQ(cudaSuccess, cudaMemsetAsync(data->basePtr(), sentinel, bytes, stream));
+                }
+            }
+        }
+        std::array<std::array<int, samples>, 2> references{};
+        for (int side = 0; side < 2; ++side)
+            for (int sample = 0; sample < samples; ++sample)
+                references[side][sample] = batches[side][sample].refCount();
+        ASSERT_NO_THROW(op(stream, batches[0], base, scale, batches[1], 1.f, 0.f, 0.f, scaleIsStdDev));
+        ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream));
+        for (int side = 0; side < 2; ++side)
+            for (int sample = 0; sample < samples; ++sample)
+            {
+                SCOPED_TRACE(testing::Message() << "side=" << side << " sample=" << sample);
+                EXPECT_EQ(references[side][sample], batches[side][sample].refCount());
+                const auto           expected = gold(side, sample);
+                std::vector<uint8_t> actual(expected.size());
+                const auto           data = owners[side][sample].exportData<nvcv::TensorDataStridedCuda>();
+                ASSERT_TRUE(data);
+                ASSERT_EQ(cudaSuccess,
+                          cudaMemcpy(actual.data(), data->basePtr(), actual.size(), cudaMemcpyDeviceToHost));
+                EXPECT_EQ(expected, actual);
+            }
+    };
+    for (int mode = 0; mode < 3; ++mode)
+    {
+        ASSERT_NO_FATAL_FAILURE(runMode(mode));
+    }
+}
+
+TEST(OpNormalizeScalar, large_planar_f32_bit_identity)
+{
+    for (int preset : {0, 1, 2}) RunFlatPlanarF32Case(32, 448, 448, 0, 0, 0, false, false, false, preset);
+    for (const auto &[scalarBase, scalarScale] : {
+             std::pair{ true, false},
+             std::pair{false,  true},
+             std::pair{ true,  true}
+    })
+        RunFlatPlanarF32Case(32, 448, 448, 0, 0, 0, false, scalarBase, scalarScale, 2);
+    RunFlatPlanarF32Case(1, 13241, 264);
+    RunFlatPlanarF32Case(32, 448, 448, 0, 0, 0, false, false, false, 2, normalScale, 1.f, -0.f);
+}
+
+TEST(OpNormalizeScalar, large_planar_f32_exceptional_coefficients)
+{
+    for (int preset : {3, 4, 5}) RunFlatPlanarF32Case(32, 448, 448, 0, 0, 0, false, false, false, preset);
+    RunFlatPlanarF32Case(32, 448, 448, 0, 0, 0, false, true, false, 3);
+    RunFlatPlanarF32Case(32, 448, 448, 0, 0, 0, false, false, true, 4);
+    RunFlatPlanarF32Case(32, 448, 448, 0, 0, 0, false, true, true, 5);
+}
+
+TEST(OpNormalizeScalar, preprocessing_sizes_independent_gold)
+{
+    for (int preset : {0, 1})
+    {
+        RunFlatPlanarF32Case(32, 480, 854, 0, 0, 0, false, false, false, preset);
+        RunFlatPlanarF32Case(32, 1080, 1920, 0, 0, 0, false, false, false, preset);
+    }
+}
+
+TEST(OpNormalizeScalar, large_planar_f32_storage_and_dispatch_fallbacks)
+{
+    RunFlatPlanarF32Case(1, 1, 3495248); // Immediately below the flat-dispatch element threshold.
+    RunFlatPlanarF32Case(1, 1, 3495256); // Immediately above it, with a partial final tile.
+    RunFlatPlanarF32Case(13654, 1, 256); // Minimum admitted spatial size and many channel boundaries.
+    RunFlatPlanarF32Case(32, 448, 448, 4);
+    RunFlatPlanarF32Case(32, 448, 448, 0, 4);
+    RunFlatPlanarF32Case(32, 448, 448, 0, 0, 4);
+    RunFlatPlanarF32Case(32, 448, 448, 0, 0, 0, true);
+    RunFlatPlanarF32Case(32, 447, 449);
+    RunFlatPlanarF32Case(1, 17, 19);
+    RunFlatPlanarF32Case(32, 448, 448, 0, 0, 0, false, false, false, 0, scaleIsStdDev);
+    RunFlatPlanarF32Case(32, 448, 448, 0, 0, 0, false, false, false, 0, normalScale, 1.5f, -0.25f);
+}
+
+TEST(OpNormalizeScalar, large_planar_f32_plane_and_sample_padding)
+{
+    constexpr int                     batch            = 32;
+    constexpr int                     channels         = 3;
+    constexpr int                     height           = 448;
+    constexpr int                     width            = 448;
+    constexpr int64_t                 rowStride        = width * sizeof(float);
+    constexpr int64_t                 densePlaneStride = height * rowStride;
+    constexpr int64_t                 padding          = 32;
+    constexpr uint8_t                 sentinel         = 0xA5;
+    const float4                      base{0.25f, -0.5f, 1.f, 0.f};
+    const float4                      scale{2.f, -0.5f, 1.25f, 0.f};
+    const std::array<float, channels> baseValues{base.x, base.y, base.z};
+    const std::array<float, channels> scaleValues{scale.x, scale.y, scale.z};
+    const nvcv::TensorShape           shape({batch, channels, height, width}, nvcv::TENSOR_NCHW);
+
+    const auto runMode = [&](int mode)
+    {
+        const int  paddedSide = mode / 2;
+        const bool padPlane   = mode % 2 == 0;
+        SCOPED_TRACE(testing::Message() << "paddedSide=" << paddedSide << " padPlane=" << padPlane);
+        std::array<int64_t, 2> planeStrides{densePlaneStride, densePlaneStride};
+        std::array<int64_t, 2> sampleStrides{channels * densePlaneStride, channels * densePlaneStride};
+        // Keep every row and plane aligned so only storage density excludes the flat kernel.
+        planeStrides[paddedSide] += padPlane ? padding : 0;
+        sampleStrides[paddedSide] = channels * planeStrides[paddedSide] + (padPlane ? 0 : padding);
+        const std::array<int64_t, 2> bytes{batch * sampleStrides[0] + 64, batch * sampleStrides[1] + 64};
+        std::array<nvcv::Tensor, 2>  owners;
+        std::array<nvcv::Tensor, 2>  tensors;
+        std::array<nvcv::TensorDataStridedCuda::Buffer, 2> buffers{};
+        for (int side = 0; side < 2; ++side)
+        {
+            owners[side]    = nvcv::Tensor(nvcv::TensorShape({bytes[side]}, "W"), nvcv::TYPE_U8);
+            const auto data = owners[side].exportData<nvcv::TensorDataStridedCuda>();
+            ASSERT_TRUE(data);
+            ASSERT_EQ(0u, reinterpret_cast<uintptr_t>(data->basePtr()) & 31u);
+            buffers[side].basePtr    = reinterpret_cast<NVCVByte *>(data->basePtr());
+            buffers[side].strides[0] = sampleStrides[side];
+            buffers[side].strides[1] = planeStrides[side];
+            buffers[side].strides[2] = rowStride;
+            buffers[side].strides[3] = sizeof(float);
+            tensors[side] = nvcv::TensorWrapData(nvcv::TensorDataStridedCuda{shape, nvcv::TYPE_F32, buffers[side]});
+        }
+        std::vector<uint8_t> input(bytes[0], sentinel);
+        std::vector<uint8_t> gold(bytes[1], sentinel);
+        for (int sample = 0; sample < batch; ++sample)
+            for (int channel = 0; channel < channels; ++channel)
+                for (int pixel = 0; pixel < height * width; ++pixel)
+                {
+                    const int     row    = pixel / width;
+                    const int     column = pixel % width;
+                    const int64_t ordinal
+                        = ((static_cast<int64_t>(sample) * channels + channel) * height + row) * width + column;
+                    // Binary fractions keep every operation exactly representable in FP32.
+                    const float value = static_cast<float>(ordinal % 257 - 128) * 0.25f;
+                    const float expected
+                        = FlatPlanarF32GoldElement(value, baseValues[channel], scaleValues[channel], 1.f, 0.f);
+                    const int64_t sourceOffset = sample * sampleStrides[0] + channel * planeStrides[0] + row * rowStride
+                                               + column * sizeof(float);
+                    const int64_t destinationOffset = sample * sampleStrides[1] + channel * planeStrides[1]
+                                                    + row * rowStride + column * sizeof(float);
+                    std::memcpy(input.data() + sourceOffset, &value, sizeof(value));
+                    std::memcpy(gold.data() + destinationOffset, &expected, sizeof(expected));
+                }
+        test::StreamGuard streamGuard;
+        const auto        stream = streamGuard.get();
+        ASSERT_NE(nullptr, stream);
+        ASSERT_EQ(cudaSuccess,
+                  cudaMemcpyAsync(buffers[0].basePtr, input.data(), input.size(), cudaMemcpyHostToDevice, stream));
+        ASSERT_EQ(cudaSuccess, cudaMemsetAsync(buffers[1].basePtr, sentinel, bytes[1], stream));
+        cvcuda::Normalize op;
+        ASSERT_NO_THROW(
+            op(stream, tensors[0], base, scale, channels, channels, tensors[1], 1.f, 0.f, 0.f, normalScale));
+        ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream));
+        std::vector<uint8_t> actual(bytes[1]);
+        std::vector<uint8_t> sourceAfter(bytes[0]);
+        ASSERT_EQ(cudaSuccess, cudaMemcpy(actual.data(), buffers[1].basePtr, actual.size(), cudaMemcpyDeviceToHost));
+        ASSERT_EQ(cudaSuccess,
+                  cudaMemcpy(sourceAfter.data(), buffers[0].basePtr, sourceAfter.size(), cudaMemcpyDeviceToHost));
+        EXPECT_EQ(0, std::memcmp(gold.data(), actual.data(), actual.size()))
+            << "output pixels, padding or suffix differ";
+        EXPECT_EQ(0, std::memcmp(input.data(), sourceAfter.data(), input.size()))
+            << "source pixels, padding or suffix changed";
+    };
+    for (int mode = 0; mode < 4; ++mode)
+    {
+        ASSERT_NO_FATAL_FAILURE(runMode(mode));
+    }
 }
 
 using ScalarIdentityProfile = std::tuple<float, float, float>;
@@ -3910,7 +4601,7 @@ TEST_P(OpNormalize_Negative, varshape_op)
         nvcv::ImageFormat baseFormat  = nvcv::FMT_F32;
         nvcv::ImageFormat scaleFormat = nvcv::FMT_F32;
 
-        std::default_random_engine rng;
+        std::default_random_engine rng; // NOSONAR: test data only.
 
         // Create input and output varshape
 

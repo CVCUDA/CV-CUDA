@@ -251,6 +251,12 @@ constexpr ImageFormat FMT_NONE{NVCV_IMAGE_FORMAT_NONE};
 /** Single plane with one 8-bit unsigned integer channel. */
 constexpr ImageFormat FMT_U8{NVCV_IMAGE_FORMAT_U8};
 
+/** Single plane with two 8-bit unsigned integer channels. */
+constexpr ImageFormat FMT_2U8{NVCV_IMAGE_FORMAT_2U8};
+
+/** Two planes with one 8-bit unsigned integer channel each. */
+constexpr ImageFormat FMT_2U8p{NVCV_IMAGE_FORMAT_2U8p};
+
 /** Single plane with one block-linear 8-bit unsigned integer channel. */
 constexpr ImageFormat FMT_U8_BL{NVCV_IMAGE_FORMAT_U8_BL};
 
@@ -493,6 +499,12 @@ constexpr ImageFormat FMT_YUV8p{NVCV_IMAGE_FORMAT_YUV8p};
 
 /** Planar YUV unsigned 8-bit per channel with full range. */
 constexpr ImageFormat FMT_YUV8p_ER{NVCV_IMAGE_FORMAT_YUV8p_ER};
+
+/** Single pitch-linear plane with interleaved full-range 8-bit grayscale and unassociated alpha. */
+constexpr ImageFormat FMT_LA8{NVCV_IMAGE_FORMAT_LA8};
+
+/** Two full-resolution pitch-linear planes with full-range 8-bit grayscale and unassociated alpha. */
+constexpr ImageFormat FMT_LA8p{NVCV_IMAGE_FORMAT_LA8p};
 
 /** Single plane with interleaved RGB 8-bit channel. */
 constexpr ImageFormat FMT_RGB8{NVCV_IMAGE_FORMAT_RGB8};

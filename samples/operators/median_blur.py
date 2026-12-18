@@ -43,7 +43,7 @@ def main() -> None:
     # at the cost of more detail loss.
     output_image: cvcuda.Tensor = cvcuda.median_blur(input_image, [7, 7])
     write_image(output_image, args.output)
-    # docs_tag: end_median_blur
+    # End of the median blur sample.
     # docs_tag: end_main
 
 

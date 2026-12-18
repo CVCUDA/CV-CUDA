@@ -261,6 +261,29 @@ def test_hqresize_image_batch_submit_is_recognized_as_varshape():
     assert sup2["status"] == "PASS"
 
 
+def test_hqresize_image_batch_varbatch_correctness_is_recognized():
+    findings = json.loads(
+        run("HQResize", "--domain", "test", "--format", "json").stdout
+    )["findings"]
+    tst3 = next(f for f in findings if f["id"] == "TST-3")
+    assert tst3["status"] == "PASS"
+    assert "varbatch_2d_correct_output" in tst3["evidence"]
+
+
+def test_varbatch_correctness_does_not_count_unrelated_or_negative_suites():
+    pattern = ro._varshape_positive_test_pattern("Example", False)
+    assert re.search(
+        pattern, "TYPED_TEST(OpExampleImageBatch, varbatch_2d_correct_output)"
+    )
+    assert not re.search(pattern, "TYPED_TEST(OpExampleImageBatch, varbatch_smoke)")
+    assert not re.search(
+        pattern, "TYPED_TEST(OpOtherImageBatch, varbatch_2d_correct_output)"
+    )
+    assert not re.search(
+        pattern, "TYPED_TEST(OpExampleImageBatch_Negative, varbatch_2d_correct_output)"
+    )
+
+
 def test_layout_defining_benchmark_marks_layout_axis_na():
     """A dummy NHWC axis must not be required for an operator that defines layout."""
     r = run("Reformat", "--domain", "bench", "--format", "json")
@@ -307,7 +330,7 @@ def _ben6_for_synthetic_operator(monkeypatch, operator, configs):
     monkeypatch.setattr(ro, "load_bench_cfg", load_synthetic)
     return next(
         finding
-        for finding in ro.check_bench(paths, support_info, do_run=False)
+        for finding in ro.check_bench(paths, support_info)
         if finding.id == "BEN-6"
     )
 
@@ -385,7 +408,7 @@ def test_rgb_na_tensor_benchmark_still_requires_native_planar(monkeypatch):
     monkeypatch.setattr(ro, "load_bench_cfg", load_without_native_planar)
     ben6 = next(
         finding
-        for finding in ro.check_bench(paths, support_info, do_run=False)
+        for finding in ro.check_bench(paths, support_info)
         if finding.id == "BEN-6"
     )
 
@@ -445,9 +468,7 @@ def test_layout_na_benchmark_rejects_a_dummy_layout_axis(monkeypatch):
         return real_load(path)
 
     monkeypatch.setattr(ro, "load_bench_cfg", load_with_dummy_layout)
-    ben5 = next(
-        f for f in ro.check_bench(paths, support_info, False) if f.id == "BEN-5"
-    )
+    ben5 = next(f for f in ro.check_bench(paths, support_info) if f.id == "BEN-5")
     assert ben5.status == "GAP"
 
 

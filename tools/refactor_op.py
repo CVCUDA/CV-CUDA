@@ -54,13 +54,52 @@ if str(AGENT_TOOLS) not in sys.path:
     sys.path.insert(0, str(AGENT_TOOLS))
 
 from binding_api import binding_api_snapshot  # noqa: E402
-from operator_source_map import (  # noqa: E402
-    SHARED_KERNEL_SOURCES,
+from finding_report import (  # noqa: E402
+    GAP,
+    MANUAL,
+    NA,
+    PASS,
+    REC,
+    render_finding,
+)
+from source_probe import (  # noqa: E402,F401
+    grep,
+    read,
+    resolve_pyname,
+    first_evidence as _first_evidence,
+    git as _git,
+    rel as _rel,
+    OpPaths,
+    resolve_op as _resolve_op,
+)
+from operator_source_map import (  # noqa: E402,F401
     all_op_names,
+    SHARED_KERNEL_SOURCES,
     legacy_belongs,
 )
 
-PASS, GAP, NA, MANUAL, REC = "PASS", "GAP", "N-A", "MANUAL", "RECOMMENDATION"
+
+MIN_BLOCK_LINES_MUST_BE_TEXT = "--min-block-lines must be >= 1"
+
+
+def resolve_op(arg: str) -> OpPaths:
+    return _resolve_op(
+        arg, REPO, test_py_fallback=False, pyname_resolver=resolve_pyname
+    )
+
+
+def rel(p: Path) -> str:
+    return _rel(p, REPO)
+
+
+def git(*args):
+    return _git(REPO, *args)
+
+
+def first_evidence(path: Path, hits):
+    return _first_evidence(path, hits, REPO)
+
+
 DOMAINS = ("impl", "api", "xcut")
 
 # --- assess tunables (overridable from the guidelines doc's Curated data) -------------------
@@ -155,24 +194,6 @@ class Finding:
 
 
 @dataclass
-class OpPaths:
-    """Resolved file locations for one operator's refactor surface."""
-
-    op: str
-    Op: str
-    pyname: str
-    priv: list
-    header: Path
-    pybind: Path
-    hpp: Path
-    test_cpp: Path
-    bench_cpp: Path
-    test_py: Path
-    bench_py: Path
-    bench_cfg: Path
-
-
-@dataclass
 class Block:
     """Normalized code block fingerprint used by the redundancy checks."""
 
@@ -184,30 +205,6 @@ class Block:
 
 
 # --------------------------------------------------------------------------- io / git helpers
-def read(p: Path):
-    try:
-        return p.read_text(encoding="utf-8", errors="replace")
-    except (OSError, AttributeError):
-        return None
-
-
-def rel(p: Path) -> str:
-    try:
-        return str(p.relative_to(REPO))
-    except ValueError:
-        return str(p)
-
-
-def git(*args):
-    try:
-        proc = subprocess.run(
-            ["git", *args], cwd=str(REPO), capture_output=True, text=True
-        )
-        return proc.stdout if proc.returncode == 0 else ""
-    except OSError:
-        return ""
-
-
 def git_show(ref: str, relpath: str):
     """File content at <ref>:<relpath>, or None if absent there."""
     try:
@@ -222,20 +219,6 @@ def git_show(ref: str, relpath: str):
         return None
 
 
-def grep(pattern, text, flags=0):
-    if not text:
-        return []
-    rx = re.compile(pattern, flags)
-    return [(i + 1, ln) for i, ln in enumerate(text.splitlines()) if rx.search(ln)]
-
-
-def first_evidence(path: Path, hits):
-    if not hits:
-        return ""
-    ln, line = hits[0]
-    return f"{rel(path)}:{ln}: {line.strip()[:120]}"
-
-
 # --------------------------------------------------------------- deterministic text analysis
 def _stable_hash(s: str) -> int:
     """Process-independent 64-bit hash. Uses hashlib (NOT Python's salted hash()) so the
@@ -243,6 +226,38 @@ def _stable_hash(s: str) -> int:
     return int.from_bytes(
         hashlib.blake2b(s.encode("utf-8"), digest_size=8).digest(), "big"
     )
+
+
+def _skip_line_comment(text, index):
+    while index < len(text) and text[index] != "\n":
+        index += 1
+    return index
+
+
+def _skip_block_comment(text, index, out):
+    index += 2
+    while index < len(text) and not (
+        text[index] == "*" and index + 1 < len(text) and text[index + 1] == "/"
+    ):
+        if text[index] == "\n":
+            out.append("\n")
+        index += 1
+    return index + 2
+
+
+def _skip_literal(text, index, out):
+    quote = text[index]
+    out.append(quote)
+    index += 1
+    while index < len(text) and text[index] != quote:
+        if text[index] == "\\" and index + 1 < len(text):
+            index += 2
+            continue
+        if text[index] == "\n":
+            out.append("\n")
+        index += 1
+    out.append(quote)
+    return index + 1
 
 
 def _strip_code(text: str) -> str:
@@ -255,30 +270,13 @@ def _strip_code(text: str) -> str:
         c = text[i]
         nxt = text[i + 1] if i + 1 < n else ""
         if c == "/" and nxt == "/":
-            while i < n and text[i] != "\n":
-                i += 1
+            i = _skip_line_comment(text, i)
             continue
         if c == "/" and nxt == "*":
-            i += 2
-            while i < n and not (text[i] == "*" and i + 1 < n and text[i + 1] == "/"):
-                if text[i] == "\n":
-                    out.append("\n")
-                i += 1
-            i += 2
+            i = _skip_block_comment(text, i, out)
             continue
         if c in "\"'":
-            quote = c
-            out.append(quote)
-            i += 1
-            while i < n and text[i] != quote:
-                if text[i] == "\\" and i + 1 < n:
-                    i += 2
-                    continue
-                if text[i] == "\n":
-                    out.append("\n")
-                i += 1
-            out.append(quote)
-            i += 1
+            i = _skip_literal(text, i, out)
             continue
         out.append(c)
         i += 1
@@ -332,6 +330,79 @@ _CTRL_KW = {
 }
 
 
+def _append_closed_block(stack, blocks, stripped, index, line, floor):
+    name, start_line, body_start, enclosing_start = (
+        stack.pop() if stack else (None, line, index, None)
+    )
+    if name:
+        norm = [normalize_line(ln) for ln in stripped[body_start:index].splitlines()]
+        norm = [ln for ln in norm if ln]
+        if len(norm) >= floor:
+            blocks.append(Block(name, start_line, line, norm, shingle_hashes(norm)))
+    return enclosing_start
+
+
+def _preserves_declaration(signature, name):
+    if name != "lambda":
+        return True
+    open_paren = _match_open_paren(signature, signature.rfind(")"))
+    before_capture = signature[:open_paren].rsplit("[", 1)[0]
+    parentheses = []
+    for index, character in enumerate(before_capture):
+        if character == "(":
+            parentheses.append(index)
+        elif character == ")" and parentheses:
+            parentheses.pop()
+    start = parentheses[0] if parentheses else len(before_capture)
+    return "=" in before_capture[start:]
+
+
+class _CppBlockScanner:
+    def __init__(self, text, floor):
+        self.text = text
+        self.floor = floor
+        self.blocks = []
+        self.stack = []
+        self.paren = 0
+        self.segment_start = 0
+        self.line = 1
+
+    def scan(self):
+        for index, character in enumerate(self.text):
+            self.consume(index, character)
+        return self.blocks
+
+    def consume(self, index, character):
+        if character == "\n":
+            self.line += 1
+        elif character == "(":
+            self.paren += 1
+        elif character == ")":
+            self.paren = max(0, self.paren - 1)
+        elif character == ";":
+            self.segment_start = index + 1
+        elif character == "{":
+            segment_start = self.segment_start
+            signature = self.text[segment_start:index]
+            name = _block_open(signature)
+            if self.paren and name != "lambda":
+                name = None
+            enclosing_start = (
+                segment_start
+                if self.paren and _preserves_declaration(signature, name)
+                else None
+            )
+            self.stack.append((name, self.line, index + 1, enclosing_start))
+            self.segment_start = index + 1
+        elif character == "}":
+            enclosing_start = _append_closed_block(
+                self.stack, self.blocks, self.text, index, self.line, self.floor
+            )
+            self.segment_start = (
+                index + 1 if enclosing_start is None else enclosing_start
+            )
+
+
 def extract_blocks(text, kind="cpp", min_lines=None):
     """Brace/def-balanced function-or-kernel body extraction with stable (file) ordering,
     at any nesting depth (functions live inside namespaces; pybind bodies are lambdas).
@@ -345,43 +416,7 @@ def extract_blocks(text, kind="cpp", min_lines=None):
         return []
     if kind == "py":
         return _extract_py_blocks(text, floor)
-    stripped = _strip_code(text)
-    blocks = []
-    stack = []  # one entry per open brace: (name_or_None, start_line, body_start_char)
-    paren = 0
-    seg_start = 0  # char index just after the last statement boundary at paren depth 0
-    line = 1
-    i, n = 0, len(stripped)
-    while i < n:
-        c = stripped[i]
-        if c == "\n":
-            line += 1
-        elif c == "(":
-            paren += 1
-        elif c == ")":
-            paren = max(0, paren - 1)
-        elif paren == 0 and c == ";":
-            seg_start = i + 1
-        elif c == "{":
-            name = _block_open(stripped[seg_start:i]) if paren == 0 else None
-            stack.append((name, line, i + 1))
-            if paren == 0:
-                seg_start = i + 1
-        elif c == "}":
-            name, start_line, body_start = stack.pop() if stack else (None, line, i)
-            if name:
-                norm = [
-                    normalize_line(ln) for ln in stripped[body_start:i].splitlines()
-                ]
-                norm = [ln for ln in norm if ln]
-                if len(norm) >= floor:
-                    blocks.append(
-                        Block(name, start_line, line, norm, shingle_hashes(norm))
-                    )
-            if paren == 0:
-                seg_start = i + 1
-        i += 1
-    return blocks
+    return _CppBlockScanner(_strip_code(text), floor).scan()
 
 
 def _block_open(sig):
@@ -394,7 +429,7 @@ def _block_open(sig):
     if open_paren < 0:
         return None
     head = sig[:open_paren].rstrip()
-    if head.endswith("]"):  # lambda capture list `[](...)`
+    if head.endswith("]") and "}" not in sig[paren:]:  # lambda capture list `[](...)`
         return "lambda"
     m = _SIG_NAME.search(head)
     if not m:
@@ -505,7 +540,7 @@ def priv_corpus_paths():
     )
 
 
-def cross_op_blocks(P, reader, min_lines=None):
+def cross_op_blocks(operator_paths, reader, min_lines=None):
     """(path, Block) for every priv file that is NOT part of this operator's own surface.
 
     Read through `reader`, never `read()`: refactor_summary's base pass must see the corpus as
@@ -513,7 +548,7 @@ def cross_op_blocks(P, reader, min_lines=None):
     siblings already deduplicated in the base pass, report nothing there, and so have nothing to
     resolve.
     """
-    mine = {p.resolve() for p in P.priv}
+    mine = {p.resolve() for p in operator_paths.priv}
     out = []
     for p in priv_corpus_paths():
         if p.resolve() in mine:
@@ -576,72 +611,20 @@ def duplicate_pair_findings(blocks, threshold, allow, make_finding):
 
 
 # ----------------------------------------------------------------------- operator resolution
-def resolve_op(arg: str):
-    stem = arg.strip()
-    op = stem.lower()
-    hdr_dir = REPO / "src/cvcuda/include/cvcuda"
-    header = next(
-        (h for h in sorted(hdr_dir.glob("Op*.h")) if h.stem[2:].lower() == op),
-        None,
-    )
-    Op = header.stem[2:] if header else stem
-    header = header or hdr_dir / f"Op{stem}.h"
-    pybind = REPO / f"python/mod_cvcuda/operators/Op{Op}.cpp"
-    priv_dir = REPO / "src/cvcuda/priv"
-    priv = [
-        cand
-        for cand in (priv_dir / f"Op{Op}.cu", priv_dir / f"Op{Op}.cpp")
-        if cand.exists()
-    ]
-    legacy = priv_dir / "legacy"
-    if legacy.is_dir():
-        all_ops = all_op_names()
-        for g in sorted(legacy.glob("*.c*")):
-            if legacy_belongs(g.stem, op, all_ops):
-                priv.append(g)
-    # Shared/legacy kernel sources not matched by the op-name globs (e.g. filter.cu for
-    # Gaussian, the HQResize kernel headers) — see SHARED_KERNEL_SOURCES.
-    for extra in SHARED_KERNEL_SOURCES.get(op, []):
-        cand = priv_dir / extra
-        if cand.exists() and cand not in priv:
-            priv.append(cand)
-    paths = {
-        "header": header,
-        "hpp": hdr_dir / f"Op{Op}.hpp",
-        "pybind": pybind,
-        "test_cpp": REPO / f"tests/cvcuda/system/TestOp{Op}.cpp",
-        "test_py": REPO / f"tests/cvcuda/python/test_op{op}.py",
-        "bench_cpp": REPO / f"bench/cpp/ops/Bench{Op}.cpp",
-        "bench_py": REPO / f"bench/python/ops/bench_{op}.py",
-        "bench_cfg": REPO / f"bench/config/operators/{op}.json",
-    }
-    return OpPaths(op, Op, resolve_pyname(pybind, op), priv=priv, **paths)
+def _curated_reference_line(section, stripped, utils, allowlist):
+    if not stripped or stripped.startswith("#"):
+        return
+    if section == "utils":
+        utils.add(stripped)
+    elif section == "allow" and ":" in stripped:
+        operator, names = stripped.split(":", 1)
+        allowlist[operator.strip().lower()] = [
+            name.strip() for name in names.split(",") if name.strip()
+        ]
 
 
-def resolve_pyname(pybind: Path, op: str) -> str:
-    text = read(pybind)
-    if text:
-        names = re.findall(r'm\.def\(\s*"([a-z0-9_]+)"', text)
-        base = [n for n in names if not n.endswith("_into")]
-        if base:
-            return sorted(base, key=len)[0]
-    return op
-
-
-def load_curated():
-    """Override defaults (clone threshold, shared-util set, per-op duplicate allowlist) from
-    the guidelines doc. Falls back to module defaults when the doc is absent."""
-    text = read(REPO / GUIDE) or ""
-    sim = SIM_THRESHOLD
-    min_block_lines = MIN_BLOCK_LINES
-    utils = set(SHARED_UTILS)
-    allowlist = {}
-    m = re.search(r"similarity-threshold\s*[:=]\s*(0?\.\d+)", text)
-    if m:
-        sim = float(m.group(1))
-    m = re.search(r"min-block-lines\s*[:=]\s*(\d+)", text)
-    if m:
-        min_block_lines = max(1, int(m.group(1)))
+def _curated_reference_sets(text):
+    utils, allowlist = set(SHARED_UTILS), {}
     section, in_block = None, False
     section_markers = {
         "### Shared-util reference set": "utils",
@@ -652,22 +635,30 @@ def load_curated():
         if matched_section:
             section, in_block = matched_section, False
             continue
-        if line.startswith("###") or line.startswith("## "):
+        if line.startswith(("###", "## ")):
             section = None
         stripped = line.strip()
         if section and stripped.startswith("```"):
             in_block = not in_block
             continue
         if section and in_block:
-            if not stripped or stripped.startswith("#"):
-                continue
-            if section == "utils":
-                utils.add(stripped)
-            elif section == "allow" and ":" in stripped:
-                k, v = stripped.split(":", 1)
-                allowlist[k.strip().lower()] = [
-                    t.strip() for t in v.split(",") if t.strip()
-                ]
+            _curated_reference_line(section, stripped, utils, allowlist)
+    return utils, allowlist
+
+
+def load_curated():
+    """Override defaults (clone threshold, shared-util set, per-op duplicate allowlist) from
+    the guidelines doc. Falls back to module defaults when the doc is absent."""
+    text = read(REPO / GUIDE) or ""
+    sim = SIM_THRESHOLD
+    min_block_lines = MIN_BLOCK_LINES
+    m = re.search(r"similarity-threshold\s*[:=]\s*(0?\.\d+)", text)
+    if m:
+        sim = float(m.group(1))
+    m = re.search(r"min-block-lines\s*[:=]\s*(\d+)", text)
+    if m:
+        min_block_lines = max(1, int(m.group(1)))
+    utils, allowlist = _curated_reference_sets(text)
     return {
         "sim": sim,
         "min_block_lines": min_block_lines,
@@ -677,17 +668,131 @@ def load_curated():
 
 
 # ================================================================================ assess: impl
-def check_impl(P: OpPaths, curated, reader=read):
+def _narrow_dispatch_widths(declared, priv_texts):
+    red3 = []
+    if not declared:
+        return red3
+    want = {DTYPE_BYTES[dtype] for dtype in declared if dtype in DTYPE_BYTES}
+    for path, text in priv_texts:
+        # Read the whole parenthesised condition, not one line: a guard wrapped as
+        # `if (sizeof(BT) == 1 ||` / `sizeof(BT) == 4)` would otherwise be seen as admitting
+        # only the first width, and reported as excluding a width it actually admits.
+        for off, cond in if_conditions(_strip_code(text or "")):
+            admitted = {
+                int(count)
+                for count in re.findall(r"sizeof\s*\(\s*\w+\s*\)\s*==\s*(\d)", cond)
+            }
+            if not admitted:
+                continue
+            missing = want - admitted
+            if missing:
+                ln = (text or "")[:off].count("\n") + 1
+                widths = ", ".join(
+                    f"{byte_width}-byte" for byte_width in sorted(missing)
+                )
+                names = ", ".join(
+                    sorted(
+                        dtype for dtype in declared if DTYPE_BYTES.get(dtype) in missing
+                    )
+                )
+                red3.append((path, ln, " ".join(cond.split()), widths, names))
+    return red3
+
+
+def _dispatch_width_findings(operator_paths, priv_texts, reader, guidance):
+    out = []
+    declared = (
+        parse_limitations(reader(operator_paths.header) or "")
+        .get("input", {})
+        .get("dtypes")
+    )
+    red3 = _narrow_dispatch_widths(declared, priv_texts)
+    if red3:
+        path, ln, line, widths, names = red3[0]
+        out.append(
+            Finding(
+                "RED-3",
+                "impl",
+                MANUAL,
+                f"Dispatch guard admits fewer widths than the operator declares — "
+                f"{widths} ({names}) excluded ({len(red3)} site[s])",
+                f"{rel(path)}:{ln}: {line.strip()[:100]}",
+                guidance,
+                "Check whether the excluded widths work behind this gate; if so widen it, which "
+                "removes the fallback path rather than adding code. If they genuinely cannot, "
+                "say why in a comment so the next reader does not re-test it.",
+            )
+        )
+    else:
+        out.append(
+            Finding(
+                "RED-3",
+                "impl",
+                PASS,
+                "No dispatch guard narrower than the declared dtype support",
+                (
+                    "declared widths "
+                    f"{sorted({DTYPE_BYTES[dtype] for dtype in declared if dtype in DTYPE_BYTES})}"
+                    if declared
+                    else "no declared dtype table to compare against"
+                ),
+                guidance,
+            )
+        )
+    return out
+
+
+def _accessor_findings(priv_texts, guidance):
+    out = []
+    red5 = []
+    for path, text in priv_texts:
+        if not text:
+            continue
+        uses_wrap = re.search(
+            r"TensorWrap|ImageBatchVarShapeWrap|TensorDataAccess", text
+        )
+        stride_hits = grep(r"\*\s*\w*[Ss]tride\w*\b", text)
+        if stride_hits and not uses_wrap:
+            red5.append((path, stride_hits[0]))
+    if red5:
+        path, (ln, line) = red5[0]
+        out.append(
+            Finding(
+                "RED-5",
+                "impl",
+                MANUAL,
+                f"Hand-rolled stride arithmetic without an accessor wrapper ({len(red5)} file[s])",
+                f"{rel(path)}:{ln}: {line.strip()[:100]}",
+                guidance,
+                "Use TensorWrap / TensorDataAccessStridedImagePlanar accessors instead of manual "
+                "stride math.",
+            )
+        )
+    else:
+        out.append(
+            Finding(
+                "RED-5",
+                "impl",
+                PASS,
+                "No accessor-free manual stride math detected",
+                "",
+                guidance,
+            )
+        )
+    return out
+
+
+def check_impl(operator_paths: OpPaths, curated, reader=read):
     out = []
     g = ".agents/guidance/REFACTOR_OP_GUIDELINES.md#impl"
-    priv_texts = [(p, reader(p)) for p in P.priv]
-    if not P.priv:
+    priv_texts = [(p, reader(p)) for p in operator_paths.priv]
+    if not operator_paths.priv:
         out.append(
             Finding("RED-1", "impl", NA, "No priv implementation files located", "", g)
         )
         return out
 
-    allow = set(curated["allowlist"].get(P.op, []))
+    allow = set(curated["allowlist"].get(operator_paths.op, []))
     floor = curated.get("min_block_lines", MIN_BLOCK_LINES)
 
     # RED-1: near-duplicate kernels/functions within the operator's priv (Tensor vs VarShape).
@@ -730,7 +835,7 @@ def check_impl(P: OpPaths, curated, reader=read):
     # RED-2: a body in this operator's priv that also exists in another operator's priv. RED-1
     # only ever compares an operator against itself, so a helper copy-pasted across operators is
     # invisible to it; this is the check that names the shared-header candidates.
-    others = cross_op_blocks(P, reader, floor)
+    others = cross_op_blocks(operator_paths, reader, floor)
     # `lambda` is _block_open's placeholder for an unnamed body, not an identifier, so a match on
     # it names nothing anyone can hoist. It stays below the default floor but surfaces once the
     # floor is swept to 1, which is exactly when the sweep should be getting *more* signal.
@@ -781,60 +886,7 @@ def check_impl(P: OpPaths, curated, reader=read):
     # any property of the code behind it. Reported as MANUAL: the tool proves the guard is
     # narrower than the declared support, but only a human/agent can confirm the body would in
     # fact compile and stay bit-exact for the excluded widths.
-    declared = parse_limitations(reader(P.header) or "").get("input", {}).get("dtypes")
-    red3 = []
-    if declared:
-        want = {DTYPE_BYTES[d] for d in declared if d in DTYPE_BYTES}
-        for p, t in priv_texts:
-            # Read the whole parenthesised condition, not one line: a guard wrapped as
-            # `if (sizeof(BT) == 1 ||` / `sizeof(BT) == 4)` would otherwise be seen as admitting
-            # only the first width, and reported as excluding a width it actually admits.
-            for off, cond in if_conditions(_strip_code(t or "")):
-                admitted = {
-                    int(n)
-                    for n in re.findall(r"sizeof\s*\(\s*\w+\s*\)\s*==\s*(\d)", cond)
-                }
-                if not admitted:
-                    continue
-                missing = want - admitted
-                if missing:
-                    ln = (t or "")[:off].count("\n") + 1
-                    widths = ", ".join(f"{w}-byte" for w in sorted(missing))
-                    names = ", ".join(
-                        sorted(d for d in declared if DTYPE_BYTES.get(d) in missing)
-                    )
-                    red3.append((p, ln, " ".join(cond.split()), widths, names))
-    if red3:
-        p, ln, line, widths, names = red3[0]
-        out.append(
-            Finding(
-                "RED-3",
-                "impl",
-                MANUAL,
-                f"Dispatch guard admits fewer widths than the operator declares — "
-                f"{widths} ({names}) excluded ({len(red3)} site[s])",
-                f"{rel(p)}:{ln}: {line.strip()[:100]}",
-                g,
-                "Check whether the excluded widths work behind this gate; if so widen it, which "
-                "removes the fallback path rather than adding code. If they genuinely cannot, "
-                "say why in a comment so the next reader does not re-test it.",
-            )
-        )
-    else:
-        out.append(
-            Finding(
-                "RED-3",
-                "impl",
-                PASS,
-                "No dispatch guard narrower than the declared dtype support",
-                (
-                    f"declared widths {sorted({DTYPE_BYTES[d] for d in declared if d in DTYPE_BYTES})}"
-                    if declared
-                    else "no declared dtype table to compare against"
-                ),
-                g,
-            )
-        )
+    out.extend(_dispatch_width_findings(operator_paths, priv_texts, reader, g))
 
     # RED-4: re-implemented layout validation that should use nvcv TensorDataAccess helpers.
     red4 = []
@@ -871,54 +923,29 @@ def check_impl(P: OpPaths, curated, reader=read):
         )
 
     # RED-5: manual index/stride arithmetic in a file that does not use a *Wrap accessor.
-    red5 = []
-    for p, t in priv_texts:
-        if not t:
-            continue
-        uses_wrap = re.search(r"TensorWrap|ImageBatchVarShapeWrap|TensorDataAccess", t)
-        stride_hits = grep(r"\*\s*\w*[Ss]tride\w*\b", t)
-        if stride_hits and not uses_wrap:
-            red5.append((p, stride_hits[0]))
-    if red5:
-        p, (ln, line) = red5[0]
-        out.append(
-            Finding(
-                "RED-5",
-                "impl",
-                MANUAL,
-                f"Hand-rolled stride arithmetic without an accessor wrapper ({len(red5)} file[s])",
-                f"{rel(p)}:{ln}: {line.strip()[:100]}",
-                g,
-                "Use TensorWrap / TensorDataAccessStridedImagePlanar accessors instead of manual "
-                "stride math.",
-            )
-        )
-    else:
-        out.append(
-            Finding(
-                "RED-5",
-                "impl",
-                PASS,
-                "No accessor-free manual stride math detected",
-                "",
-                g,
-            )
-        )
+    out.extend(_accessor_findings(priv_texts, g))
     return out
 
 
 # ================================================================================= assess: api
-def check_api(P: OpPaths, curated, reader=read):
+def check_api(operator_paths: OpPaths, curated, reader=read):
     out = []
     g = ".agents/guidance/REFACTOR_OP_GUIDELINES.md#api"
-    t = reader(P.pybind)
+    t = reader(operator_paths.pybind)
     if t is None:
         out.append(
-            Finding("RED-6", "api", NA, "Python binding not found", rel(P.pybind), g)
+            Finding(
+                "RED-6",
+                "api",
+                NA,
+                "Python binding not found",
+                rel(operator_paths.pybind),
+                g,
+            )
         )
         return out
-    allow = set(curated["allowlist"].get(P.op, []))
-    blocks = [b for b in extract_blocks(t, "cpp")]
+    allow = set(curated["allowlist"].get(operator_paths.op, []))
+    blocks = list(extract_blocks(t, "cpp"))
     red6 = duplicate_pair_findings(
         blocks,
         curated["sim"],
@@ -929,7 +956,7 @@ def check_api(P: OpPaths, curated, reader=read):
                 "api",
                 REC,
                 f"Duplicated binding bodies '{a.name}' / '{b.name}' (jaccard {ratio:.2f})",
-                f"{rel(P.pybind)}:{a.start} vs {rel(P.pybind)}:{b.start}",
+                f"{rel(operator_paths.pybind)}:{a.start} vs {rel(operator_paths.pybind)}:{b.start}",
                 g,
                 "Extract a shared submit helper for the Tensor/VarShape & allocating/_into paths; "
                 "reuse VarShapeUtils.hpp (CreateSameShapeImageBatch).",
@@ -952,35 +979,30 @@ def check_api(P: OpPaths, curated, reader=read):
 
 
 # ================================================================================ assess: xcut
-def check_xcut(P: OpPaths, curated, reader=read):
+def _shadowed_utility_findings(surface, utils, guidance):
     out = []
-    g = ".agents/guidance/REFACTOR_OP_GUIDELINES.md#xcut"
-    surface = [(p, reader(p)) for p in (P.priv + [P.pybind])]
-    surface = [(p, t) for p, t in surface if t]
-    full_text = "\n".join(t for _, t in surface)
-    utils = curated["utils"]
-
-    # RED-10: a locally-defined function shadowing a canonical shared util.
     shadows = []
-    for p, t in surface:
-        for u in sorted(utils):
-            for ln, line in grep(rf"\b{re.escape(u)}\b\s*\([^)]*\)\s*(\{{|$)", t):
+    for path, text in surface:
+        for utility in sorted(utils):
+            for ln, line in grep(
+                rf"\b{re.escape(utility)}\b\s*\([^)]*\)\s*(\{{|$)", text
+            ):
                 # a *definition* (sig followed by a body), not a call site
-                if re.search(rf"\b{re.escape(u)}\s*\(", line) and re.search(
-                    rf"(template|__device__|__host__|inline|static).*\b{re.escape(u)}\b",
+                if re.search(rf"\b{re.escape(utility)}\s*\(", line) and re.search(
+                    rf"(template|__device__|__host__|inline|static).*\b{re.escape(utility)}\b",
                     line,
                 ):
-                    shadows.append((u, p, ln, line))
+                    shadows.append((utility, path, ln, line))
     if shadows:
-        u, p, ln, line = shadows[0]
+        utility, path, ln, line = shadows[0]
         out.append(
             Finding(
                 "RED-10",
                 "xcut",
                 MANUAL,
-                f"Local helper shadows shared util '{u}' ({len(shadows)} site[s])",
-                f"{rel(p)}:{ln}: {line.strip()[:100]}",
-                g,
+                f"Local helper shadows shared util '{utility}' ({len(shadows)} site[s])",
+                f"{rel(path)}:{ln}: {line.strip()[:100]}",
+                guidance,
                 "Replace the reinvented helper with cuda_tools/{SaturateCast,StaticCast,TypeTraits}.hpp.",
             )
         )
@@ -992,36 +1014,39 @@ def check_xcut(P: OpPaths, curated, reader=read):
                 PASS,
                 "No local helper shadows a canonical shared util",
                 "",
-                g,
+                guidance,
             )
         )
+    return out
 
-    # RED-12: a shared util reinvented under a *different* name. RED-10 matches by name, so it
-    # sees nothing when the local spelling differs — which is the common case, since a helper that
-    # collided by name would have been caught in review. Matching is by shape instead.
+
+def _reinvented_utility_findings(surface, guidance):
+    out = []
     for shape in REINVENTION_SHAPES:
         sites = []
-        for p, t in surface:
+        for path, text in surface:
             # Match comment- and string-stripped source: a commented-out helper or a snippet in a
             # doc comment is not a live reimplementation, and _strip_code preserves newlines so
             # the line number is still the real one.
-            code = _strip_code(t or "")
-            for m in shape["rx"].finditer(code):
-                sites.append((p, code[: m.start()].count("\n") + 1, m.group(0)))
+            code = _strip_code(text or "")
+            for match in shape["rx"].finditer(code):
+                sites.append(
+                    (path, code[: match.start()].count("\n") + 1, match.group(0))
+                )
         if sites:
-            p, ln, snippet = sites[0]
+            path, ln, snippet = sites[0]
             out.append(
                 Finding(
                     "RED-12",
                     "xcut",
                     MANUAL,
                     f"'{shape['name']}' reimplements {shape['canonical']} ({len(sites)} site[s])",
-                    f"{rel(p)}:{ln}: " + " ".join(snippet.split())[:100],
-                    g,
+                    f"{rel(path)}:{ln}: " + " ".join(snippet.split())[:100],
+                    guidance,
                     shape["fix"],
                 )
             )
-    if not any(f.id == "RED-12" for f in out):
+    if not any(file_path.id == "RED-12" for file_path in out):
         out.append(
             Finding(
                 "RED-12",
@@ -1029,31 +1054,36 @@ def check_xcut(P: OpPaths, curated, reader=read):
                 PASS,
                 "No shape-matched reimplementation of a canonical shared util",
                 f"{len(REINVENTION_SHAPES)} shape(s) checked",
-                g,
+                guidance,
             )
         )
+    return out
 
-    # RED-11: dead code — a static / anonymous-namespace function referenced only by its
-    # definition (name occurs exactly once across the operator surface).
+
+def _dead_utility_findings(surface, full_text, guidance):
+    out = []
     dead = []
-    for p, t in surface:
-        for b in extract_blocks(t, "cpp"):
-            decl = grep(rf"\bstatic\b.*\b{re.escape(b.name)}\s*\(", t)
+    for path, text in surface:
+        for basic_values in extract_blocks(text, "cpp"):
+            decl = grep(rf"\bstatic\b.*\b{re.escape(basic_values.name)}\s*\(", text)
             if not decl:
                 continue
-            occurrences = len(re.findall(rf"\b{re.escape(b.name)}\b", full_text))
+            occurrences = len(
+                re.findall(rf"\b{re.escape(basic_values.name)}\b", full_text)
+            )
             if occurrences <= 1:
-                dead.append((p, b))
+                dead.append((path, basic_values))
     if dead:
-        p, b = dead[0]
+        path, basic_values = dead[0]
         out.append(
             Finding(
                 "RED-11",
                 "xcut",
                 REC,
-                f"Dead code: static '{b.name}' referenced only at its definition ({len(dead)} fn[s])",
-                f"{rel(p)}:{b.start}",
-                g,
+                f"Dead code: static '{basic_values.name}' referenced only at its definition "
+                f"({len(dead)} fn[s])",
+                f"{rel(path)}:{basic_values.start}",
+                guidance,
                 "Remove the unreferenced function.",
             )
         )
@@ -1065,42 +1095,70 @@ def check_xcut(P: OpPaths, curated, reader=read):
                 PASS,
                 "No obviously-dead static functions found",
                 "",
-                g,
+                guidance,
             )
         )
     return out
 
 
+def check_xcut(operator_paths: OpPaths, curated, reader=read):
+    out = []
+    g = ".agents/guidance/REFACTOR_OP_GUIDELINES.md#xcut"
+    surface = [(p, reader(p)) for p in (operator_paths.priv + [operator_paths.pybind])]
+    surface = [(p, t) for p, t in surface if t]
+    full_text = "\n".join(t for _, t in surface)
+    utils = curated["utils"]
+
+    # RED-10: a locally-defined function shadowing a canonical shared util.
+    out.extend(_shadowed_utility_findings(surface, utils, g))
+
+    # RED-12: a shared util reinvented under a *different* name. RED-10 matches by name, so it
+    # sees nothing when the local spelling differs — which is the common case, since a helper that
+    # collided by name would have been caught in review. Matching is by shape instead.
+    out.extend(_reinvented_utility_findings(surface, g))
+
+    # RED-11: dead code — a static / anonymous-namespace function referenced only by its
+    # definition (name occurs exactly once across the operator surface).
+    out.extend(_dead_utility_findings(surface, full_text, g))
+
+    return out
+
+
 # =============================================================================== verify: parity
+def _limitations_section(blob, label):
+    found = re.search(rf"{label}:(.*?)(?:Input:|Output:|$)", blob, re.S)
+    region = found.group(1) if found else ""
+    layouts = set()
+    for lay in re.finditer(r"Data Layout:\s*\[([^\]]*)\]", region):
+        layouts.update(re.findall(r"k([A-Z]+)", lay.group(1)))
+    channels = set()
+    for ch in re.finditer(r"Channels:\s*\[([^\]]*)\]", region):
+        channels.update(int(channel) for channel in re.findall(r"\d+", ch.group(1)))
+    dtypes = set()
+    for bits, sign, allowed in re.findall(
+        r"(?<!\d)(\d+bit)\s+(Unsigned|Signed|Float)\s*\|\s*(Yes|No)", region
+    ):
+        if allowed == "Yes" and (bits, sign) in DTYPE_ROW:
+            dtypes.add(DTYPE_ROW[(bits, sign)])
+    return {"layouts": layouts, "channels": channels, "dtypes": dtypes}
+
+
 def parse_limitations(header_text):
     """Declared feature matrix from the Doxygen Limitations table, split by Input/Output."""
     if not header_text:
         return {}
-    m = re.search(
-        r"Limitations:(.*?)(?:\n\s*\*\s*Input/Output dependency|\*/)", header_text, re.S
-    )
-    blob = m.group(1) if m else header_text
-
-    def section(label):
-        found = re.search(rf"{label}:(.*?)(?:Input:|Output:|$)", blob, re.S)
-        region = found.group(1) if found else ""
-        layouts = set()
-        for lay in re.finditer(r"Data Layout:\s*\[([^\]]*)\]", region):
-            layouts.update(re.findall(r"k([A-Z]+)", lay.group(1)))
-        channels = set()
-        for ch in re.finditer(r"Channels:\s*\[([^\]]*)\]", region):
-            channels.update(int(x) for x in re.findall(r"\d+", ch.group(1)))
-        dtypes = set()
-        for bits, sign, allowed in re.findall(
-            r"(\d+bit)\s+(Unsigned|Signed|Float)\s*\|\s*(Yes|No)", region
-        ):
-            if allowed == "Yes" and (bits, sign) in DTYPE_ROW:
-                dtypes.add(DTYPE_ROW[(bits, sign)])
-        return {"layouts": layouts, "channels": channels, "dtypes": dtypes}
+    _, marker, remainder = header_text.partition("Limitations:")
+    blob = remainder.partition("*/")[0] if marker else header_text
+    dependency = re.search(r"\n[^\S\n]*\*[^\S\n]*Input/Output dependency", blob)
+    if dependency:
+        blob = blob[: dependency.start()]
 
     if "Input:" not in blob and "Output:" not in blob:
         blob = f"Input:{blob}"
-    return {"input": section("Input"), "output": section("Output")}
+    return {
+        "input": _limitations_section(blob, "Input"),
+        "output": _limitations_section(blob, "Output"),
+    }
 
 
 def _feature_sig(header_text):
@@ -1135,20 +1193,10 @@ def _coverage_sig(test_text):
     return tuple(macros) + (f"value_rows={value_rows}",)
 
 
-def check_verify(P: OpPaths, base):
-    g = ".agents/guidance/REFACTOR_OP_GUIDELINES.md#verify"
+def _feature_parity_findings(operator_paths, base, guidance):
     out = []
-
-    test_rels = [rel(P.test_cpp), rel(P.test_py)]
-    bench_rels = sorted({rel(P.bench_cpp), rel(P.bench_py), rel(P.bench_cfg)})
-
-    # VER-1: frozen test surface (no diff base->working under the op's test files).
-    test_diff = git("diff", "--name-only", base, "--", *test_rels)
-    changed_tests = [ln.strip() for ln in test_diff.splitlines() if ln.strip()]
-
-    # VER-4: declared feature matrix identical base-vs-working.
-    base_hdr = git_show(base, rel(P.header))
-    cur_hdr = read(P.header)
+    base_hdr = git_show(base, rel(operator_paths.header))
+    cur_hdr = read(operator_paths.header)
     feat_base, feat_cur = _feature_sig(base_hdr), _feature_sig(cur_hdr)
     if feat_base == feat_cur:
         out.append(
@@ -1158,7 +1206,7 @@ def check_verify(P: OpPaths, base):
                 PASS,
                 "Declared feature matrix unchanged (layouts/channels/dtypes)",
                 f"layouts/ch/dtypes identical vs {base}",
-                g,
+                guidance,
             )
         )
     else:
@@ -1169,10 +1217,32 @@ def check_verify(P: OpPaths, base):
                 GAP,
                 "Declared feature matrix changed — refactoring must not change supported features",
                 f"base={feat_base} now={feat_cur}",
-                g,
+                guidance,
                 "Revert the Limitations/feature change, or move it to a separate feature MR.",
             )
         )
+    return out
+
+
+def check_verify(operator_paths: OpPaths, base):
+    g = ".agents/guidance/REFACTOR_OP_GUIDELINES.md#verify"
+    out = []
+
+    test_rels = [rel(operator_paths.test_cpp), rel(operator_paths.test_py)]
+    bench_rels = sorted(
+        {
+            rel(operator_paths.bench_cpp),
+            rel(operator_paths.bench_py),
+            rel(operator_paths.bench_cfg),
+        }
+    )
+
+    # VER-1: frozen test surface (no diff base->working under the op's test files).
+    test_diff = git("diff", "--name-only", base, "--", *test_rels)
+    changed_tests = [ln.strip() for ln in test_diff.splitlines() if ln.strip()]
+
+    # VER-4: declared feature matrix identical base-vs-working.
+    out.extend(_feature_parity_findings(operator_paths, base, g))
 
     # VER-5: test coverage matrix identical (only matters if the test files changed).
     if not changed_tests:
@@ -1197,10 +1267,12 @@ def check_verify(P: OpPaths, base):
             )
         )
     else:
-        cov_base = _coverage_sig(git_show(base, rel(P.test_cpp))) + _coverage_sig(
-            git_show(base, rel(P.test_py))
+        cov_base = _coverage_sig(
+            git_show(base, rel(operator_paths.test_cpp))
+        ) + _coverage_sig(git_show(base, rel(operator_paths.test_py)))
+        cov_cur = _coverage_sig(read(operator_paths.test_cpp)) + _coverage_sig(
+            read(operator_paths.test_py)
         )
-        cov_cur = _coverage_sig(read(P.test_cpp)) + _coverage_sig(read(P.test_py))
         same = cov_base == cov_cur
         out.append(
             Finding(
@@ -1258,7 +1330,7 @@ def check_verify(P: OpPaths, base):
     )
 
     # VER-3: public API/ABI unchanged (header + .hpp + binding signatures).
-    out.append(_api_abi(P, base, g))
+    out.append(_api_abi(operator_paths, base, g))
 
     # VER-6: bit-exactness — proved by the frozen tests passing on the refactored build. The
     # build+run is a local proof for refactor-scoped work; flagged here so the gate is explicit.
@@ -1268,13 +1340,14 @@ def check_verify(P: OpPaths, base):
             "verify",
             MANUAL,
             "Bit-exact: build the refactored tree and run the frozen Op%s tests (EXPECT_EQ goldens)"
-            % P.Op,
+            % operator_paths.Op,
             "run: build-rel/bin/cvcuda_test_system --gtest_filter='Op%s*' (must be green)"
-            % P.Op,
+            % operator_paths.Op,
             g,
             "With no build tree or GPU, gather device-code evidence first: "
             "python3 tools/device_code_proof.py %s --base %s. It is evidence for VER-6 on the "
-            "arch(es) it compiles, not a replacement for this test run." % (P.Op, base),
+            "arch(es) it compiles, not a replacement for this test run."
+            % (operator_paths.Op, base),
         )
     )
 
@@ -1285,15 +1358,15 @@ def check_verify(P: OpPaths, base):
             "verify",
             MANUAL,
             "Confirm the applied redundancy is resolved: re-run assess and check the finding is gone",
-            "run: python3 tools/refactor_op.py %s" % P.Op,
+            "run: python3 tools/refactor_op.py %s" % operator_paths.Op,
             g,
         )
     )
     return out
 
 
-def _api_abi(P, base, g):
-    header_paths = [rel(P.header), rel(P.hpp)]
+def _api_abi(operator_paths, base, g):
+    header_paths = [rel(operator_paths.header), rel(operator_paths.hpp)]
     header_diff = git("diff", base, "--", *header_paths)
     sig = []
     signature_rx = re.compile(r"CVCUDA_PUBLIC|operator\(\)|Submit\s*\(")
@@ -1322,7 +1395,7 @@ def _api_abi(P, base, g):
             "Inspect the public-header diff and prove that API and ABI are unchanged.",
         )
 
-    binding_path = rel(P.pybind)
+    binding_path = rel(operator_paths.pybind)
     binding_diff = git("diff", base, "--", binding_path)
     if not binding_diff.strip():
         return Finding(
@@ -1336,9 +1409,9 @@ def _api_abi(P, base, g):
         )
 
     baseline_source = git_show(base, binding_path)
-    candidate_source = read(P.pybind)
-    baseline_surface = binding_api_snapshot(baseline_source, P.Op)
-    candidate_surface = binding_api_snapshot(candidate_source, P.Op)
+    candidate_source = read(operator_paths.pybind)
+    baseline_surface = binding_api_snapshot(baseline_source, operator_paths.Op)
+    candidate_surface = binding_api_snapshot(candidate_source, operator_paths.Op)
     if baseline_surface is None or candidate_surface is None:
         return Finding(
             "VER-3",
@@ -1379,18 +1452,18 @@ def _api_abi(P, base, g):
 
 
 # ================================================================================== driver
-def run_assess(P, domains, curated, reader=read):
+def run_assess(operator_paths, domains, curated, reader=read):
     findings = []
     if "impl" in domains:
-        findings += check_impl(P, curated, reader)
+        findings += check_impl(operator_paths, curated, reader)
     if "api" in domains:
-        findings += check_api(P, curated, reader)
+        findings += check_api(operator_paths, curated, reader)
     if "xcut" in domains:
-        findings += check_xcut(P, curated, reader)
+        findings += check_xcut(operator_paths, curated, reader)
     return findings
 
 
-def _open_red_counts(P, curated, reader):
+def _open_red_counts(operator_paths, curated, reader):
     """RED-* id -> how many open (RECOMMENDATION/MANUAL) findings it has under `reader`.
 
     Counted rather than merely collected because an id can be *partially* resolved: RED-2 reports
@@ -1398,22 +1471,16 @@ def _open_red_counts(P, curated, reader):
     while still being the whole point of the change. Presence alone cannot express that.
     """
     counts = {}
-    for f in run_assess(P, DOMAINS, curated, reader):
+    for f in run_assess(operator_paths, DOMAINS, curated, reader):
         if f.status in (REC, MANUAL):
             counts[f.id] = counts.get(f.id, 0) + 1
     return counts
 
 
-def _open_red_ids(P, curated, reader):
-    """The set of RED-* ids with a non-PASS, non-N-A finding under `reader` — i.e. open
-    redundancy. Used to quantify before-vs-after when verifying an applied refactor."""
-    return set(_open_red_counts(P, curated, reader))
-
-
-def refactor_summary(P, base, curated):
+def refactor_summary(operator_paths, base, curated):
     """Deterministic impact summary for an applied refactor: LOC delta on the impl/binding
     files vs `base`, and which RED-* findings the change resolved (base -> working)."""
-    paths = [rel(p) for p in P.priv] + [rel(P.pybind)]
+    paths = [rel(p) for p in operator_paths.priv] + [rel(operator_paths.pybind)]
     numstat = git("diff", "--numstat", base, "--", *paths)
     ins = dels = 0
     for ln in numstat.splitlines():
@@ -1421,8 +1488,10 @@ def refactor_summary(P, base, curated):
         if len(cols) >= 2 and cols[0].isdigit() and cols[1].isdigit():
             ins += int(cols[0])
             dels += int(cols[1])
-    base_counts = _open_red_counts(P, curated, lambda p: git_show(base, rel(p)))
-    now_counts = _open_red_counts(P, curated, read)
+    base_counts = _open_red_counts(
+        operator_paths, curated, lambda p: git_show(base, rel(p))
+    )
+    now_counts = _open_red_counts(operator_paths, curated, read)
     base_open, now_open = set(base_counts), set(now_counts)
     return {
         "loc_insertions": ins,
@@ -1441,9 +1510,28 @@ def refactor_summary(P, base, curated):
     }
 
 
-def render_md(P, phase, findings, domains, summary=None):
-    icon = {PASS: "✅", GAP: "❌", NA: "➖", MANUAL: "🔍", REC: "💡"}
-    title = f"# refactor-op: {P.Op}  (op={P.op})  phase={phase}"
+def _refactor_verdict(phase, total_gap, total_man):
+    if phase == "verify":
+        if total_gap == 0 and total_man == 0:
+            verdict = "PARITY-OK"
+        elif total_gap:
+            verdict = "GATE-FAIL"
+        else:
+            verdict = "NEEDS-LOCAL-PROOF"
+        tail = (
+            "Gate passes when zero GAP and every MANUAL is resolved green "
+            "(bit-exact/redundancy proofs, plus any VER-3 header/binding inspection)."
+        )
+    else:
+        verdict = "ADVISORY"
+        tail = "Assess is advisory (RECOMMENDATION/MANUAL). Apply via the skill, then run --phase verify."
+    return verdict, tail
+
+
+def render_md(operator_paths, phase, findings, domains, summary=None):
+    title = (
+        f"# refactor-op: {operator_paths.Op}  (op={operator_paths.op})  phase={phase}"
+    )
     lines = [title, ""]
     counts = {}
     groups = domains if phase == "assess" else ["verify"]
@@ -1454,31 +1542,11 @@ def render_md(P, phase, findings, domains, summary=None):
         lines.append(f"## {grp}")
         for f in df:
             counts[f.status] = counts.get(f.status, 0) + 1
-            lines.append(
-                f"- {icon.get(f.status, '?')} **{f.status}** `{f.id}` — {f.summary}"
-            )
-            if f.evidence:
-                lines.append(f"    - evidence: {f.evidence}")
-            if f.status in (GAP, REC, MANUAL) and f.fix:
-                lines.append(f"    - fix: {f.fix}")
-            if f.guideline:
-                lines.append(f"    - ref: {f.guideline}")
+            lines.extend(render_finding(f, (GAP, REC, MANUAL)))
         lines.append("")
     total_gap = counts.get(GAP, 0)
     total_man = counts.get(MANUAL, 0)
-    if phase == "verify":
-        verdict = (
-            "PARITY-OK"
-            if total_gap == 0 and total_man == 0
-            else ("GATE-FAIL" if total_gap else "NEEDS-LOCAL-PROOF")
-        )
-        tail = (
-            "Gate passes when zero GAP and every MANUAL is resolved green "
-            "(bit-exact/redundancy proofs, plus any VER-3 header/binding inspection)."
-        )
-    else:
-        verdict = "ADVISORY"
-        tail = "Assess is advisory (RECOMMENDATION/MANUAL). Apply via the skill, then run --phase verify."
+    verdict, tail = _refactor_verdict(phase, total_gap, total_man)
     lines.append("## verdict")
     lines.append(
         f"**{verdict}** — " + ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))
@@ -1508,13 +1576,13 @@ def render_md(P, phase, findings, domains, summary=None):
     return "\n".join(lines)
 
 
-def render_json(P, phase, findings, domains, summary=None):
+def render_json(operator_paths, phase, findings, domains, summary=None):
     counts = {}
     for f in findings:
         counts[f.status] = counts.get(f.status, 0) + 1
     payload = {
-        "operator": P.Op,
-        "op": P.op,
+        "operator": operator_paths.Op,
+        "op": operator_paths.op,
         "phase": phase,
         "domains": list(domains) if phase == "assess" else ["verify"],
         "findings": [vars(f) for f in findings],
@@ -1751,6 +1819,104 @@ def run_all_operators(domains, curated, fmt):
     return render_all_md(rows, domains)
 
 
+def _corpus_analysis_report(args, curated, ap):
+    if args.variants:
+        classes = block_variants(args.variants, curated)
+        report = (
+            json.dumps(
+                {
+                    "block": args.variants,
+                    "variants": [
+                        {
+                            "lines": len(config["rep"].norm),
+                            "members": sorted(
+                                f"{rel(path)}:{basic_values.start}"
+                                for path, basic_values in config["members"]
+                            ),
+                        }
+                        for config in classes
+                    ],
+                },
+                indent=2,
+                sort_keys=True,
+            )
+            if args.format == "json"
+            else render_variants_md(args.variants, classes, curated["sim"])
+        )
+    else:
+        names = {
+            count.strip() for count in args.simulate_hoist.split(",") if count.strip()
+        }
+        if not names:
+            ap.error("--simulate-hoist needs at least one block name")
+        rows, split = simulate_hoist(names, curated)
+        report = (
+            json.dumps(
+                {
+                    "hoisted": sorted(names),
+                    "operators": rows,
+                    "multi_variant": split,
+                },
+                indent=2,
+                sort_keys=True,
+            )
+            if args.format == "json"
+            else render_hoist_md(names, rows, split)
+        )
+    return report
+
+
+def _run_corpus_analysis(args, ap):
+    # These scan the whole corpus, so a positional operator would read as scoping the run
+    # while silently doing nothing. Reject it rather than ignore it.
+    if args.operator:
+        ap.error(
+            "--variants/--simulate-hoist are whole-corpus; drop the operator argument"
+        )
+    if args.phase != "assess":
+        ap.error("--variants/--simulate-hoist support --phase assess only")
+    curated = load_curated()
+    if args.min_block_lines is not None:
+        if args.min_block_lines < 1:
+            ap.error(MIN_BLOCK_LINES_MUST_BE_TEXT)
+        curated["min_block_lines"] = args.min_block_lines
+    report = _corpus_analysis_report(args, curated, ap)
+    print(report)
+    if args.out:
+        Path(args.out).write_text(report + "\n", encoding="utf-8")
+    return 0
+
+
+def _run_all_operator_analysis(args, ap, domains):
+    if args.operator:
+        ap.error("--all-operators takes no operator argument")
+    if args.phase != "assess":
+        ap.error(
+            "--all-operators supports --phase assess only (verify needs one operator)"
+        )
+    curated = load_curated()
+    if args.min_block_lines is not None:
+        if args.min_block_lines < 1:
+            ap.error(MIN_BLOCK_LINES_MUST_BE_TEXT)
+        curated["min_block_lines"] = args.min_block_lines
+    report = run_all_operators(domains, curated, args.format)
+    print(report)
+    if args.out:
+        Path(args.out).write_text(report + "\n", encoding="utf-8")
+    return 0
+
+
+def _write_operator_refactor_report(args, operator_paths, findings, summary, domains):
+    report = (
+        render_md(operator_paths, args.phase, findings, domains, summary)
+        if args.format == "md"
+        else render_json(operator_paths, args.phase, findings, domains, summary)
+    )
+    print(report)
+    if args.out:
+        Path(args.out).write_text(report + "\n", encoding="utf-8")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(
         description="Deterministic per-operator refactoring/redundancy checker (CV-CUDA)."
@@ -1818,81 +1984,10 @@ def main(argv=None):
         )
 
     if args.variants or args.simulate_hoist:
-        # These scan the whole corpus, so a positional operator would read as scoping the run
-        # while silently doing nothing. Reject it rather than ignore it.
-        if args.operator:
-            ap.error(
-                "--variants/--simulate-hoist are whole-corpus; drop the operator argument"
-            )
-        if args.phase != "assess":
-            ap.error("--variants/--simulate-hoist support --phase assess only")
-        curated = load_curated()
-        if args.min_block_lines is not None:
-            if args.min_block_lines < 1:
-                ap.error("--min-block-lines must be >= 1")
-            curated["min_block_lines"] = args.min_block_lines
-        if args.variants:
-            classes = block_variants(args.variants, curated)
-            report = (
-                json.dumps(
-                    {
-                        "block": args.variants,
-                        "variants": [
-                            {
-                                "lines": len(c["rep"].norm),
-                                "members": sorted(
-                                    f"{rel(p)}:{b.start}" for p, b in c["members"]
-                                ),
-                            }
-                            for c in classes
-                        ],
-                    },
-                    indent=2,
-                    sort_keys=True,
-                )
-                if args.format == "json"
-                else render_variants_md(args.variants, classes, curated["sim"])
-            )
-        else:
-            names = {n.strip() for n in args.simulate_hoist.split(",") if n.strip()}
-            if not names:
-                ap.error("--simulate-hoist needs at least one block name")
-            rows, split = simulate_hoist(names, curated)
-            report = (
-                json.dumps(
-                    {
-                        "hoisted": sorted(names),
-                        "operators": rows,
-                        "multi_variant": split,
-                    },
-                    indent=2,
-                    sort_keys=True,
-                )
-                if args.format == "json"
-                else render_hoist_md(names, rows, split)
-            )
-        print(report)
-        if args.out:
-            Path(args.out).write_text(report + "\n", encoding="utf-8")
-        return 0
+        return _run_corpus_analysis(args, ap)
 
     if args.all_operators:
-        if args.operator:
-            ap.error("--all-operators takes no operator argument")
-        if args.phase != "assess":
-            ap.error(
-                "--all-operators supports --phase assess only (verify needs one operator)"
-            )
-        curated = load_curated()
-        if args.min_block_lines is not None:
-            if args.min_block_lines < 1:
-                ap.error("--min-block-lines must be >= 1")
-            curated["min_block_lines"] = args.min_block_lines
-        report = run_all_operators(domains, curated, args.format)
-        print(report)
-        if args.out:
-            Path(args.out).write_text(report + "\n", encoding="utf-8")
-        return 0
+        return _run_all_operator_analysis(args, ap, domains)
 
     if not args.operator:
         ap.error("an operator name is required (or use --all-operators)")
@@ -1914,7 +2009,7 @@ def main(argv=None):
     curated = load_curated()
     if args.min_block_lines is not None:
         if args.min_block_lines < 1:
-            ap.error("--min-block-lines must be >= 1")
+            ap.error(MIN_BLOCK_LINES_MUST_BE_TEXT)
         curated["min_block_lines"] = args.min_block_lines
     summary = None
     if args.phase == "verify":
@@ -1923,14 +2018,7 @@ def main(argv=None):
     else:
         findings = run_assess(P, domains, curated)
 
-    report = (
-        render_md(P, args.phase, findings, domains, summary)
-        if args.format == "md"
-        else render_json(P, args.phase, findings, domains, summary)
-    )
-    print(report)
-    if args.out:
-        Path(args.out).write_text(report + "\n", encoding="utf-8")
+    _write_operator_refactor_report(args, P, findings, summary, domains)
 
     return 1 if any(f.status == GAP for f in findings) else 0
 

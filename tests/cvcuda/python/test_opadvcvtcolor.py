@@ -49,19 +49,19 @@ _color_specs = [
 )
 def test_op_advcvtcolor(input, dtype, code):
 
-    input = cvcuda.Tensor(*input)
+    input_tensor = cvcuda.Tensor(*input)
     for spec in _color_specs:
-        out = cvcuda.advcvtcolor(input, code, spec)
-        assert out.layout == input.layout
-        assert out.shape == input.shape
-        assert out.dtype == input.dtype
+        out = cvcuda.advcvtcolor(input_tensor, code, spec)
+        assert out.layout == input_tensor.layout
+        assert out.shape == input_tensor.shape
+        assert out.dtype == input_tensor.dtype
 
-    out = cvcuda.Tensor(input.shape, dtype, input.layout)
+    out = cvcuda.Tensor(input_tensor.shape, dtype, input_tensor.layout)
     for spec in _color_specs:
-        out = cvcuda.advcvtcolor_into(out, input, code, spec)
-        assert out.layout == input.layout
-        assert out.shape == input.shape
-        assert out.dtype == input.dtype
+        out = cvcuda.advcvtcolor_into(out, input_tensor, code, spec)
+        assert out.layout == input_tensor.layout
+        assert out.shape == input_tensor.shape
+        assert out.dtype == input_tensor.dtype
 
 
 @pytest.mark.parametrize(
@@ -131,37 +131,37 @@ def test_op_advcvtcolor_extended_range_values(base_spec, extended_spec, expected
         ),
     ],
 )
-def test_op_advcvtcolor_FromNV(input, dtype, code):
+def test_op_advcvtcolor_from_nv(input, dtype, code):
 
     # scale input size to fit NV12/21 if conversion is from NV12/21 and set c to 1
     if input[2] == "HWC":
-        inputNV = (int((input[0][0] * 3) / 2), input[0][1], 1), input[1], input[2]
+        input_nv = (int((input[0][0] * 3) / 2), input[0][1], 1), input[1], input[2]
     elif input[2] == "NHWC":
-        inputNV = (
+        input_nv = (
             (input[0][0], int((input[0][1] * 3) / 2), input[0][2], 1),
             input[1],
             input[2],
         )
     elif input[2] == "CHW":
-        inputNV = (1, int((input[0][1] * 3) / 2), input[0][2]), input[1], input[2]
+        input_nv = (1, int((input[0][1] * 3) / 2), input[0][2]), input[1], input[2]
     else:
-        inputNV = (
+        input_nv = (
             (input[0][0], 1, int((input[0][2] * 3) / 2), input[0][3]),
             input[1],
             input[2],
         )
 
-    inputTensor = cvcuda.Tensor(*inputNV)
+    input_tensor = cvcuda.Tensor(*input_nv)
     for spec in _color_specs:
-        out = cvcuda.advcvtcolor(inputTensor, code, spec)
-        assert out.layout == inputTensor.layout
-        assert out.dtype == inputTensor.dtype
+        out = cvcuda.advcvtcolor(input_tensor, code, spec)
+        assert out.layout == input_tensor.layout
+        assert out.dtype == input_tensor.dtype
 
-    outTensor = cvcuda.Tensor(out.shape, dtype, out.layout)
+    out_tensor = cvcuda.Tensor(out.shape, dtype, out.layout)
     for spec in _color_specs:
-        cvcuda.advcvtcolor_into(outTensor, inputTensor, code, spec)
-        assert outTensor.layout == inputTensor.layout
-        assert outTensor.dtype == inputTensor.dtype
+        cvcuda.advcvtcolor_into(out_tensor, input_tensor, code, spec)
+        assert out_tensor.layout == input_tensor.layout
+        assert out_tensor.dtype == input_tensor.dtype
 
 
 @pytest.mark.parametrize(
@@ -196,19 +196,19 @@ def test_op_advcvtcolor_FromNV(input, dtype, code):
         (((3, 20, 28), np.uint8, "CHW"), np.uint8, cvcuda.ColorConversion.RGB2YUV_NV21),
     ],
 )
-def test_op_advcvtcolor_toNV(input, dtype, code):
+def test_op_advcvtcolor_to_nv(input, dtype, code):
 
-    inputTensor = cvcuda.Tensor(*input)
+    input_tensor = cvcuda.Tensor(*input)
     for spec in _color_specs:
-        out = cvcuda.advcvtcolor(inputTensor, code, spec)
-        assert out.layout == inputTensor.layout
-        assert out.dtype == inputTensor.dtype
+        out = cvcuda.advcvtcolor(input_tensor, code, spec)
+        assert out.layout == input_tensor.layout
+        assert out.dtype == input_tensor.dtype
 
-    outTensor = cvcuda.Tensor(out.shape, dtype, out.layout)
+    out_tensor = cvcuda.Tensor(out.shape, dtype, out.layout)
     for spec in _color_specs:
-        cvcuda.advcvtcolor_into(outTensor, inputTensor, code, spec)
-        assert outTensor.layout == inputTensor.layout
-        assert outTensor.dtype == inputTensor.dtype
+        cvcuda.advcvtcolor_into(out_tensor, input_tensor, code, spec)
+        assert out_tensor.layout == input_tensor.layout
+        assert out_tensor.dtype == input_tensor.dtype
 
 
 _valid_conversions: list[tuple[cvcuda.ColorConversion, int, bool]] = [
@@ -278,26 +278,15 @@ _supported_layouts = {"NHWC", "HWC", "NCHW", "CHW"}
 def _create_input(channels: int, is_from_nv: bool, layout: str):
     # Use even dimensions for NV12/21 compatibility
     height, width = 24, 32
+    storage_height = (height * 3) // 2 if is_from_nv else height
     if layout == "HWC":
-        if is_from_nv:
-            shape = ((height * 3) // 2, width, channels)
-        else:
-            shape = (height, width, channels)
+        shape = (storage_height, width, channels)
     elif layout == "NHWC":
-        if is_from_nv:
-            shape = (1, (height * 3) // 2, width, channels)
-        else:
-            shape = (1, height, width, channels)
+        shape = (1, storage_height, width, channels)
     elif layout == "CHW":
-        if is_from_nv:
-            shape = (channels, (height * 3) // 2, width)
-        else:
-            shape = (channels, height, width)
+        shape = (channels, storage_height, width)
     else:  # NCHW
-        if is_from_nv:
-            shape = (1, channels, (height * 3) // 2, width)
-        else:
-            shape = (1, channels, height, width)
+        shape = (1, channels, storage_height, width)
     return cvcuda.Tensor(shape, np.uint8, layout)
 
 

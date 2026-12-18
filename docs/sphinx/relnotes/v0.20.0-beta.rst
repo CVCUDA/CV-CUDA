@@ -1,0 +1,114 @@
+..
+  # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+  # SPDX-License-Identifier: Apache-2.0
+  #
+  # Licensed under the Apache License, Version 2.0 (the "License");
+  # you may not use this file except in compliance with the License.
+  # You may obtain a copy of the License at
+  #
+  # http://www.apache.org/licenses/LICENSE-2.0
+  #
+  # Unless required by applicable law or agreed to in writing, software
+  # distributed under the License is distributed on an "AS IS" BASIS,
+  # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  # See the License for the specific language governing permissions and
+  # limitations under the License.
+
+.. _v0.20.0-beta:
+
+v0.20.0-beta
+============
+
+
+Release Highlights
+------------------
+
+CV-CUDA v0.20.0-beta includes the following changes.
+
+* **Build**: Source builds now default to Clang for C and C++, including
+  NVCC's host compilation, and all published packages are built with Clang.
+  Explicit compiler selections remain supported, and NVCC remains the CUDA
+  compiler. Use a fresh build directory when switching compilers; see
+  :ref:`installation` for build configuration details.
+
+* **New Features and Enhancements**:
+
+  * ``ConvertTo`` supports tensor byte offsets beyond 2 GiB in interleaved and planar layouts.
+
+  * Optimized ``TvResize`` linear and cubic resizing across layouts, data types, and variable-shape batches.
+
+  * Added FP32 tensor destinations to ``TvResize`` / ``tvresize_into``, avoiding
+    a full-resolution input cast.
+
+  * Added six U8 BT.601 limited-range conversions between RGB/BGR/GRAY and
+    YCbCr to ``CvtColor``.
+
+  * ``CLAHE`` now supports U8 RGB images in packed and planar tensor layouts and
+    ``RGB8``/``RGB8p`` variable-shape batches. The default enhances quantized CIE
+    Lab lightness while preserving chroma; ``luma_only=False`` equalizes the
+    three channels independently on GPU. Existing grayscale results and C API
+    entry points remain supported. New ``SubmitEx`` entry points select the mode
+    in C; C++ adds overloads with a boolean mode argument. Histograms use 256 bins.
+
+  * Added ``Debayer`` for U8/U16 Bayer-to-RGB demosaicing.
+
+  * ``PillowResize`` supports Pillow 12.3.0 ``Image.resize`` modes and all six
+    filters, fractional source boxes, and ``reducing_gap`` for packed/planar
+    tensors and variable-shape images through new parameterized overloads.
+    U8 and single-band U16/S32/F32 arithmetic now matches the Pillow reference.
+    Python's default filter is CUBIC. Added two-band U8 formats.
+
+  * Added ``LUT`` (``cvcuda.lut`` and ``cvcuda.lut_into``) for U8 lookup-table
+    mapping with shared or channel-major tables, 1--4 channels, interleaved and
+    planar tensors and variable-shape image batches, and exact in-place support.
+
+  * ``CvtColor`` implements Pillow-compatible U8 ``RGBA2mRGBA``/``mRGBA2RGBA``
+    (with BGRA aliases) and new ``LA2mLA``/``mLA2LA`` alpha conversions. Tensor and
+    variable-shape image batches support interleaved and planar storage, including
+    planar LA. Alpha is preserved; conversion is lossy. Existing conversion codes
+    retain their values; ``NVCV_COLORCVT_MAX`` advances from 152 to 154.
+
+  * Added ``AlphaComposite`` for Pillow-compatible alpha compositing of a foreground
+    over a background, supporting U8 straight-alpha LA/RGBA/BGRA images with native
+    interleaved and planar layouts.
+
+  * Added ``Paste`` for image placement and color fills with optional Pillow-style
+    mask blending, including stored alpha, in packed and planar U8 images.
+
+  * Added ``Elastic`` (``cvcuda.elastic``), bit-exact with
+    ``torchvision.transforms.v2.functional.elastic`` on CUDA: nearest and
+    bilinear sampling, optional constant fill, U8/F16/F32 images with 1, 3 or 4
+    channels in interleaved and planar layouts, tensors and variable-shape
+    batches, and a shared or per-sample displacement field. A U8 fill outside
+    ``[0, 255]`` saturates, where torchvision wraps it. ``cvcuda.tv.elastic``
+    uses this operator.
+
+  * Added bfloat16 data types: ``NVCV_DATA_KIND_BFLOAT`` and ``NVCV_DATA_TYPE_BF16``
+    (and ``2BF16``/``3BF16``/``4BF16``) in C, ``nvcv::TYPE_BF16`` and variants in C++,
+    and ``cvcuda.Type.BF16`` and variants in Python. BF16 tensors interoperate through
+    DLPack only, because the CUDA array interface cannot describe bfloat16. Existing
+    operators' dtype support is unchanged.
+
+* **Bug Fixes**:
+
+  * Fixed ``Reformat`` tensor addressing beyond 2 GiB in interleaved and planar layouts.
+
+  * 64-bit limit fixes: ``TvResize``.
+
+  * Fixed misaligned accesses in ``GammaContrast`` for interleaved U8 tensors.
+
+  * Fixed misaligned accesses in ``Gaussian`` tensor filtering and accelerated aligned RGB8 tensors with 5x5 and 7x7 kernels.
+
+  * Fixed ``CvtColor`` var-shape conversion to planar YUV 4:2:0 (I420, IYUV,
+    YV12) for non-square images: chroma was misplaced and, for images taller
+    than they are wide, written out of bounds.
+
+  * Fixed ``AdjustSaturation`` integer outputs differing from torchvision by one level for some
+    factors; it now uses torchvision's fused multiply-add evaluation order.
+  * Fixed reshaped Python tensors losing ownership of externally wrapped memory when the
+    source tensor is deleted.
+
+* **Maintenance**:
+
+  * Consolidated ``HQResize``, ``GammaContrast``, ``AdjustContrast``, ``Normalize``,
+    ``RandomResizedCrop``, and ``Resize`` kernel definitions.

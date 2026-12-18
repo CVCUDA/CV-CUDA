@@ -71,17 +71,17 @@ RNG = np.random.default_rng(0)
     ],
 )
 def test_op_rotate(input_args, angle_deg, shift, interpolation):
-    input = cvcuda.Tensor(*input_args)
-    out = cvcuda.rotate(input, angle_deg, shift, interpolation)
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    input_tensor = cvcuda.Tensor(*input_args)
+    out = cvcuda.rotate(input_tensor, angle_deg, shift, interpolation)
+    assert out.layout == input_tensor.layout
+    assert out.shape == input_tensor.shape
+    assert out.dtype == input_tensor.dtype
 
     stream = cvcuda.Stream()
 
-    out = cvcuda.Tensor(input.shape, input.dtype, input.layout)
+    out = cvcuda.Tensor(input_tensor.shape, input_tensor.dtype, input_tensor.layout)
     tmp = cvcuda.rotate_into(
-        src=input,
+        src=input_tensor,
         dst=out,
         angle_deg=angle_deg,
         shift=shift,
@@ -89,9 +89,9 @@ def test_op_rotate(input_args, angle_deg, shift, interpolation):
         stream=stream,
     )
     assert tmp is out
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    assert out.layout == input_tensor.layout
+    assert out.shape == input_tensor.shape
+    assert out.dtype == input_tensor.dtype
 
 
 @pytest.mark.parametrize(
@@ -145,7 +145,7 @@ def test_op_rotatevarshape(
     interpolation,
 ):
 
-    input = util.create_image_batch(
+    input_batch = util.create_image_batch(
         nimages, format, max_size=max_size, max_random=max_pixel, rng=RNG
     )
 
@@ -158,21 +158,21 @@ def test_op_rotatevarshape(
     )
 
     out = cvcuda.rotate(
-        input,
+        input_batch,
         angle_deg,
         shift,
         interpolation,
     )
-    assert len(out) == len(input)
-    assert out.capacity == input.capacity
-    assert out.uniqueformat == input.uniqueformat
-    assert out.maxsize == input.maxsize
+    assert len(out) == len(input_batch)
+    assert out.capacity == input_batch.capacity
+    assert out.uniqueformat == input_batch.uniqueformat
+    assert out.maxsize == input_batch.maxsize
 
     stream = cvcuda.Stream()
 
-    out = util.clone_image_batch(input)
+    out = util.clone_image_batch(input_batch)
     tmp = cvcuda.rotate_into(
-        src=input,
+        src=input_batch,
         dst=out,
         angle_deg=angle_deg,
         shift=shift,
@@ -180,10 +180,10 @@ def test_op_rotatevarshape(
         stream=stream,
     )
     assert tmp is out
-    assert len(out) == len(input)
-    assert out.capacity == input.capacity
-    assert out.uniqueformat == input.uniqueformat
-    assert out.maxsize == input.maxsize
+    assert len(out) == len(input_batch)
+    assert out.capacity == input_batch.capacity
+    assert out.uniqueformat == input_batch.uniqueformat
+    assert out.maxsize == input_batch.maxsize
 
 
 def _rotate_params(dtype, layout, channels):

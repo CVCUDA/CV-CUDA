@@ -152,7 +152,7 @@ class _NativeImageBatchAlias:
             )
             == 0
         )
-        values = tuple(handle for handle in handles)
+        values = tuple(handles)
         for handle in handles:
             assert self._library.nvcvImageDecRef(handle, None) == 0
         return values

@@ -5,7 +5,9 @@
 
 from __future__ import annotations
 
+import ast
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -13,6 +15,25 @@ from pathlib import Path
 import pytest
 
 BENCH_DIR = Path(__file__).resolve().parent.parent
+
+
+def test_build_tree_stages_all_run_bench_internal_imports():
+    runner = ast.parse((BENCH_DIR / "run_bench.py").read_text())
+    required = {"__init__.py"}
+    for node in ast.walk(runner):
+        if not isinstance(node, ast.ImportFrom) or not node.module:
+            continue
+        if node.module == "_internal":
+            required.update(f"{alias.name}.py" for alias in node.names)
+        elif node.module.startswith("_internal."):
+            module = node.module.removeprefix("_internal.").split(".", 1)[0]
+            required.add(f"{module}.py")
+
+    cmake = (BENCH_DIR / "cpp" / "CMakeLists.txt").read_text()
+    match = re.search(r"set\(BENCH_INTERNAL_MODULES\b(.*?)\)", cmake, re.DOTALL)
+    assert match, "CMake build/install staging list for benchmark internals is missing"
+    staged = set(match.group(1).split())
+    assert required <= staged
 
 
 @pytest.mark.parametrize(

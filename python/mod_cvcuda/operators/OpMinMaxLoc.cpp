@@ -69,7 +69,6 @@ nvcv::DataType GetValDataType(nvcv::DataType inDataType)
     default:
         throw MinMaxLocError("Input data type not supported");
     }
-    return nvcv::DataType();
 }
 
 // Get default number of maximum locations given width and height (1% of total pixels or 1)
