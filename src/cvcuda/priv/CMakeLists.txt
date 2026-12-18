@@ -17,6 +17,11 @@
 set(CV_CUDA_PRIV_FILES IOperator.cpp)
 
 set(CV_CUDA_PRIV_OP_FILES
+    OpDebayer.cu
+    OpLUT.cu
+    OpAlphaComposite.cu
+    OpPaste.cu
+    OpElastic.cu
     ChannelCopy.cu
     OpMerge.cpp
     OpSplit.cpp
@@ -114,6 +119,7 @@ cvcuda_add_targeted_cuda_architectures_to_sources(
     SOURCES
         OpAdjustContrast.cu
         OpAdvCvtColor.cu
+        OpBrightnessContrast.cu
         OpChannelReorder.cu
         OpEraseRegion.cu
         OpHQResize2D.cu

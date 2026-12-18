@@ -36,6 +36,11 @@
 
 namespace cvcuda::priv {
 
+constexpr bool UsePlanarTensorFastSegments(int batch, int multiprocessorCount)
+{
+    return batch > 0 && (batch == 1 || multiprocessorCount >= 100);
+}
+
 // Persistent per-device cuRAND state for one submission path.  The generator must continue where
 // the previous call left off, so the buffer cannot be a per-call workspace: it is sized once from
 // the operator's maximum batch and lives as long as the operator.  It holds one curandState per
@@ -44,7 +49,7 @@ namespace cvcuda::priv {
 // pointers are untyped so <curand_kernel.h> stays inside the implementation translation unit.
 struct GaussianNoiseDeviceStates
 {
-    explicit GaussianNoiseDeviceStates(int maxBatchSize);
+    explicit GaussianNoiseDeviceStates(int maxBatchSize, int deviceId);
     ~GaussianNoiseDeviceStates();
 
     GaussianNoiseDeviceStates(const GaussianNoiseDeviceStates &)            = delete;
@@ -63,12 +68,14 @@ struct GaussianNoiseDeviceStates
         std::swap(states, nextStates);
     }
 
-    std::byte         *allocation   = nullptr;
-    std::byte         *states       = nullptr;
-    std::byte         *nextStates   = nullptr;
-    unsigned long long seed         = 0;
-    int                maxBatchSize = 0;
-    bool               setupDone    = false;
+    std::byte         *allocation          = nullptr;
+    std::byte         *states              = nullptr;
+    std::byte         *nextStates          = nullptr;
+    unsigned long long seed                = 0;
+    int                maxBatchSize        = 0;
+    int                multiprocessorCount = 0;
+    bool               setupDone           = false;
+    bool               graphCaptured       = false;
 };
 
 class GaussianNoise final : public IOperator

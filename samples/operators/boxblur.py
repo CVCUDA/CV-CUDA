@@ -59,7 +59,7 @@ def main() -> None:
             ]
         ]
     )
-    # docs_tag: end_boxblur_setup
+    # End of the boxblur setup sample.
 
     # docs_tag: begin_boxblur
     # Apply box (mean) blur to the specified rectangles.
@@ -69,7 +69,7 @@ def main() -> None:
     # Remove the batch dimension to get back an HWC tensor for writing.
     blurred_hwc: cvcuda.Tensor = blurred_nhwc.reshape(blurred_nhwc.shape[1:], "HWC")
     write_image(blurred_hwc, args.output)
-    # docs_tag: end_boxblur
+    # End of the boxblur sample.
     # docs_tag: end_main
 
 

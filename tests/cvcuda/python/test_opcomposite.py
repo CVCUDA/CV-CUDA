@@ -25,7 +25,7 @@ RNG = np.random.default_rng(0)
 
 
 @pytest.mark.parametrize(
-    "fg_args, bg_args, fgMask_args, outChannels",
+    "fg_args, bg_args, fg_mask_args, out_channels",
     [
         (
             ((5, 9, 9, 3), np.uint8, "NHWC"),
@@ -59,16 +59,16 @@ RNG = np.random.default_rng(0)
         ),
     ],
 )
-def test_op_composite(fg_args, bg_args, fgMask_args, outChannels):
+def test_op_composite(fg_args, bg_args, fg_mask_args, out_channels):
     foreground = cvcuda.Tensor(*fg_args)
     background = cvcuda.Tensor(*bg_args)
-    fgMask = cvcuda.Tensor(*fgMask_args)
+    fg_mask = cvcuda.Tensor(*fg_mask_args)
 
-    out = cvcuda.composite(foreground, background, fgMask, outChannels)
+    out = cvcuda.composite(foreground, background, fg_mask, out_channels)
     assert out.layout == foreground.layout
     channel_idx = str(out.layout).find("C")
     expected_shape = list(foreground.shape)
-    expected_shape[channel_idx] = outChannels
+    expected_shape[channel_idx] = out_channels
     assert out.shape == tuple(expected_shape)
     assert out.dtype == foreground.dtype
 
@@ -79,7 +79,7 @@ def test_op_composite(fg_args, bg_args, fgMask_args, outChannels):
         foreground=foreground,
         dst=out,
         background=background,
-        fgmask=fgMask,
+        fgmask=fg_mask,
         stream=stream,
     )
     assert tmp is out
@@ -89,7 +89,7 @@ def test_op_composite(fg_args, bg_args, fgMask_args, outChannels):
 
 
 @pytest.mark.parametrize(
-    "nimages, max_size, outChannels",
+    "nimages, max_size, out_channels",
     [
         (
             5,
@@ -103,33 +103,33 @@ def test_op_composite(fg_args, bg_args, fgMask_args, outChannels):
         ),
     ],
 )
-def test_op_compositevarshape(nimages, max_size, outChannels):
+def test_op_compositevarshape(nimages, max_size, out_channels):
     foreground = util.create_image_batch(
         nimages, cvcuda.Format.RGB8, max_size=max_size, max_random=255, rng=RNG
     )
 
     background = util.clone_image_batch(foreground)
-    fgMask = util.clone_image_batch(foreground, img_format=cvcuda.Format.U8)
+    fg_mask = util.clone_image_batch(foreground, img_format=cvcuda.Format.U8)
 
-    out = cvcuda.composite(foreground, background, fgMask, outChannels)
+    out = cvcuda.composite(foreground, background, fg_mask, out_channels)
     assert len(out) == len(foreground)
     assert out.capacity == foreground.capacity
-    if outChannels == 3:
+    if out_channels == 3:
         assert out.uniqueformat == cvcuda.Format.RGB8
-    if outChannels == 4:
+    if out_channels == 4:
         assert out.uniqueformat == cvcuda.Format.RGBA8
 
     stream = cvcuda.Stream()
 
-    if outChannels == 3:
+    if out_channels == 3:
         out = util.clone_image_batch(foreground)
-    if outChannels == 4:
+    if out_channels == 4:
         out = util.clone_image_batch(foreground, img_format=cvcuda.Format.RGBA8)
     tmp = cvcuda.composite_into(
         foreground=foreground,
         dst=out,
         background=background,
-        fgmask=fgMask,
+        fgmask=fg_mask,
         stream=stream,
     )
 
@@ -139,21 +139,21 @@ def test_op_compositevarshape(nimages, max_size, outChannels):
 
 
 @pytest.mark.parametrize(
-    "outChannels, expected_format",
+    "out_channels, expected_format",
     [
         (3, cvcuda.Format.RGB8p),
         (4, cvcuda.Format.RGBA8p),
     ],
 )
-def test_op_compositevarshape_planar(outChannels, expected_format):
+def test_op_compositevarshape_planar(out_channels, expected_format):
     foreground = util.create_image_batch(
         3, cvcuda.Format.RGB8p, max_size=(10, 20), max_random=255, rng=RNG
     )
 
     background = util.clone_image_batch(foreground)
-    fgMask = util.clone_image_batch(foreground, img_format=cvcuda.Format.U8)
+    foreground_mask = util.clone_image_batch(foreground, img_format=cvcuda.Format.U8)
 
-    out = cvcuda.composite(foreground, background, fgMask, outChannels)
+    out = cvcuda.composite(foreground, background, foreground_mask, out_channels)
     assert len(out) == len(foreground)
     assert out.capacity == foreground.capacity
     assert out.uniqueformat == expected_format
@@ -165,7 +165,7 @@ def test_op_compositevarshape_planar(outChannels, expected_format):
         foreground=foreground,
         dst=out,
         background=background,
-        fgmask=fgMask,
+        fgmask=foreground_mask,
         stream=stream,
     )
 
@@ -179,15 +179,15 @@ def test_op_compositevarshape_preserves_input_capacity():
     num_images = 2
     foreground = cvcuda.ImageBatchVarShape(capacity)
     background = cvcuda.ImageBatchVarShape(capacity)
-    fgMask = cvcuda.ImageBatchVarShape(capacity)
+    foreground_mask = cvcuda.ImageBatchVarShape(capacity)
 
     for i in range(num_images):
         size = (8 + i, 9 + i)
         foreground.pushback(cvcuda.Image(size, cvcuda.Format.RGB8))
         background.pushback(cvcuda.Image(size, cvcuda.Format.RGB8))
-        fgMask.pushback(cvcuda.Image(size, cvcuda.Format.U8))
+        foreground_mask.pushback(cvcuda.Image(size, cvcuda.Format.U8))
 
-    out = cvcuda.composite(foreground, background, fgMask)
+    out = cvcuda.composite(foreground, background, foreground_mask)
 
     assert len(out) == num_images
     assert out.capacity == capacity
@@ -206,8 +206,8 @@ def _composite(
     channel_idx = layout.find("C")
     mask_shape[channel_idx] = mask_channels
     background = cvcuda.Tensor(tuple(shape), src.dtype, layout)
-    fgMask = cvcuda.Tensor(tuple(mask_shape), src.dtype, layout)
-    return cvcuda.composite(src, background, fgMask, out_channels)
+    fg_mask = cvcuda.Tensor(tuple(mask_shape), src.dtype, layout)
+    return cvcuda.composite(src, background, fg_mask, out_channels)
 
 
 def _composite_varshape(

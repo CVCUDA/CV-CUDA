@@ -22,6 +22,7 @@
 #include "OpNormalize.hpp"
 
 #include "ElementStreamCommon.cuh"
+#include "SameShapeCommon.cuh"
 
 #include <cudaTypedefs.h>
 #include <cuda_runtime.h>
@@ -43,6 +44,8 @@
 #include <nvcv/util/CheckError.hpp>
 #include <nvcv/util/Math.hpp>
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
@@ -51,6 +54,7 @@
 
 namespace cuda        = nvcv::cuda;
 namespace elem_stream = cvcuda::priv::elem_stream;
+namespace same_shape  = cvcuda::priv::same_shape;
 namespace util        = nvcv::util;
 
 namespace {
@@ -129,6 +133,7 @@ struct VarShapeArgs
     const nvcv::ImageBatchVarShapeDataStridedCuda &out;
     int                                            channels;
     NormalizeParams                                p;
+    bool                                           byteVecAligned;
 };
 
 // The kernels index every wrap with int32_t offsets.
@@ -296,11 +301,9 @@ __device__ __forceinline__ void NormalizePlanarVec4(const SrcWrap &src, const Ds
 {
     using Vec4 = cuda::MakeType<T, 4>;
 
-    // Every NVCV row pitch is 4-byte aligned, but a user-wrapped buffer can pick one that is a
-    // multiple of 4 yet not the 16 a float4 access needs.
-    const bool vecAligned = sizeof(T) == 1
-                         || (reinterpret_cast<uintptr_t>(src.ptr(batch, channel, src_y, cx)) % sizeof(Vec4) == 0
-                             && reinterpret_cast<uintptr_t>(dst.ptr(batch, channel, src_y, cx)) % sizeof(Vec4) == 0);
+    // Wrapped storage need only satisfy scalar alignment, including byte planes with offset pointers.
+    const bool vecAligned = reinterpret_cast<uintptr_t>(src.ptr(batch, channel, src_y, cx)) % sizeof(Vec4) == 0
+                         && reinterpret_cast<uintptr_t>(dst.ptr(batch, channel, src_y, cx)) % sizeof(Vec4) == 0;
 
     const auto applyAt = [&](T raw, int x) -> T
     {
@@ -353,30 +356,50 @@ __device__ __forceinline__ void NormalizePlanarVec4(const SrcWrap &src, const Ds
 
 // base/scale are template wrapper types rather than a fixed Tensor4DWrap<float> so the same kernel
 // serves the parameter-tensor path and the by-value path; both only need ptr(n, c, y, x).
-template<typename T, typename BaseWrap, typename ScaleWrap>
-__global__ void normalizePlanarKernel(const cuda::Tensor4DWrap<T, int32_t> src, const BaseWrap base,
-                                      const ScaleWrap scale, cuda::Tensor4DWrap<T, int32_t> dst, int4 inout_size,
+template<typename T, typename out_T, typename SrcWrap, typename Second, typename Third, typename Fourth, typename Shape>
+__global__ void normalizePlanarKernel(const SrcWrap src, Second second, Third third, Fourth fourth, Shape inout_size,
                                       int4 base_size, int4 scale_size, float global_scale, float global_shift,
                                       float epsilon, bool is_stddev)
 {
-    const int src_x   = blockIdx.x * blockDim.x + threadIdx.x;
-    const int src_y   = blockIdx.y * blockDim.y + threadIdx.y;
-    const int nc      = blockIdx.z;
-    const int batch   = nc / inout_size.y;
-    const int channel = nc % inout_size.y;
+    const int src_x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int src_y = blockIdx.y * blockDim.y + threadIdx.y;
+    const int nc    = blockIdx.z;
 
-    if (src_x >= inout_size.w || src_y >= inout_size.z)
-        return;
+    int batch;
+    int channel;
+    if constexpr (std::is_same_v<Shape, int4>)
+    {
+        batch   = nc / inout_size.y;
+        channel = nc % inout_size.y;
+        if (src_x >= inout_size.w || src_y >= inout_size.z)
+            return;
+    }
+    else
+    {
+        batch   = nc / inout_size;
+        channel = nc % inout_size;
+        if (src_x >= second.width(batch, channel) || src_y >= second.height(batch, channel))
+            return;
+    }
 
     const int4 b = PlanarBroadcastIndex(base_size, batch, channel, src_y, src_x);
     const int4 s = PlanarBroadcastIndex(scale_size, batch, channel, src_y, src_x);
 
-    *dst.ptr(batch, channel, src_y, src_x)
-        = ApplyPlanarNormalize<T>(*src.ptr(batch, channel, src_y, src_x), *base.ptr(b.x, b.y, b.z, b.w),
-                                  *scale.ptr(s.x, s.y, s.z, s.w), global_scale, global_shift, is_stddev, epsilon);
+    if constexpr (std::is_same_v<Shape, int4>)
+    {
+        *fourth.ptr(batch, channel, src_y, src_x) = ApplyPlanarNormalize<out_T>(
+            *src.ptr(batch, channel, src_y, src_x), *second.ptr(b.x, b.y, b.z, b.w), *third.ptr(s.x, s.y, s.z, s.w),
+            global_scale, global_shift, is_stddev, epsilon);
+    }
+    else
+    {
+        *second.ptr(batch, channel, src_y, src_x) = ApplyPlanarNormalize<out_T>(
+            *src.ptr(batch, channel, src_y, src_x), *third.ptr(b.x, b.y, b.z, b.w), *fourth.ptr(s.x, s.y, s.z, s.w),
+            global_scale, global_shift, is_stddev, epsilon);
+    }
 }
 
-// Requires Vec4-aligned rows/planes/samples and base pointers, caller-guarded for F16.
+// Requires Vec4-aligned rows/planes/samples and base pointers, guarded by LaunchPlanar.
 template<int NGROUP, typename T, typename BaseWrap, typename ScaleWrap>
 __global__ void normalizePlanarVec4Kernel(const cuda::Tensor4DWrap<T, int32_t> src, const BaseWrap base,
                                           const ScaleWrap scale, cuda::Tensor4DWrap<T, int32_t> dst, int4 inout_size,
@@ -553,9 +576,8 @@ void LaunchPlanar(const cuda::Tensor4DWrap<T, int32_t> &srcWrap, const cuda::Ten
         const bool aligned = inAccess.rowStride() % kAlign == 0 && inAccess.chStride() % kAlign == 0
                           && inAccess.sampleStride() % kAlign == 0 && outAccess.rowStride() % kAlign == 0
                           && outAccess.chStride() % kAlign == 0 && outAccess.sampleStride() % kAlign == 0
-                          && (!kIsF16
-                              || (reinterpret_cast<uintptr_t>(inAccess.sampleData(0)) % kAlign == 0
-                                  && reinterpret_cast<uintptr_t>(outAccess.sampleData(0)) % kAlign == 0));
+                          && reinterpret_cast<uintptr_t>(inAccess.sampleData(0)) % kAlign == 0
+                          && reinterpret_cast<uintptr_t>(outAccess.sampleData(0)) % kAlign == 0;
         bool useVec4 = aligned;
         if constexpr (kIsF16)
         {
@@ -582,8 +604,9 @@ void LaunchPlanar(const cuda::Tensor4DWrap<T, int32_t> &srcWrap, const cuda::Ten
     }
 
     dim3 grid = NormGrid(inout_size.w, inout_size.z, planes, block);
-    normalizePlanarKernel<T><<<grid, block, 0, p.stream>>>(srcWrap, baseWrap, scaleWrap, dstWrap, inout_size, base_size,
-                                                           scale_size, p.globalScale, p.shift, p.epsilon, p.isStdDev);
+    normalizePlanarKernel<T, T><<<grid, block, 0, p.stream>>>(srcWrap, baseWrap, scaleWrap, dstWrap, inout_size,
+                                                              base_size, scale_size, p.globalScale, p.shift, p.epsilon,
+                                                              p.isStdDev);
     NVCV_CHECK_THROW(cudaGetLastError());
 }
 
@@ -602,10 +625,10 @@ void normalizePlanar(const TensorArgs &a)
 // Tensor path: interleaved (NHWC / HWC) kernels.
 // ---------------------------------------------------------------------------------------------------
 
-template<typename input_type, typename base_type, typename scale_type>
+template<bool IsStdDev, typename input_type, typename base_type, typename scale_type>
 __global__ void normalizeKernel(const input_type src, const base_type base, const scale_type scale, input_type dst,
                                 int2 inout_size, int3 base_size, int3 scale_size, float global_scale,
-                                float global_shift)
+                                float global_shift, float epsilon)
 {
     const int src_x     = blockIdx.x * blockDim.x + threadIdx.x;
     const int src_y     = blockIdx.y * blockDim.y + threadIdx.y;
@@ -623,41 +646,22 @@ __global__ void normalizeKernel(const input_type src, const base_type base, cons
     const int scale_batch_idx = scale_size.z == 1 ? 0 : batch_idx;
 
     using input_value_type = typename input_type::ValueType;
+    if constexpr (IsStdDev)
+    {
+        using scale_value_type = typename scale_type::ValueType;
+        scale_value_type mul   = InvStdDevMul(*scale.ptr(scale_batch_idx, scale_y, scale_x), epsilon);
 
-    *dst.ptr(batch_idx, src_y, src_x) = cuda::SaturateCast<input_value_type>(
-        (*src.ptr(batch_idx, src_y, src_x) - *base.ptr(base_batch_idx, base_y, base_x))
-            * (*scale.ptr(scale_batch_idx, scale_y, scale_x)) * global_scale
-        + global_shift);
-}
-
-template<typename input_type, typename base_type, typename scale_type>
-__global__ void normalizeInvStdDevKernel(const input_type src, const base_type base, const scale_type scale,
-                                         input_type dst, int2 inout_size, int3 base_size, int3 scale_size,
-                                         float global_scale, float global_shift, float epsilon)
-{
-    const int src_x     = blockIdx.x * blockDim.x + threadIdx.x;
-    const int src_y     = blockIdx.y * blockDim.y + threadIdx.y;
-    const int batch_idx = blockIdx.z;
-
-    if (src_x >= inout_size.x || src_y >= inout_size.y)
-        return;
-
-    const int base_x         = base_size.x == 1 ? 0 : src_x;
-    const int base_y         = base_size.y == 1 ? 0 : src_y;
-    const int base_batch_idx = base_size.z == 1 ? 0 : batch_idx;
-
-    const int scale_x         = scale_size.x == 1 ? 0 : src_x;
-    const int scale_y         = scale_size.y == 1 ? 0 : src_y;
-    const int scale_batch_idx = scale_size.z == 1 ? 0 : batch_idx;
-
-    using input_value_type = typename input_type::ValueType;
-    using scale_value_type = typename scale_type::ValueType;
-
-    scale_value_type mul = InvStdDevMul(*scale.ptr(scale_batch_idx, scale_y, scale_x), epsilon);
-
-    *dst.ptr(batch_idx, src_y, src_x) = cuda::SaturateCast<input_value_type>(
-        (*src.ptr(batch_idx, src_y, src_x) - *base.ptr(base_batch_idx, base_y, base_x)) * mul * global_scale
-        + global_shift);
+        *dst.ptr(batch_idx, src_y, src_x) = cuda::SaturateCast<input_value_type>(
+            (*src.ptr(batch_idx, src_y, src_x) - *base.ptr(base_batch_idx, base_y, base_x)) * mul * global_scale
+            + global_shift);
+    }
+    else
+    {
+        *dst.ptr(batch_idx, src_y, src_x) = cuda::SaturateCast<input_value_type>(
+            (*src.ptr(batch_idx, src_y, src_x) - *base.ptr(base_batch_idx, base_y, base_x))
+                * (*scale.ptr(scale_batch_idx, scale_y, scale_x)) * global_scale
+            + global_shift);
+    }
 }
 
 // The scalar kernel recomputes 1 / sqrt(scale^2 + eps) per pixel; for multi-channel interleaved input
@@ -872,15 +876,14 @@ void LaunchInterleaved(WrapInput srcWrap, WrapOutput dstWrap, BaseWrap baseWrap,
         }
 
         dim3 grid = NormGrid(input_shape.W, input_shape.H, input_shape.N, block);
-        normalizeInvStdDevKernel<<<grid, block, 0, p.stream>>>(srcWrap, baseWrap, scaleWrap, dstWrap, inout_size,
-                                                               base_size, scale_size, p.globalScale, p.shift,
-                                                               p.epsilon);
+        normalizeKernel<true><<<grid, block, 0, p.stream>>>(srcWrap, baseWrap, scaleWrap, dstWrap, inout_size,
+                                                            base_size, scale_size, p.globalScale, p.shift, p.epsilon);
     }
     else
     {
         dim3 grid = NormGrid(input_shape.W, input_shape.H, input_shape.N, block);
-        normalizeKernel<<<grid, block, 0, p.stream>>>(srcWrap, baseWrap, scaleWrap, dstWrap, inout_size, base_size,
-                                                      scale_size, p.globalScale, p.shift);
+        normalizeKernel<false><<<grid, block, 0, p.stream>>>(srcWrap, baseWrap, scaleWrap, dstWrap, inout_size,
+                                                             base_size, scale_size, p.globalScale, p.shift, 0.f);
     }
     NVCV_CHECK_THROW(cudaGetLastError());
 }
@@ -1200,10 +1203,165 @@ struct PlanarConstParamWrap
     }
 };
 
+#if CUDART_VERSION >= 12090
+
+constexpr uint32_t kNormalizeFlatThreads = 1024;
+constexpr uint32_t kNormalizeFlatTile    = kNormalizeFlatThreads * 8;
+
+struct NormalizeFlatVec8
+{
+    float lane[8];
+};
+
+__device__ __forceinline__ NormalizeFlatVec8 LoadNormalizeFlatVec8(const float *source)
+{
+    NormalizeFlatVec8 value;
+// GB300 also runs the default SM100 cubin, so both code objects need the vector PTX.
+#    if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 1030)
+    asm volatile("ld.global.L2::evict_first.v8.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+                 : "=f"(value.lane[0]), "=f"(value.lane[1]), "=f"(value.lane[2]), "=f"(value.lane[3]),
+                   "=f"(value.lane[4]), "=f"(value.lane[5]), "=f"(value.lane[6]), "=f"(value.lane[7])
+                 : "l"(source)
+                 : "memory");
+#    else
+#        pragma unroll
+    for (int lane = 0; lane < 8; ++lane) value.lane[lane] = source[lane];
+#    endif
+    return value;
+}
+
+__device__ __forceinline__ void StoreNormalizeFlatVec8(float *destination, const NormalizeFlatVec8 &value, bool retain)
+{
+#    if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 1030)
+    if (retain)
+    {
+        asm volatile("st.global.L2::evict_last.v8.f32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8};" ::"l"(destination),
+                     "f"(value.lane[0]), "f"(value.lane[1]), "f"(value.lane[2]), "f"(value.lane[3]), "f"(value.lane[4]),
+                     "f"(value.lane[5]), "f"(value.lane[6]), "f"(value.lane[7])
+                     : "memory");
+    }
+    else
+    {
+        asm volatile("st.global.v8.f32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8};" ::"l"(destination), "f"(value.lane[0]),
+                     "f"(value.lane[1]), "f"(value.lane[2]), "f"(value.lane[3]), "f"(value.lane[4]), "f"(value.lane[5]),
+                     "f"(value.lane[6]), "f"(value.lane[7])
+                     : "memory");
+    }
+#    else
+    (void)retain;
+#        pragma unroll
+    for (int lane = 0; lane < 8; ++lane) destination[lane] = value.lane[lane];
+#    endif
+}
+
+__global__ void __launch_bounds__(kNormalizeFlatThreads)
+    normalizePlanarFlatF32Kernel(const float *__restrict__ source, float *__restrict__ destination, uint32_t total,
+                                 uint32_t spatial, uint32_t multiplier, uint32_t shift, float4 base, float4 scale,
+                                 float globalScale, float globalShift, uint32_t retainStart)
+{
+    const uint32_t tileBase = blockIdx.x * kNormalizeFlatTile;
+#    if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 1030)
+    if (threadIdx.x == 0 && uint64_t{total} * sizeof(float) <= uint64_t{192} * 1024 * 1024)
+    {
+        const uint64_t future = uint64_t{tileBase} + (uint64_t{1} << 21);
+        if (future < total)
+        {
+            const uint32_t available = total - static_cast<uint32_t>(future);
+            const uint32_t count     = available < kNormalizeFlatTile ? available : kNormalizeFlatTile;
+            uint64_t       policy;
+            asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+            asm volatile("cp.async.bulk.prefetch.L2.global.L2::cache_hint [%0], %1, %2;" ::"l"(source + future),
+                         "r"(count * uint32_t{sizeof(float)}), "l"(policy)
+                         : "memory");
+        }
+    }
+#    endif
+    const uint32_t index = tileBase + threadIdx.x * 8;
+    if (index >= total)
+        return;
+
+    // With M=ceil(2^(32+shift)/spatial), index*M/2^(32+shift) overestimates index/spatial by less
+    // than index/2^(32+shift) < 1. The quotient is exact or one too high; correct that latter case.
+    uint32_t plane = __umulhi(index, multiplier) >> shift;
+    plane -= plane * spatial > index;
+    const uint32_t    channel    = plane % 3;
+    const float       baseValue  = channel == 0 ? base.x : channel == 1 ? base.y : base.z;
+    const float       scaleValue = channel == 0 ? scale.x : channel == 1 ? scale.y : scale.z;
+    // Eight-aligned plane lengths keep the final vector inside its channel without per-lane checks.
+    NormalizeFlatVec8 value = LoadNormalizeFlatVec8(source + index);
+#    pragma unroll
+    for (int lane = 0; lane < 8; ++lane)
+        value.lane[lane] = ApplyNormalize<float>(value.lane[lane], baseValue, scaleValue, globalScale, globalShift);
+    StoreNormalizeFlatVec8(destination + index, value, index >= retainStart);
+}
+
+#endif
+
+inline bool TryNormalizeFlatPlanarF32(const ScalarArgs &a)
+{
+#if CUDART_VERSION >= 12090
+    constexpr int64_t kElementBytes = sizeof(float);
+    const auto       &in            = a.inAccess;
+    const auto       &out           = a.outAccess;
+    if (a.p.isStdDev || a.p.globalScale != 1.f || a.p.shift != 0.f || a.in.layout() != nvcv::TENSOR_NCHW
+        || in.numChannels() != 3 || in.numCols() <= 0 || in.numRows() <= 0 || in.numSamples() <= 0)
+        return false;
+
+    const int64_t spatial = static_cast<int64_t>(in.numRows()) * in.numCols();
+    const int64_t planes  = static_cast<int64_t>(in.numSamples()) * 3;
+    if (spatial < 256 || spatial % 8 != 0 || spatial > (INT32_MAX / kElementBytes) / planes)
+        return false;
+    const int64_t total = spatial * planes;
+    if (total < int64_t{1280} * kNormalizeFlatTile)
+        return false;
+
+    const auto dense = [spatial](const Access &access)
+    {
+        return access.colStride() == kElementBytes
+            && access.rowStride() == static_cast<int64_t>(access.numCols()) * kElementBytes
+            && access.chStride() == spatial * kElementBytes
+            && (access.numSamples() == 1 || access.sampleStride() == spatial * 3 * kElementBytes);
+    };
+    if (!dense(in) || !dense(out))
+        return false;
+    const auto source      = reinterpret_cast<uintptr_t>(a.in.basePtr());
+    const auto destination = reinterpret_cast<uintptr_t>(a.out.basePtr());
+    const auto bytes       = static_cast<uintptr_t>(total) * sizeof(float);
+    if (((source | destination) & 31) != 0
+        || (source <= destination ? destination - source < bytes : source - destination < bytes)
+        || elem_stream::DeviceComputeCapability() != 103)
+        return false;
+
+    uint32_t shift = 0;
+    while ((uint64_t{1} << (shift + 1)) < static_cast<uint64_t>(spatial)) ++shift;
+    const uint64_t numerator   = uint64_t{1} << (32 + shift);
+    const uint32_t multiplier  = static_cast<uint32_t>((numerator + spatial - 1) / spatial);
+    const uint32_t retainStart = total > (16u << 20) ? static_cast<uint32_t>(total) - (16u << 20) : 0;
+    const float4   base        = a.baseCount == 1 ? float4{a.base.x, a.base.x, a.base.x, a.base.x} : a.base;
+    const float4   scale       = a.scaleCount == 1 ? float4{a.scale.x, a.scale.x, a.scale.x, a.scale.x} : a.scale;
+    normalizePlanarFlatF32Kernel<<<static_cast<uint32_t>((total + kNormalizeFlatTile - 1) / kNormalizeFlatTile),
+                                   kNormalizeFlatThreads, 0, a.p.stream>>>(
+        reinterpret_cast<const float *>(a.in.basePtr()), reinterpret_cast<float *>(a.out.basePtr()),
+        static_cast<uint32_t>(total), static_cast<uint32_t>(spatial), multiplier, shift, base, scale, a.p.globalScale,
+        a.p.shift, retainStart);
+    NVCV_CHECK_THROW(cudaGetLastError());
+    return true;
+#else
+    (void)a;
+    return false;
+#endif
+}
+
 template<typename input_type>
 void normalizeScalarPlanar(const ScalarArgs &a)
 {
     RequireStridesFitInt32({&a.inAccess, &a.outAccess}, "Input or output");
+
+    if constexpr (std::is_same_v<input_type, float>)
+    {
+        if (TryNormalizeFlatPlanarF32(a))
+            return;
+    }
 
     auto srcWrap = cuda::CreateTensorWrapNCHW<input_type, int32_t>(a.in);
     auto dstWrap = cuda::CreateTensorWrapNCHW<input_type, int32_t>(a.out);
@@ -1223,9 +1381,10 @@ void normalizeScalarPlanar(const ScalarArgs &a)
 // ImageBatchVarShape path.
 // ---------------------------------------------------------------------------------------------------
 
-template<typename T, typename out_T, typename base_type, typename scale_type>
+template<bool IsStdDev, typename T, typename out_T, typename base_type, typename scale_type>
 __global__ void normKernel(const cuda::ImageBatchVarShapeWrap<const T> src, cuda::ImageBatchVarShapeWrap<out_T> dst,
-                           const scale_type *scale, const base_type *base, float global_scale, float global_shift)
+                           const scale_type *scale, const base_type *base, float global_scale, float global_shift,
+                           float epsilon)
 {
     const int dst_x     = blockIdx.x * blockDim.x + threadIdx.x;
     const int dst_y     = blockIdx.y * blockDim.y + threadIdx.y;
@@ -1233,29 +1392,24 @@ __global__ void normKernel(const cuda::ImageBatchVarShapeWrap<const T> src, cuda
     if (dst_x >= dst.width(batch_idx) || dst_y >= dst.height(batch_idx))
         return;
 
-    T out                             = *src.ptr(batch_idx, dst_y, dst_x);
-    *dst.ptr(batch_idx, dst_y, dst_x) = cuda::SaturateCast<out_T>((out - *base) * *scale * global_scale + global_shift);
+    if constexpr (IsStdDev)
+    {
+        scale_type mul = InvStdDevMul(*scale, epsilon);
+
+        T out = *src.ptr(batch_idx, dst_y, dst_x);
+        *dst.ptr(batch_idx, dst_y, dst_x)
+            = cuda::SaturateCast<out_T>((out - *base) * mul * global_scale + global_shift);
+    }
+    else
+    {
+        T out = *src.ptr(batch_idx, dst_y, dst_x);
+        *dst.ptr(batch_idx, dst_y, dst_x)
+            = cuda::SaturateCast<out_T>((out - *base) * *scale * global_scale + global_shift);
+    }
 }
 
-template<typename T, typename out_T, typename base_type, typename scale_type>
-__global__ void normInvStdDevKernel(const cuda::ImageBatchVarShapeWrap<const T> src,
-                                    cuda::ImageBatchVarShapeWrap<out_T> dst, const scale_type *scale,
-                                    const base_type *base, float global_scale, float global_shift, float epsilon)
-{
-    const int dst_x     = blockIdx.x * blockDim.x + threadIdx.x;
-    const int dst_y     = blockIdx.y * blockDim.y + threadIdx.y;
-    const int batch_idx = blockIdx.z;
-    if (dst_x >= dst.width(batch_idx) || dst_y >= dst.height(batch_idx))
-        return;
-
-    scale_type mul = InvStdDevMul(*scale, epsilon);
-
-    T out                             = *src.ptr(batch_idx, dst_y, dst_x);
-    *dst.ptr(batch_idx, dst_y, dst_x) = cuda::SaturateCast<out_T>((out - *base) * mul * global_scale + global_shift);
-}
-
-// Relies on NVCV's image row-pitch alignment (>= sizeof(Vec4)).
-template<int NGROUP, typename T, typename out_T, typename base_type, typename scale_type>
+// Wrapped images may provide only scalar-aligned rows; retain the vector body through guarded lane accesses.
+template<int NGROUP, typename T, typename out_T, typename base_type, typename scale_type, bool Aligned = false>
 __global__ void normInvStdDevVec4Kernel(const cuda::ImageBatchVarShapeWrap<const T> src,
                                         cuda::ImageBatchVarShapeWrap<out_T> dst, const scale_type *scale,
                                         const base_type *base, float global_scale, float global_shift, float epsilon)
@@ -1290,7 +1444,15 @@ __global__ void normInvStdDevVec4Kernel(const cuda::ImageBatchVarShapeWrap<const
         cx[i]   = (g0 + i * blockDim.x) * 4;
         full[i] = cx[i] + 4 <= width;
         if (full[i])
-            in4[i] = *reinterpret_cast<const Vec4 *>(src.ptr(batch_idx, dst_y, cx[i]));
+        {
+            const auto *pointer = reinterpret_cast<const Vec4 *>(src.ptr(batch_idx, dst_y, cx[i]));
+            if constexpr (Aligned)
+                in4[i] = *pointer;
+            else
+                in4[i] = reinterpret_cast<uintptr_t>(pointer) % alignof(Vec4) == 0
+                           ? *pointer
+                           : same_shape::LoadUnalignedPixel(pointer);
+        }
     }
 
 #pragma unroll
@@ -1299,11 +1461,17 @@ __global__ void normInvStdDevVec4Kernel(const cuda::ImageBatchVarShapeWrap<const
         if (full[i])
         {
             Vec4 out4;
-            out4.x                                                      = apply(in4[i].x);
-            out4.y                                                      = apply(in4[i].y);
-            out4.z                                                      = apply(in4[i].z);
-            out4.w                                                      = apply(in4[i].w);
-            *reinterpret_cast<Vec4 *>(dst.ptr(batch_idx, dst_y, cx[i])) = out4;
+            out4.x        = apply(in4[i].x);
+            out4.y        = apply(in4[i].y);
+            out4.z        = apply(in4[i].z);
+            out4.w        = apply(in4[i].w);
+            auto *pointer = reinterpret_cast<Vec4 *>(dst.ptr(batch_idx, dst_y, cx[i]));
+            if constexpr (Aligned)
+                *pointer = out4;
+            else if (reinterpret_cast<uintptr_t>(pointer) % alignof(Vec4) == 0)
+                *pointer = out4;
+            else
+                same_shape::StoreUnalignedPixel(pointer, out4);
         }
         else if (cx[i] < width)
         {
@@ -1344,29 +1512,6 @@ __global__ void normInvStdDevHoistKernel(const cuda::ImageBatchVarShapeWrap<cons
 }
 
 template<typename T, typename out_T>
-__global__ void normPlanarKernel(const cuda::ImageBatchVarShapeWrap<const T> src,
-                                 cuda::ImageBatchVarShapeWrap<out_T> dst, const cuda::Tensor4DWrap<float, int32_t> base,
-                                 const cuda::Tensor4DWrap<float, int32_t> scale, int num_channels, int4 base_size,
-                                 int4 scale_size, float global_scale, float global_shift, float epsilon, bool is_stddev)
-{
-    const int dst_x     = blockIdx.x * blockDim.x + threadIdx.x;
-    const int dst_y     = blockIdx.y * blockDim.y + threadIdx.y;
-    const int nc        = blockIdx.z;
-    const int batch_idx = nc / num_channels;
-    const int channel   = nc % num_channels;
-
-    if (dst_x >= dst.width(batch_idx, channel) || dst_y >= dst.height(batch_idx, channel))
-        return;
-
-    const int4 b = PlanarBroadcastIndex(base_size, batch_idx, channel, dst_y, dst_x);
-    const int4 s = PlanarBroadcastIndex(scale_size, batch_idx, channel, dst_y, dst_x);
-
-    *dst.ptr(batch_idx, channel, dst_y, dst_x)
-        = ApplyPlanarNormalize<out_T>(*src.ptr(batch_idx, channel, dst_y, dst_x), *base.ptr(b.x, b.y, b.z, b.w),
-                                      *scale.ptr(s.x, s.y, s.z, s.w), global_scale, global_shift, is_stddev, epsilon);
-}
-
-template<typename T, typename out_T>
 __global__ void normPlanarVec4Kernel(const cuda::ImageBatchVarShapeWrap<const T> src,
                                      cuda::ImageBatchVarShapeWrap<out_T>         dst,
                                      const cuda::Tensor4DWrap<float, int32_t>    base,
@@ -1388,6 +1533,47 @@ __global__ void normPlanarVec4Kernel(const cuda::ImageBatchVarShapeWrap<const T>
                            global_scale, global_shift, is_stddev, epsilon);
 }
 
+template<bool Aligned, int NGROUP, typename T, typename out_T>
+__device__ __forceinline__ void NormalizePlanarByteRow(const T *rowSrc, out_T *rowDst, int width, int g0, float baseV,
+                                                       float mul, float global_scale, float global_shift)
+{
+#pragma unroll
+    for (int i = 0; i < NGROUP; ++i)
+    {
+        const int cx = (g0 + i * blockDim.x) * 4;
+        if (cx + 4 <= width)
+        {
+            const auto *source = reinterpret_cast<const uchar4 *>(rowSrc + cx);
+            uchar4      in4;
+            if constexpr (Aligned)
+                in4 = *source;
+            else
+                in4 = reinterpret_cast<uintptr_t>(source) % alignof(uchar4) == 0
+                        ? *source
+                        : same_shape::LoadUnalignedPixel(source);
+            uchar4 out4;
+            out4.x            = ApplyNormalize<out_T>(in4.x, baseV, mul, global_scale, global_shift);
+            out4.y            = ApplyNormalize<out_T>(in4.y, baseV, mul, global_scale, global_shift);
+            out4.z            = ApplyNormalize<out_T>(in4.z, baseV, mul, global_scale, global_shift);
+            out4.w            = ApplyNormalize<out_T>(in4.w, baseV, mul, global_scale, global_shift);
+            auto *destination = reinterpret_cast<uchar4 *>(rowDst + cx);
+            if constexpr (Aligned)
+                *destination = out4;
+            else if (reinterpret_cast<uintptr_t>(destination) % alignof(uchar4) == 0)
+                *destination = out4;
+            else
+                same_shape::StoreUnalignedPixel(destination, out4);
+        }
+        else if (cx < width)
+        {
+            for (int x = cx; x < width; ++x)
+            {
+                rowDst[x] = ApplyNormalize<out_T>(rowSrc[x], baseV, mul, global_scale, global_shift);
+            }
+        }
+    }
+}
+
 // normPlanarVec4Kernel moves only 4 bytes per thread, so its per-thread cost -- above all the
 // ImageBatchVarShapeWrap::ptr metadata lookup -- is amortized over 3x less data than the interleaved
 // path, leaving it co-limited by compute (~76% memory and ~76% compute SOL). Resolving base/scale and
@@ -1395,13 +1581,17 @@ __global__ void normPlanarVec4Kernel(const cuda::ImageBatchVarShapeWrap<const T>
 //
 // Preserved from the pre-migration kernel: the row is read through uchar4 whatever T's signedness is,
 // so a signed 1-byte plane is widened as unsigned here.
+#if CUDART_VERSION >= 12040
+#    define NVCV_NORMALIZE_PLANAR_MAXNREG __maxnreg__(32)
+#else
+#    define NVCV_NORMALIZE_PLANAR_MAXNREG
+#endif
+
 template<int NGROUP, typename T, typename out_T>
-__global__ void normPlanarVec4HoistKernel(const cuda::ImageBatchVarShapeWrap<const T> src,
-                                          cuda::ImageBatchVarShapeWrap<out_T>         dst,
-                                          const cuda::Tensor4DWrap<float, int32_t>    base,
-                                          const cuda::Tensor4DWrap<float, int32_t> scale, int num_channels,
-                                          int4 base_size, int4 scale_size, float global_scale, float global_shift,
-                                          float epsilon, bool is_stddev)
+__global__ void NVCV_NORMALIZE_PLANAR_MAXNREG normPlanarVec4HoistKernel(
+    const cuda::ImageBatchVarShapeWrap<const T> src, cuda::ImageBatchVarShapeWrap<out_T> dst,
+    const cuda::Tensor4DWrap<float, int32_t> base, const cuda::Tensor4DWrap<float, int32_t> scale, int num_channels,
+    int4 base_size, int4 scale_size, float global_scale, float global_shift, float epsilon, bool is_stddev)
 {
     const int dst_y     = blockIdx.y * blockDim.y + threadIdx.y;
     const int nc        = blockIdx.z;
@@ -1423,29 +1613,14 @@ __global__ void normPlanarVec4HoistKernel(const cuda::ImageBatchVarShapeWrap<con
     out_T *const   rowDst = dst.ptr(batch_idx, channel, dst_y, 0);
 
     const int g0 = blockIdx.x * blockDim.x * NGROUP + threadIdx.x;
-#pragma unroll
-    for (int i = 0; i < NGROUP; ++i)
-    {
-        const int cx = (g0 + i * blockDim.x) * 4;
-        if (cx + 4 <= width)
-        {
-            const uchar4 in4 = *reinterpret_cast<const uchar4 *>(rowSrc + cx);
-            uchar4       out4;
-            out4.x = ApplyNormalize<out_T>(in4.x, baseV, mul, global_scale, global_shift);
-            out4.y = ApplyNormalize<out_T>(in4.y, baseV, mul, global_scale, global_shift);
-            out4.z = ApplyNormalize<out_T>(in4.z, baseV, mul, global_scale, global_shift);
-            out4.w = ApplyNormalize<out_T>(in4.w, baseV, mul, global_scale, global_shift);
-            *reinterpret_cast<uchar4 *>(rowDst + cx) = out4;
-        }
-        else if (cx < width)
-        {
-            for (int x = cx; x < width; ++x)
-            {
-                rowDst[x] = ApplyNormalize<out_T>(rowSrc[x], baseV, mul, global_scale, global_shift);
-            }
-        }
-    }
+    // Every four-byte group in a row has the same alignment. Branch once for the common aligned body.
+    if (((reinterpret_cast<uintptr_t>(rowSrc) | reinterpret_cast<uintptr_t>(rowDst)) % alignof(uchar4)) == 0)
+        NormalizePlanarByteRow<true, NGROUP>(rowSrc, rowDst, width, g0, baseV, mul, global_scale, global_shift);
+    else
+        NormalizePlanarByteRow<false, NGROUP>(rowSrc, rowDst, width, g0, baseV, mul, global_scale, global_shift);
 }
+
+#undef NVCV_NORMALIZE_PLANAR_MAXNREG
 
 template<typename T, typename out_T, typename base_type, typename scale_type>
 void LaunchInterleavedVarShape(const VarShapeArgs &a, const base_type *base, const scale_type *scale)
@@ -1469,6 +1644,17 @@ void LaunchInterleavedVarShape(const VarShapeArgs &a, const base_type *base, con
         {
             constexpr int NGROUP = kIsByte ? kNormVarShapeILPNGroup : kNormVarShapeF32ILPNGroup;
             dim3          vgrid  = NormGrid(max_width, max_height, batch, block, 4 * NGROUP);
+            if constexpr (kIsByte)
+            {
+                if (a.byteVecAligned)
+                {
+                    normInvStdDevVec4Kernel<NGROUP, T, out_T, base_type, scale_type, true>
+                        <<<vgrid, block, 0, a.p.stream>>>(src_ptr, dst_ptr, scale, base, a.p.globalScale, a.p.shift,
+                                                          a.p.epsilon);
+                    NVCV_CHECK_THROW(cudaGetLastError());
+                    return;
+                }
+            }
             normInvStdDevVec4Kernel<NGROUP, T, out_T><<<vgrid, block, 0, a.p.stream>>>(
                 src_ptr, dst_ptr, scale, base, a.p.globalScale, a.p.shift, a.p.epsilon);
             NVCV_CHECK_THROW(cudaGetLastError());
@@ -1488,13 +1674,14 @@ void LaunchInterleavedVarShape(const VarShapeArgs &a, const base_type *base, con
         }
 
         dim3 grid = NormGrid(max_width, max_height, batch, block);
-        normInvStdDevKernel<T, out_T>
+        normKernel<true, T, out_T>
             <<<grid, block, 0, a.p.stream>>>(src_ptr, dst_ptr, scale, base, a.p.globalScale, a.p.shift, a.p.epsilon);
     }
     else
     {
         dim3 grid = NormGrid(max_width, max_height, batch, block);
-        normKernel<T, out_T><<<grid, block, 0, a.p.stream>>>(src_ptr, dst_ptr, scale, base, a.p.globalScale, a.p.shift);
+        normKernel<false, T, out_T>
+            <<<grid, block, 0, a.p.stream>>>(src_ptr, dst_ptr, scale, base, a.p.globalScale, a.p.shift, 0.f);
     }
     NVCV_CHECK_THROW(cudaGetLastError());
 }
@@ -1566,9 +1753,9 @@ void normPlanar(const VarShapeArgs &a)
     }
 
     dim3 grid = NormGrid(max_width, max_height, gridZ, block);
-    normPlanarKernel<T, out_T><<<grid, block, 0, a.p.stream>>>(src_ptr, dst_ptr, baseWrap, scaleWrap, a.channels,
-                                                               base_size, scale_size, a.p.globalScale, a.p.shift,
-                                                               a.p.epsilon, a.p.isStdDev);
+    normalizePlanarKernel<T, out_T><<<grid, block, 0, a.p.stream>>>(src_ptr, dst_ptr, baseWrap, scaleWrap, a.channels,
+                                                                    base_size, scale_size, a.p.globalScale, a.p.shift,
+                                                                    a.p.epsilon, a.p.isStdDev);
     NVCV_CHECK_THROW(cudaGetLastError());
 }
 
@@ -1829,7 +2016,9 @@ inline void RunNormalize(cudaStream_t stream, const nvcv::TensorDataStridedCuda 
     if (params.isStdDev && channels == 1 && (elemType == DataTypeCode::kU8 || elemType == DataTypeCode::kF32))
     {
         const bool aligned16 = inAccess.rowStride() % 16 == 0 && inAccess.sampleStride() % 16 == 0
-                            && outAccess.rowStride() % 16 == 0 && outAccess.sampleStride() % 16 == 0;
+                            && outAccess.rowStride() % 16 == 0 && outAccess.sampleStride() % 16 == 0
+                            && reinterpret_cast<uintptr_t>(inAccess.sampleData(0)) % 16 == 0
+                            && reinterpret_cast<uintptr_t>(outAccess.sampleData(0)) % 16 == 0;
 
         if (elemType == DataTypeCode::kF32)
         {
@@ -1845,7 +2034,8 @@ inline void RunNormalize(cudaStream_t stream, const nvcv::TensorDataStridedCuda 
             return;
         }
         else if (inAccess.rowStride() % 4 == 0 && inAccess.sampleStride() % 4 == 0 && outAccess.rowStride() % 4 == 0
-                 && outAccess.sampleStride() % 4 == 0)
+                 && outAccess.sampleStride() % 4 == 0 && reinterpret_cast<uintptr_t>(inAccess.sampleData(0)) % 4 == 0
+                 && reinterpret_cast<uintptr_t>(outAccess.sampleData(0)) % 4 == 0)
         {
             normalizeInvStdDevVec<uchar, 1, 4>(args);
             return;
@@ -1941,11 +2131,58 @@ inline void RunNormalizeScalar(cudaStream_t stream, const nvcv::TensorDataStride
                      });
 }
 
+// A stack chunk owns every reference returned by GetImages, including an early-return remainder.
+struct ByteVecImageChunk
+{
+    static constexpr int                   kCapacity = 32;
+    std::array<NVCVImageHandle, kCapacity> handles{};
+
+    ~ByteVecImageChunk()
+    {
+        for (NVCVImageHandle handle : handles)
+        {
+            if (handle != nullptr)
+                (void)nvcvImageDecRef(handle, nullptr);
+        }
+    }
+
+    ByteVecImageChunk()                                     = default;
+    ByteVecImageChunk(const ByteVecImageChunk &)            = delete;
+    ByteVecImageChunk &operator=(const ByteVecImageChunk &) = delete;
+};
+
+inline bool ByteVecAligned(const nvcv::ImageBatchVarShape &images)
+{
+    const int samples = images.numImages();
+    for (int offset = 0; offset < samples;)
+    {
+        const int         count = std::min(samples - offset, ByteVecImageChunk::kCapacity);
+        ByteVecImageChunk chunk;
+        nvcv::detail::CheckThrow(nvcvImageBatchVarShapeGetImages(images.handle(), offset, chunk.handles.data(), count));
+        for (int index = 0; index < count; ++index)
+        {
+            nvcv::ImageData data;
+            nvcv::detail::CheckThrow(nvcvImageExportData(chunk.handles[index], &data.cdata()));
+            const auto  strided = data.cast<nvcv::ImageDataStridedCuda>();
+            const auto &plane   = strided->plane(0);
+            if ((reinterpret_cast<uintptr_t>(plane.basePtr) % alignof(uchar4)) != 0
+                || plane.rowStride % alignof(uchar4) != 0)
+                return false;
+        }
+        offset += count;
+    }
+    return true;
+}
+
+// A measured host scan costs O(batch); reject small image work before inspecting handles.
+constexpr int64_t kMinByteVecScanArea = 1'500'000;
+
 inline void RunNormalizeVarShape(cudaStream_t stream, const nvcv::ImageBatchVarShapeDataStridedCuda &inData,
                                  const nvcv::TensorDataStridedCuda             &baseData,
                                  const nvcv::TensorDataStridedCuda             &scaleData,
                                  const nvcv::ImageBatchVarShapeDataStridedCuda &outData, float globalScale, float shift,
-                                 float epsilon, uint32_t flags)
+                                 float epsilon, uint32_t flags, const nvcv::ImageBatchVarShape &inImages,
+                                 const nvcv::ImageBatchVarShape &outImages)
 {
     if (!inData.uniqueFormat())
     {
@@ -2013,7 +2250,13 @@ inline void RunNormalizeVarShape(cudaStream_t stream, const nvcv::ImageBatchVarS
     }
 
     const NormalizeParams params{globalScale, shift, epsilon, (flags & CVCUDA_NORMALIZE_SCALE_IS_STDDEV) != 0, stream};
-    const VarShapeArgs    args{inData, baseData, scaleData, baseAccess, scaleAccess, outData, channels, params};
+    const auto            maxSize = inData.maxSize();
+    const bool            byteVecAligned
+        = !isPlanar && channels == 1 && params.isStdDev && (inType == DataTypeCode::kU8 || inType == DataTypeCode::kS8)
+       && outType == DataTypeCode::kU8 && static_cast<int64_t>(maxSize.w) * maxSize.h >= kMinByteVecScanArea
+       && ByteVecAligned(inImages) && ByteVecAligned(outImages);
+    const VarShapeArgs args{inData,  baseData, scaleData, baseAccess,    scaleAccess,
+                            outData, channels, params,    byteVecAligned};
 
     DispatchElemType(inType,
                      [&](auto inElem)
@@ -2089,7 +2332,8 @@ void Normalize::operator()(cudaStream_t stream, const nvcv::ImageBatchVarShape &
     auto outData = ExportOrThrow<nvcv::ImageBatchVarShapeDataStridedCuda>(
         out, "Output must be cuda-accessible, varshape pitch-linear image batch", stream);
 
-    RunNormalizeVarShape(stream, *inData, *baseData, *scaleData, *outData, global_scale, shift, epsilon, flags);
+    RunNormalizeVarShape(stream, *inData, *baseData, *scaleData, *outData, global_scale, shift, epsilon, flags, in,
+                         out);
 }
 
 } // namespace cvcuda::priv

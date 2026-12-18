@@ -5,6 +5,7 @@
 
 One home for the CV-CUDA operator-lifecycle tooling: the `make-op`, `review-op`,
 `optimize-op`, and `refactor-op` command families plus `device-code-proof`.
+`model-sol` adds a focused headroom diagnostic within the optimization loop.
 
 ## Layout
 
@@ -15,7 +16,7 @@ One home for the CV-CUDA operator-lifecycle tooling: the `make-op`, `review-op`,
 ├── reference/
 │   ├── conventions.md
 │   └── <command>.md
-└── skills/                   # the 13 op-series skills
+└── skills/                   # per-command skills
     ├── make-op/SKILL.md
     ├── make-op-scaffold/SKILL.md      … one dir per command …
     └── device-code-proof/SKILL.md
@@ -23,7 +24,7 @@ One home for the CV-CUDA operator-lifecycle tooling: the `make-op`, `review-op`,
 
 The slash commands keep their names: skill discovery walks each nested
 `skills/<command>/SKILL.md` recursively, so `/make-op`, `/review-op`, … trigger exactly as
-before. A nested skill carries only the routing frontmatter, the checker invocation, and
+before. A nested skill carries only the routing frontmatter, any checker invocation, and
 pointers here; the procedure text lives in `reference/<command>.md` and the shared contract in
 `reference/conventions.md`.
 

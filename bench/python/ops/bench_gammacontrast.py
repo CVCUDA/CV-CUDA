@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import cvcuda  # noqa: E402
 from python_bench_utils import (  # noqa: E402
+    get_layout,
     parse_shape,
     get_dtype,
     get_num_channels,
@@ -42,10 +43,8 @@ def gammacontrast(state):
     dtype_str = state.get_string("InOutDataType")
     dtype = get_dtype(dtype_str)
     input_kind = state.get_string("inputKind")
-    try:
-        layout = state.get_string("layout")
-    except (KeyError, RuntimeError):
-        layout = "NHWC"
+    layout = get_layout(state)
+    gamma_mode = state.get_string_or_default("gammaMode", "PerChannel")
 
     # ScalarGamma benches the host-scalar gamma/gain overload: same dense-tensor input as
     # Tensor, but gamma/gain are kernel launch arguments -- no device gamma tensor is staged.
@@ -72,24 +71,31 @@ def gammacontrast(state):
         state.skip("RGBA8p varshape is unsupported by the Python image API")
         return None
 
+    if gamma_mode not in ("PerChannel", "PerImage"):
+        state.skip(
+            "GammaContrast benchmark supports only PerChannel and PerImage gammaMode"
+        )
+        return None
+    if gamma_mode == "PerImage" and input_kind != "Tensor":
+        state.skip("PerImage gammaMode requires Tensor input")
+        return None
+
     device_id = state.get_device()
 
     num_channels = get_num_channels(dtype_str)
     dtype_size = get_dtype_size(dtype_str)
 
     image_bytes = N * H * W * dtype_size
-    gamma_bytes = 0 if is_scalar_gamma else N * num_channels * 4
-    if is_fake_planar:
-        state.add_global_memory_reads(3 * image_bytes + gamma_bytes)
-        state.add_global_memory_writes(3 * image_bytes)
-    else:
-        state.add_global_memory_reads(image_bytes + gamma_bytes)
-        state.add_global_memory_writes(image_bytes)
+    gamma_elements = N * (1 if gamma_mode == "PerImage" else num_channels)
+    gamma_bytes = 0 if is_scalar_gamma else gamma_elements * 4
+    image_multiplier = 3 if is_fake_planar else 1
+    state.add_global_memory_reads(image_multiplier * image_bytes + gamma_bytes)
+    state.add_global_memory_writes(image_multiplier * image_bytes)
 
     # ScalarGamma passes the same 0.75 by value (gain 1.0) instead of staging this tensor.
     if not is_scalar_gamma:
         gamma = create_tensor(
-            (N * num_channels,), cvcuda.Type.F32, device_id, layout="N", fill_mode=0.75
+            (gamma_elements,), cvcuda.Type.F32, device_id, layout="N", fill_mode=0.75
         )
 
     get_stream = create_stream_cache()
@@ -154,10 +160,10 @@ def gammacontrast(state):
         def run(launch):
             cvcuda.gamma_contrast_into(dst, src, 0.75, 1.0, stream=get_stream(launch))
 
-    else:
+        return run
 
-        def run(launch):
-            cvcuda.gamma_contrast_into(dst, src, gamma, stream=get_stream(launch))
+    def run(launch):
+        cvcuda.gamma_contrast_into(dst, src, gamma, stream=get_stream(launch))
 
     return run
 

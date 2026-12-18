@@ -78,7 +78,7 @@ Adding a Colored Border
 .. literalinclude:: ../../../../samples/operators/copymakeborder.py
    :language: python
    :start-after: docs_tag: begin_copymakeborder
-   :end-before: docs_tag: end_copymakeborder
+   :end-before: End of the copymakeborder sample.
    :dedent:
 
 Key points:

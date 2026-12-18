@@ -61,12 +61,12 @@ def test_op_warp_affine_constant_coverage_tensor_only():
 
 def test_op_warp_affine_host_array_binding_contract():
     source = cupy.zeros((1, 2, 2, 3), dtype=cupy.uint8)
-    input = cvcuda.as_tensor(source, "NHWC")
+    input_data = cvcuda.as_tensor(source, "NHWC")
     xform = np.array([[1, 0, 100], [0, 1, 100]], dtype=np.float32)
     xform.setflags(write=False)
 
     output = cvcuda.warp_affine(
-        input,
+        input_data,
         xform,
         cvcuda.Interp.NEAREST,
         border_mode=cvcuda.Border.CONSTANT,
@@ -79,7 +79,7 @@ def test_op_warp_affine_host_array_binding_contract():
 
     with pytest.raises(TypeError, match="incompatible function arguments"):
         cvcuda.warp_affine(
-            input,
+            input_data,
             cupy.asarray(xform),
             cvcuda.Interp.NEAREST,
             border_mode=cvcuda.Border.CONSTANT,
@@ -247,18 +247,18 @@ def test_op_warp_affine_varshape_completion_lease_across_streams():
     ],
 )
 def test_op_warp_affine(input_args, xform, flags, border_mode, border_value):
-    input = cvcuda.Tensor(*input_args)
+    input_data = cvcuda.Tensor(*input_args)
     out = cvcuda.warp_affine(
-        input, xform, flags, border_mode=border_mode, border_value=border_value
+        input_data, xform, flags, border_mode=border_mode, border_value=border_value
     )
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    assert out.layout == input_data.layout
+    assert out.shape == input_data.shape
+    assert out.dtype == input_data.dtype
 
     stream = cvcuda.Stream()
-    out = cvcuda.Tensor(input.shape, input.dtype, input.layout)
+    out = cvcuda.Tensor(input_data.shape, input_data.dtype, input_data.layout)
     tmp = cvcuda.warp_affine_into(
-        src=input,
+        src=input_data,
         dst=out,
         xform=xform,
         flags=flags,
@@ -267,9 +267,9 @@ def test_op_warp_affine(input_args, xform, flags, border_mode, border_value):
         stream=stream,
     )
     assert tmp is out
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    assert out.layout == input_data.layout
+    assert out.shape == input_data.shape
+    assert out.dtype == input_data.dtype
 
 
 @pytest.mark.parametrize(
@@ -338,7 +338,7 @@ def test_op_warp_affinevarshape(
     border_value,
 ):
 
-    input = util.create_image_batch(
+    input_data = util.create_image_batch(
         nimages, format, max_size=max_size, max_random=max_pixel, rng=RNG
     )
 
@@ -347,18 +347,18 @@ def test_op_warp_affinevarshape(
     )
 
     out = cvcuda.warp_affine(
-        input, xform, flags, border_mode=bmode, border_value=border_value
+        input_data, xform, flags, border_mode=bmode, border_value=border_value
     )
-    assert len(out) == len(input)
-    assert out.capacity == input.capacity
-    assert out.uniqueformat == input.uniqueformat
-    assert out.maxsize == input.maxsize
+    assert len(out) == len(input_data)
+    assert out.capacity == input_data.capacity
+    assert out.uniqueformat == input_data.uniqueformat
+    assert out.maxsize == input_data.maxsize
 
     stream = cvcuda.Stream()
 
-    out = util.clone_image_batch(input)
+    out = util.clone_image_batch(input_data)
     tmp = cvcuda.warp_affine_into(
-        src=input,
+        src=input_data,
         dst=out,
         xform=xform,
         flags=flags,
@@ -367,10 +367,10 @@ def test_op_warp_affinevarshape(
         stream=stream,
     )
     assert tmp is out
-    assert len(out) == len(input)
-    assert out.capacity == input.capacity
-    assert out.uniqueformat == input.uniqueformat
-    assert out.maxsize == input.maxsize
+    assert len(out) == len(input_data)
+    assert out.capacity == input_data.capacity
+    assert out.uniqueformat == input_data.uniqueformat
+    assert out.maxsize == input_data.maxsize
 
 
 def _warp_affine_params(dtype, layout, channels):

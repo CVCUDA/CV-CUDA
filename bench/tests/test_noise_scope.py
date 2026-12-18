@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import sys
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -83,6 +84,74 @@ def test_noise_inside_the_scope_still_blocks():
     assert "invert" in errors[0].config
     assert len(warnings) == 1
     assert "inpaint" in warnings[0].config
+
+
+def _measure_retry_gate_fixture(cpp_runner, py_runner, problem, measurements):
+    cpp_before = len(cpp_runner.results)
+    py_before = len(py_runner.results) if py_runner else 0
+    noise = NOISY if problem in ("noise", "noise_and_parity") else QUIET
+    cpp_df = _frame([("inpaint", noise)])
+    cpp_df[run_bench.GPU_TIME_TEXT] = 0.0 if problem == "missing_timing" else 100.0
+    cpp_runner.results.append(cpp_df)
+    py_df = None
+    if py_runner:
+        py_df = cpp_df.copy()
+        py_df["Language"] = "python"
+        py_df[run_bench.GPU_TIME_TEXT] = (
+            200.0 if problem in ("parity", "noise_and_parity") else 100.0
+        )
+        if problem == "missing_config":
+            py_df["shape"] = "1x1080x1920"
+        py_runner.results.append(py_df)
+    measurements.append(None)
+    return cpp_df, py_df, 0.0, cpp_before, py_before
+
+
+@pytest.mark.parametrize(
+    "scope, paired, problem, expected_attempts",
+    [
+        ({"invert"}, False, "noise", 1),
+        ({"invert"}, True, "noise", 1),
+        ({"inpaint"}, False, "noise", 3),
+        ({"inpaint"}, True, "noise", 3),
+        (None, False, "noise", 3),
+        (None, True, "noise", 3),
+        ({"invert"}, True, "parity", 3),
+        ({"invert"}, True, "noise_and_parity", 3),
+        ({"invert"}, True, "missing_config", 3),
+        ({"invert"}, False, "missing_timing", 3),
+        ({"invert"}, True, "missing_timing", 3),
+    ],
+)
+def test_retry_gate_uses_noise_scope_without_weakening_other_gates(
+    monkeypatch, scope, paired, problem, expected_attempts
+):
+    monkeypatch.setattr(run_bench, "QUIET", True)
+    cpp_runner = SimpleNamespace(results=[])
+    py_runner = SimpleNamespace(results=[]) if paired else None
+    measurements = []
+
+    def measure(*_args):
+        return _measure_retry_gate_fixture(cpp_runner, py_runner, problem, measurements)
+
+    monkeypatch.setattr(run_bench, "_measure_benchmark_pair", measure)
+    result, attempts, _elapsed, retries = run_bench._retry_benchmark_pair(
+        SimpleNamespace(max_retries=2),
+        cpp_runner,
+        py_runner,
+        _processor(scope),
+        "inpaint_config",
+        "bench_inpaint",
+        "bench_inpaint.py" if paired else None,
+    )
+
+    assert attempts == expected_attempts
+    assert len(measurements) == expected_attempts
+    assert retries == expected_attempts - 1
+    assert len(cpp_runner.results) == 1
+    if py_runner:
+        assert len(py_runner.results) == 1
+    assert result is not None
 
 
 def test_a_quiet_operator_produces_neither():

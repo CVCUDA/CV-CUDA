@@ -37,7 +37,7 @@
 namespace cvcuda::priv::osd {
 
 template<typename _T>
-static __device__ unsigned char u8cast(_T value)
+[[maybe_unused]] static __device__ unsigned char u8cast(_T value)
 {
     return value < 0 ? 0 : (value > 255 ? 255 : value);
 }
@@ -61,15 +61,16 @@ static __forceinline__ __device__ _T limit(_T value, _T low, _T high)
 //      a --- d
 //      |     |
 //      b --- c
-static __device__ __forceinline__ bool inbox_single_pixel(float ix, float iy, float ax, float ay, float bx, float by,
-                                                          float cx, float cy, float dx, float dy)
+[[maybe_unused]] static __device__ __forceinline__ bool inbox_single_pixel(float ix, float iy, float ax, float ay,
+                                                                           float bx, float by, float cx, float cy,
+                                                                           float dx, float dy)
 {
     return ((bx - ax) * (iy - ay) - (by - ay) * (ix - ax)) < 0 && ((cx - bx) * (iy - by) - (cy - by) * (ix - bx)) < 0
         && ((dx - cx) * (iy - cy) - (dy - cy) * (ix - cx)) < 0 && ((ax - dx) * (iy - dy) - (ay - dy) * (ix - dx)) < 0;
 }
 
-static __device__ void blend_single_color(uchar4 &color, unsigned char &c0, unsigned char &c1, unsigned char &c2,
-                                          unsigned char a)
+[[maybe_unused]] static __device__ void blend_single_color(uchar4 &color, unsigned char &c0, unsigned char &c1,
+                                                           unsigned char &c2, unsigned char a)
 {
     int foreground_alpha = a;
     int background_alpha = color.w;
@@ -533,13 +534,15 @@ static void cuosd_apply(cuOSDContext_t context, int width, int height, int batch
     }
 }
 
-static __device__ bool render_text(int ix, int iy, const TextLocation &location, const unsigned char *text_bitmap,
-                                   int text_bitmap_width, uchar4 color[4], unsigned char &c0, unsigned char &c1,
-                                   unsigned char &c2, unsigned char &a)
+[[maybe_unused]] static __device__ __noinline__ unsigned long long render_text_alpha(int ix, int iy,
+                                                                                     const TextLocation  &location,
+                                                                                     const unsigned char *text_bitmap,
+                                                                                     int           text_bitmap_width,
+                                                                                     unsigned char a)
 {
     if (ix + 1 < location.image_x || iy + 1 < location.image_y || ix >= location.image_x + location.text_w
         || iy >= location.image_y + location.text_h)
-        return false;
+        return 0;
 
     int           fx     = ix - location.image_x;
     int           fy     = iy - location.image_y;
@@ -557,23 +560,8 @@ static __device__ bool render_text(int ix, int iy, const TextLocation &location,
                              ? 0
                              : ((text_bitmap[(fy + 1) * text_bitmap_width + bfx + 1] * (int)a) >> 8);
 
-    if (alpha0)
-    {
-        blend_single_color(color[0], c0, c1, c2, alpha0);
-    }
-    if (alpha1)
-    {
-        blend_single_color(color[1], c0, c1, c2, alpha1);
-    }
-    if (alpha2)
-    {
-        blend_single_color(color[2], c0, c1, c2, alpha2);
-    }
-    if (alpha3)
-    {
-        blend_single_color(color[3], c0, c1, c2, alpha3);
-    }
-    return true;
+    return (1ULL << 32) | static_cast<unsigned long long>(alpha0) | (static_cast<unsigned long long>(alpha1) << 8)
+         | (static_cast<unsigned long long>(alpha2) << 16) | (static_cast<unsigned long long>(alpha3) << 24);
 }
 
 template<class SrcWrapper, class DstWrapper, typename T, cuOSDImageFormat format>
@@ -719,9 +707,10 @@ struct BlendingPixel<SrcWrapper, DstWrapper, T, cuOSDImageFormat::RGB>
 
 // external_msaa4x:
 // check if given coordinate is on border or outside the border, do msaa4x for border pixels
-static __device__ __forceinline__ bool external_msaa4x(float ix, float iy, float ax, float ay, float bx, float by,
-                                                       float cx, float cy, float dx, float dy, unsigned char a,
-                                                       unsigned char &alpha)
+[[maybe_unused]] static __device__ __forceinline__ bool external_msaa4x(float ix, float iy, float ax, float ay,
+                                                                        float bx, float by, float cx, float cy,
+                                                                        float dx, float dy, unsigned char a,
+                                                                        unsigned char &alpha)
 {
     bool h0 = !inbox_single_pixel(ix - 0.25f, iy - 0.25f, ax, ay, bx, by, cx, cy, dx, dy);
     bool h1 = !inbox_single_pixel(ix + 0.25f, iy - 0.25f, ax, ay, bx, by, cx, cy, dx, dy);
@@ -739,9 +728,10 @@ static __device__ __forceinline__ bool external_msaa4x(float ix, float iy, float
 
 // internal_msaa4x:
 // check if given coordinate is on border or inside the border, do msaa4x for border pixels
-static __device__ __forceinline__ bool internal_msaa4x(float ix, float iy, float ax, float ay, float bx, float by,
-                                                       float cx, float cy, float dx, float dy, unsigned char a,
-                                                       unsigned char &alpha)
+[[maybe_unused]] static __device__ __forceinline__ bool internal_msaa4x(float ix, float iy, float ax, float ay,
+                                                                        float bx, float by, float cx, float cy,
+                                                                        float dx, float dy, unsigned char a,
+                                                                        unsigned char &alpha)
 {
     bool h0 = inbox_single_pixel(ix - 0.25f, iy - 0.25f, ax, ay, bx, by, cx, cy, dx, dy);
     bool h1 = inbox_single_pixel(ix + 0.25f, iy - 0.25f, ax, ay, bx, by, cx, cy, dx, dy);
@@ -757,7 +747,8 @@ static __device__ __forceinline__ bool internal_msaa4x(float ix, float iy, float
 
 // render_rectangle_fill_msaa4x:
 // render filled rectangle with border msaa4x interpolation on
-static __device__ void render_rectangle_fill_msaa4x(int ix, int iy, RectangleCommand *p, uchar4 color[4])
+[[maybe_unused]] static __device__ void render_rectangle_fill_msaa4x(int ix, int iy, RectangleCommand *p,
+                                                                     uchar4 color[4])
 {
     unsigned char alpha;
     if (internal_msaa4x(ix, iy, p->ax1, p->ay1, p->bx1, p->by1, p->cx1, p->cy1, p->dx1, p->dy1, p->c3, alpha))
@@ -780,7 +771,7 @@ static __device__ void render_rectangle_fill_msaa4x(int ix, int iy, RectangleCom
 
 // render_rectangle_fill:
 // render filled rectangle with border msaa4x interpolation off
-static __device__ void render_rectangle_fill(int ix, int iy, RectangleCommand *p, uchar4 color[4])
+[[maybe_unused]] static __device__ void render_rectangle_fill(int ix, int iy, RectangleCommand *p, uchar4 color[4])
 {
     if (inbox_single_pixel(ix, iy, p->ax1, p->ay1, p->bx1, p->by1, p->cx1, p->cy1, p->dx1, p->dy1))
     {
@@ -802,7 +793,8 @@ static __device__ void render_rectangle_fill(int ix, int iy, RectangleCommand *p
 
 // render_rectangle_border_msaa4x:
 // render hollow rectangle with border msaa4x interpolation on
-static __device__ void render_rectangle_border_msaa4x(int ix, int iy, RectangleCommand *p, uchar4 color[4])
+[[maybe_unused]] static __device__ void render_rectangle_border_msaa4x(int ix, int iy, RectangleCommand *p,
+                                                                       uchar4 color[4])
 {
     unsigned char alpha;
     if (internal_msaa4x(ix, iy, p->ax1, p->ay1, p->bx1, p->by1, p->cx1, p->cy1, p->dx1, p->dy1, p->c3, alpha)
@@ -830,7 +822,7 @@ static __device__ void render_rectangle_border_msaa4x(int ix, int iy, RectangleC
 
 // render_rectangle_border:
 // render hollow rectangle with border msaa4x interpolation off
-static __device__ void render_rectangle_border(int ix, int iy, RectangleCommand *p, uchar4 color[4])
+[[maybe_unused]] static __device__ void render_rectangle_border(int ix, int iy, RectangleCommand *p, uchar4 color[4])
 {
     if (!inbox_single_pixel(ix, iy, p->ax2, p->ay2, p->bx2, p->by2, p->cx2, p->cy2, p->dx2, p->dy2)
         && inbox_single_pixel(ix, iy, p->ax1, p->ay1, p->bx1, p->by1, p->cx1, p->cy1, p->dx1, p->dy1))
@@ -856,7 +848,8 @@ static __device__ void render_rectangle_border(int ix, int iy, RectangleCommand 
 
 // interpolation_fn:
 // interpolate alpha for border pixels
-static __device__ unsigned char interpolation_fn(float x, int a, int b, int padding, unsigned char origin_alpha)
+[[maybe_unused]] static __device__ unsigned char interpolation_fn(float x, int a, int b, int padding,
+                                                                  unsigned char origin_alpha)
 {
     int x0 = a - padding < 0 ? 0 : a - padding;
     int x1 = b + padding;
@@ -873,7 +866,7 @@ static __device__ unsigned char interpolation_fn(float x, int a, int b, int padd
 
 // render_circle_interpolation:
 // render cicle with border interpolation
-static __device__ void render_circle_interpolation(int ix, int iy, CircleCommand *p, uchar4 color[4])
+[[maybe_unused]] static __device__ void render_circle_interpolation(int ix, int iy, CircleCommand *p, uchar4 color[4])
 {
     float tr0 = sqrt((float)(ix - p->cx) * (ix - p->cx) + (iy - p->cy) * (iy - p->cy));
     float tr1 = sqrt((float)(ix + 1 - p->cx) * (ix + 1 - p->cx) + (iy - p->cy) * (iy - p->cy));
@@ -919,8 +912,8 @@ static __device__ void render_circle_interpolation(int ix, int iy, CircleCommand
     }
 }
 
-static __device__ void sample_pixel_bilinear(float *d_ptr, int x, int y, float sx, float sy, int width, int height,
-                                             float threshold, unsigned char &a)
+[[maybe_unused]] static __device__ void sample_pixel_bilinear(float *d_ptr, int x, int y, float sx, float sy, int width,
+                                                              int height, float threshold, unsigned char &a)
 {
     float src_x  = (x + 0.5f) * sx - 0.5f;
     float src_y  = (y + 0.5f) * sy - 0.5f;
@@ -947,7 +940,7 @@ static __device__ void sample_pixel_bilinear(float *d_ptr, int x, int y, float s
      >> 2;
 }
 
-static __device__ bool isRayIntersectsSegment(int p0, int p1, int s0, int s1, int e0, int e1)
+[[maybe_unused]] static __device__ bool isRayIntersectsSegment(int p0, int p1, int s0, int s1, int e0, int e1)
 {
     if (s1 == e1)
         return false;
@@ -967,7 +960,7 @@ static __device__ bool isRayIntersectsSegment(int p0, int p1, int s0, int s1, in
     return true;
 }
 
-static __device__ void render_polyfill(int ix, int iy, PolyFillCommand *p, uchar4 color[4])
+[[maybe_unused]] static __device__ void render_polyfill(int ix, int iy, PolyFillCommand *p, uchar4 color[4])
 {
     if (ix + 1 < p->bounding_left || iy + 1 < p->bounding_top || ix >= p->bounding_right || iy >= p->bounding_bottom)
         return;
@@ -1028,7 +1021,7 @@ static __device__ void render_polyfill(int ix, int iy, PolyFillCommand *p, uchar
     }
 }
 
-static __device__ void render_segment_bilinear(int ix, int iy, SegmentCommand *p, uchar4 color[4])
+[[maybe_unused]] static __device__ void render_segment_bilinear(int ix, int iy, SegmentCommand *p, uchar4 color[4])
 {
     if (ix + 1 < p->bounding_left || iy + 1 < p->bounding_top || ix >= p->bounding_right || iy >= p->bounding_bottom)
         return;
@@ -1082,10 +1075,10 @@ static __device__ void render_segment_bilinear(int ix, int iy, SegmentCommand *p
 }
 
 template<bool have_rotate_msaa>
-static __device__ void do_rectangle(RectangleCommand *cmd, int ix, int iy, uchar4 context_color[4]);
+[[maybe_unused]] static __device__ void do_rectangle(RectangleCommand *cmd, int ix, int iy, uchar4 context_color[4]);
 
 template<>
-__device__ void do_rectangle<true>(RectangleCommand *cmd, int ix, int iy, uchar4 context_color[4])
+[[maybe_unused]] __device__ void do_rectangle<true>(RectangleCommand *cmd, int ix, int iy, uchar4 context_color[4])
 {
     if (cmd->thickness == -1)
     {
@@ -1112,7 +1105,7 @@ __device__ void do_rectangle<true>(RectangleCommand *cmd, int ix, int iy, uchar4
 }
 
 template<>
-__device__ void do_rectangle<false>(RectangleCommand *cmd, int ix, int iy, uchar4 context_color[4])
+[[maybe_unused]] __device__ void do_rectangle<false>(RectangleCommand *cmd, int ix, int iy, uchar4 context_color[4])
 {
     if (cmd->thickness == -1)
     {
@@ -1184,10 +1177,24 @@ static __global__ void render_elements_kernel(int bx, int by, const TextLocation
 
             for (int j = ilocation_begin; j < ilocation_end; ++j)
             {
-                bool hit = render_text(ix, iy, text_locations[j], text_bitmap, text_bitmap_width, context_color,
-                                       pcommand->c0, pcommand->c1, pcommand->c2, pcommand->c3);
-                if (hit)
+                unsigned long long alphas
+                    = render_text_alpha(ix, iy, text_locations[j], text_bitmap, text_bitmap_width, pcommand->c3);
+                if (alphas)
+                {
+                    unsigned char alpha0 = static_cast<unsigned char>(alphas);
+                    unsigned char alpha1 = static_cast<unsigned char>(alphas >> 8);
+                    unsigned char alpha2 = static_cast<unsigned char>(alphas >> 16);
+                    unsigned char alpha3 = static_cast<unsigned char>(alphas >> 24);
+                    if (alpha0)
+                        blend_single_color(context_color[0], pcommand->c0, pcommand->c1, pcommand->c2, alpha0);
+                    if (alpha1)
+                        blend_single_color(context_color[1], pcommand->c0, pcommand->c1, pcommand->c2, alpha1);
+                    if (alpha2)
+                        blend_single_color(context_color[2], pcommand->c0, pcommand->c1, pcommand->c2, alpha2);
+                    if (alpha3)
+                        blend_single_color(context_color[3], pcommand->c0, pcommand->c1, pcommand->c2, alpha3);
                     break;
+                }
             }
             break;
         }
@@ -2014,6 +2021,7 @@ bool IsLegacyU8(nvcv::DataType dtype)
         }
         return false;
 
+    case nvcv::DataKind::BFLOAT:
     case nvcv::DataKind::COMPLEX:
     case nvcv::DataKind::UNSPECIFIED:
         break;

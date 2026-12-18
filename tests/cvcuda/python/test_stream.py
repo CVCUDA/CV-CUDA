@@ -32,21 +32,20 @@ from cvcuda_test_utils import as_cupy_stream
 
 
 def test_stream_gcbag_vs_streamsync_race_condition():
-    inputImage = cupy.asarray(
-        np.random.randint(0, 256, (100, 1500, 1500, 3), dtype=np.uint8)
+    rng = np.random.default_rng(0)
+    input_image = cupy.asarray(
+        rng.integers(0, 256, (100, 1500, 1500, 3), dtype=np.uint8)
     )
-    cvcudaInputTensor = cvcuda.as_tensor(inputImage, "NHWC")
+    cvcuda_input_tensor = cvcuda.as_tensor(input_image, "NHWC")
     inputmap = cupy.asarray(
-        np.random.randint(0, 256, (100, 1500, 1500, 2), dtype=np.uint8).astype(
-            np.float32
-        )
+        rng.integers(0, 256, (100, 1500, 1500, 2), dtype=np.uint8).astype(np.float32)
     )
-    cvcudaInputMap = cvcuda.as_tensor(inputmap, "NHWC")
+    cvcuda_input_map = cvcuda.as_tensor(inputmap, "NHWC")
 
     cvcuda_stream = cvcuda.Stream()
     with cvcuda_stream:
-        cvcudaResizeTensor = cvcuda.remap(cvcudaInputTensor, cvcudaInputMap)
-    del cvcudaResizeTensor
+        cvcuda_resize_tensor = cvcuda.remap(cvcuda_input_tensor, cvcuda_input_map)
+    del cvcuda_resize_tensor
 
 
 def test_current_stream():
@@ -290,21 +289,21 @@ def test_nested_streams():
 def test_wrap_stream_voidp():
     stream = cupy.cuda.Stream()
 
-    extStream = ctypes.c_void_p(stream.ptr)
+    ext_stream = ctypes.c_void_p(stream.ptr)
 
-    cvcudaStream = cvcuda.as_stream(extStream)
+    cvcuda_stream = cvcuda.as_stream(ext_stream)
 
-    assert extStream.value == cvcudaStream.handle
+    assert ext_stream.value == cvcuda_stream.handle
 
 
 def test_wrap_stream_int():
     stream = cupy.cuda.Stream()
 
-    extStream = int(stream.ptr)
+    ext_stream = int(stream.ptr)
 
-    cvcudaStream = cvcuda.as_stream(extStream)
+    cvcuda_stream = cvcuda.as_stream(ext_stream)
 
-    assert extStream == cvcudaStream.handle
+    assert ext_stream == cvcuda_stream.handle
 
 
 def test_wrap_per_thread_default_stream_on_creator_thread():
@@ -375,7 +374,7 @@ def test_wrap_per_thread_default_stream_rejects_explicit_device_entrypoints():
     for action in actions:
         errors = []
 
-        def invoke_from_other_thread():
+        def invoke_from_other_thread(action=action, errors=errors):
             try:
                 action()
             except Exception as error:  # noqa: BLE001 - asserted below.

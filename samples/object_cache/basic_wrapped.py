@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -23,7 +23,7 @@ import torch
 def main() -> None:
     # Wrapped object that does not increase cache memory
     torch_tensor = torch.tensor([1], device="cuda", dtype=torch.uint8)
-    cvcuda_tensor = cvcuda.as_tensor(torch_tensor, layout="N")  # noqa: F841
+    _cvcuda_tensor = cvcuda.as_tensor(torch_tensor, layout="N")  # noqa: F841
 
 
 # docs-end: wrapped

@@ -92,7 +92,7 @@ static int ElementCountFromBytes(Size numBytes)
 
 template<typename T>
 static void FillRandom(std::vector<T> &values, std::uniform_int_distribution<uint8_t> &srcRand,
-                       std::default_random_engine &randEng)
+                       std::default_random_engine &randEng) // NOSONAR: test data only.
 {
     for (T &value : values)
     {
@@ -348,7 +348,7 @@ void StartTest(int srcWidth, int srcHeight, int numBatches, int topPad, int bott
     int srcBufSize = ElementCountFromBytes<T>(srcAccess->sampleStride()) * static_cast<int>(srcAccess->numSamples());
     srcVec.resize(srcBufSize);
 
-    std::default_random_engine             randEng{0};
+    std::default_random_engine             randEng{0}; // NOSONAR: test data only.
     std::uniform_int_distribution<uint8_t> srcRand{0u, 255u};
     FillRandom(srcVec, srcRand, randEng);
 
@@ -567,7 +567,7 @@ void StartTestVarShape(int srcWidthBase, int srcHeightBase, int numBatches, int 
     cudaStream_t stream;
     ASSERT_EQ(cudaSuccess, cudaStreamCreate(&stream));
 
-    std::default_random_engine    randEng{0};
+    std::default_random_engine    randEng{0}; // NOSONAR: test data only.
     std::uniform_int_distribution rndSrcWidth(ScaleDimension(srcWidthBase, 0.8), ScaleDimension(srcWidthBase, 1.2));
     std::uniform_int_distribution rndSrcHeight(ScaleDimension(srcHeightBase, 0.8), ScaleDimension(srcHeightBase, 1.2));
 
@@ -765,7 +765,7 @@ void StartTestStack(int srcWidthBase, int srcHeightBase, int numBatches, int top
     int dstWidth  = ScaleDimension(srcWidthBase + leftPad + rightPad, 1.2);
     int dstHeight = ScaleDimension(srcHeightBase + topPad + bottomPad, 1.2);
 
-    std::default_random_engine    randEng{0};
+    std::default_random_engine    randEng{0}; // NOSONAR: test data only.
     std::uniform_int_distribution rndSrcWidth(ScaleDimension(srcWidthBase, 0.8), ScaleDimension(srcWidthBase, 1.2));
     std::uniform_int_distribution rndSrcHeight(ScaleDimension(srcHeightBase, 0.8), ScaleDimension(srcHeightBase, 1.2));
 
@@ -1934,7 +1934,7 @@ TEST_P(OpCopyMakeBorderVarshape_Negative, op)
     nvcv::ImageFormat leftPadDmt = GetParamValue<3>();
     NVCVBorderType    borderType = GetParamValue<4>();
 
-    std::default_random_engine    randEng{0};
+    std::default_random_engine    randEng{0}; // NOSONAR: test data only.
     std::uniform_int_distribution rndSrcWidth(ScaleDimension(srcWidthBase, 0.8), ScaleDimension(srcWidthBase, 1.2));
     std::uniform_int_distribution rndSrcHeight(ScaleDimension(srcHeightBase, 0.8), ScaleDimension(srcHeightBase, 1.2));
 

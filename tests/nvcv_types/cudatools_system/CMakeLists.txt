@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2022-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -55,14 +55,19 @@ set(CUDATOOLS_TEST_SOURCES_CPP20
     TestStaticCast.cpp
 )
 
-# Include C++20-requiring tests only if compiler supports them properly
-if(NOT (CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 11.0))
+# Include C++20-requiring tests only if compiler supports them properly (see tests/CMakeLists.txt)
+if(NVCV_TESTS_CXX20_NTTP)
     list(APPEND CUDATOOLS_TEST_SOURCES ${CUDATOOLS_TEST_SOURCES_CPP20})
 else()
-    message(WARNING "GCC-${CMAKE_CXX_COMPILER_VERSION}: Excluding cudatools tests requiring C++20 NTTP features. Build with GCC-11+ for full test coverage.")
+    message(WARNING "${CMAKE_CXX_COMPILER_ID}-${CMAKE_CXX_COMPILER_VERSION}: Excluding cudatools tests requiring C++20 NTTP features. Build with GCC-11+ or Clang-18+ for full test coverage.")
 endif()
 
 add_executable(nvcv_test_cudatools_system ${CUDATOOLS_TEST_SOURCES})
+
+# GCC 10's LTO ICF pass crashes when linking this mixed C++/CUDA test executable.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 11)
+    target_link_options(nvcv_test_cudatools_system PRIVATE -fno-ipa-icf)
+endif()
 
 target_link_libraries(nvcv_test_cudatools_system
     PUBLIC

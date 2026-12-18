@@ -62,11 +62,17 @@ class PillowResizeTileDispatchTests(unittest.TestCase):
             "#include <type_traits>",
             "#include <iostream>",
         ]
-        program.extend(f"struct {filter_name} {{}};" for filter_name in FILTERS)
+        program.extend(
+            "template<class Precision = float, class Coefficient = Precision> "
+            f"struct {filter_name} {{ using work_type = Precision; "
+            "using coefficient_type = Coefficient; };"
+            for filter_name in FILTERS
+        )
         for phase, guard in enumerate(cls.guards):
             program.append(
                 "template<class Filter, class elem_type, bool kPlanar> "
                 f"constexpr bool eligible_{phase}() {{ "
+                "using work_type = typename Filter::coefficient_type; "
                 + "\n".join(declarations)
                 + f"return ({guard}); }}"
             )
@@ -78,7 +84,7 @@ class PillowResizeTileDispatchTests(unittest.TestCase):
                         key = f"{phase}|{pixel_type}|{filter_name}|{int(planar)}"
                         program.append(
                             f'std::cout << "{key}:" << eligible_{phase}<'
-                            f"{filter_name}, {pixel_type}, {str(planar).lower()}>()"
+                            f"{filter_name}<>, {pixel_type}, {str(planar).lower()}>()"
                             " << '\\n';"
                         )
         program.append("}")
@@ -108,7 +114,8 @@ class PillowResizeTileDispatchTests(unittest.TestCase):
             output = subprocess.run(
                 [str(binary)], text=True, capture_output=True, check=True, timeout=10
             ).stdout
-        cls.results = dict(line.rsplit(":", 1) for line in output.splitlines())
+        pairs = (line.rsplit(":", 1) for line in output.splitlines())
+        cls.results = dict(pairs)
         assert len(cls.results) == len(markers) * len(PIXEL_TYPES) * len(FILTERS) * 2
 
     def test_interleaved_keeps_existing_separable_dispatch(self):
@@ -148,6 +155,39 @@ class PillowResizeTileDispatchTests(unittest.TestCase):
             self.function,
             r"if\s*\(channels == 3 && all_u8_tiles_fit && storage_disjoint\)",
         )
+
+    def test_storage_policy_compiles_with_strict_host_warnings(self):
+        probe = (
+            '#include "PillowResizePolicy.hpp"\n'
+            "#include <type_traits>\n"
+            "static_assert(std::is_trivially_copyable_v<"
+            "cvcuda::priv::PillowStorageRange>);\n"
+        )
+        for name in ("g++-10", "g++", "clang++"):
+            compiler = shutil.which(name)
+            if compiler is None:
+                continue
+            with self.subTest(compiler=name):
+                result = subprocess.run(
+                    [
+                        compiler,
+                        "-std=c++17",
+                        "-Wall",
+                        "-Wextra",
+                        "-Werror",
+                        "-pedantic",
+                        "-I" + str(REPO / "src/cvcuda/priv"),
+                        "-x",
+                        "c++",
+                        "-fsyntax-only",
+                        "-",
+                    ],
+                    input=probe,
+                    text=True,
+                    capture_output=True,
+                    timeout=30,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 if __name__ == "__main__":

@@ -77,7 +77,7 @@ Color Twist Transform
 .. literalinclude:: ../../../../samples/operators/color_twist.py
    :language: python
    :start-after: docs_tag: begin_color_twist
-   :end-before: docs_tag: end_color_twist
+   :end-before: End of the color twist setup sample.
    :dedent:
 
 Key points:

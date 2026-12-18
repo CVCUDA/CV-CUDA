@@ -51,6 +51,16 @@ was measured at. Validation re-renders the checklist, bottleneck, profile line,
 learnings, and Memory footprint section from the record and rejects any
 difference, so the visible report cannot drift from the evidence.
 
+Large evidence records use a lossless `zlib-base64` envelope in the existing
+`evidence` field, containing `encoding`, `data`, `uncompressed_bytes`, and
+`sha256`. The parser expands and validates the complete original evidence
+before any gate runs; no executed test identities or failing outcomes are
+omitted. Small records retain their existing plain JSON representation.
+The metadata, block, and description limits remain unchanged. Expansion is
+bounded to 16 MB and verifies the declared length, checksum, complete compressed
+stream, unique JSON keys, and the ordinary evidence schema. This envelope is a
+storage encoding, not an evidence waiver or a reference to a mutable resource.
+
 There is no field naming the configurations an optimization "covers". Scope is
 measured, not declared: a configuration is Improved or Regressed when its
 committed baseline moved by at least the threshold the contract fixes, and every
@@ -199,9 +209,13 @@ only when the same gate function the done-gate runs passes on that record:
   retention exception renders **Baselines verified unchanged** instead.
 - **Baseline validation** is the recorded
   `bench/_internal/validate_baselines.py --reject-regressions-from <base>` run.
-- **Lead exhaustion** passes when the hot kernel is at the ridge (at least 90%
-  SOL), three leads were struck after the last kept win, or the generalization
-  review defers the remaining opportunities.
+- **Lead exhaustion** currently accepts recorded SOL of at least 90%, three
+  leads struck after the last kept win, or reviewed deferral of remaining
+  opportunities. This mechanical threshold is not proof of algorithmic
+  optimality: justify an at-ridge claim with [Model SOL](optimize-op-sol.md)'s
+  measured access-pattern ceiling and traffic ledger. If recorded SOL misses a
+  practical ceiling, record the measurement-backed deferral in the existing
+  generalization review rather than inventing a higher SOL value.
 - **Review/refactor gate** is the recorded refactor assessment and, when a
   refactor was applied, its verification and post-refactor proof.
 

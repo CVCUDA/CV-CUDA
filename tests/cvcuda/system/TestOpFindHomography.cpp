@@ -67,7 +67,8 @@ static nvcv::Tensor createModelTensor(int numSamples)
         nvcv::TYPE_F32);
 }
 
-static void calculateGoldModelMatrix(float *m, std::mt19937 &rng, std::uniform_int_distribution<int> &dis)
+static void calculateGoldModelMatrix(float *m, std::mt19937 &rng, // NOSONAR: test data only.
+                                     std::uniform_int_distribution<int> &dis)
 {
     // random rotation angle between 0 and pi
     float                           theta = static_cast<float>(M_PI / 2.0) * static_cast<float>(dis(rng)) / 100.0f;
@@ -135,7 +136,7 @@ TEST_P(OpFindHomography, correct_output)
     // original random_device-seeded gen made input geometry non-deterministic
     // and occasionally produced ill-conditioned point sets that exceeded the
     // 1e-3 tolerance on rare-config CI (manylinux x86 gcc10 release).
-    std::mt19937                  gen(12345); // Mersenne Twister engine
+    std::mt19937                  gen(12345); // Mersenne Twister engine // NOSONAR: test data only.
     std::uniform_int_distribution dis(0, 100);
 
     auto numXPoints = static_cast<int>(std::sqrt(numPoints));
@@ -165,7 +166,6 @@ TEST_P(OpFindHomography, correct_output)
     // Fill gold models and src and dst points
     for (int i = 0; i < numSamples; i++)
     {
-#pragma unroll
         calculateGoldModelMatrix(&modelsVec[i * 9], gen, dis);
         // generate src and dst points
         for (int j = 0; j < numYPoints; j++)
@@ -387,7 +387,7 @@ TEST_P(OpFindHomography, varshape_correct_output)
     std::vector<int> numPoints(numSamples);
     std::vector<int> numXPoints(numSamples);
 
-    std::mt19937                  rng(12345);
+    std::mt19937                  rng(12345); // NOSONAR: test data only.
     std::uniform_int_distribution dis(0, 100);
     std::uniform_int_distribution dis_num_points(4, maxPoints);
 

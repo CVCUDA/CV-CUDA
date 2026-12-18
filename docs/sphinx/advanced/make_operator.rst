@@ -332,20 +332,21 @@ in ``bench/cpp/CMakeLists.txt``.
 **Python benchmark** — create ``bench/python/ops/bench_<name>.py`` and
 register it in ``bench/python/CMakeLists.txt``.
 
-**Shared configuration** — add an entry to ``bench/config/bench_params.json``.
-This file is the single source of truth for parameter axes in both languages:
+**Shared configuration** — ``bench/config/bench_params.json`` is a manifest, not the
+parameter source. ``mkop.sh`` already adds its entry, which only points at the
+per-operator config and the two benchmark drivers:
 
 .. code-block:: json
 
     "<name>": {
-        "dtypes": ["uint8"],
-        "string_axes": {
-            "shape": ["16x1080x1920"]
-        },
-        "int64_axes": {
-            "varShape": [-1, 0]
-        }
+        "config": "operators/<name>.json",
+        "cpp": "bench_<name>",
+        "python": "bench_<name>.py"
     }
+
+The parameter axes for both languages live in the per-operator file it points to,
+``bench/config/operators/<name>.json``. Edit that to set tiers, data types and axis
+values; ``tools/mkop/BenchConfig.json`` is the template it is scaffolded from.
 
 .. note::
 

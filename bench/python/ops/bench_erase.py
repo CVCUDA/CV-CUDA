@@ -29,6 +29,7 @@ from python_bench_utils import (  # noqa: E402
     get_dtype_size,
     get_num_channels,
     get_format_from_dtype,
+    get_layout,
     create_tensor,
     create_image_batch_varshape,
     create_stream_cache,
@@ -53,28 +54,9 @@ def _fill_i32_tensor(tensor, values, device_id):
         cp.cuda.get_current_stream().synchronize()
 
 
-def erase(state):
-    """Erase operator benchmark matching C++ BenchErase.cpp"""
-
-    shape = parse_shape(state.get_string("shape"))
-    dtype_str = state.get_string("InOutDataType")
-    dtype = get_dtype(dtype_str)
-    num_channels = get_num_channels(dtype_str)
-    random_mode = state.get_string("randomMode")
-    input_kind = get_input_kind(state.get_string("inputKind"))
-    num_erase = state.get_int64("numErase")
-    device_id = state.get_device()
-
-    N, H, W = shape
-
-    region_mode = random_mode == "torchvision"
-    random = False if region_mode else {"random": True, "constant": False}[random_mode]
-    seed = 0
-    try:
-        layout = state.get_string("layout")
-    except Exception:
-        layout = "NHWC"
-
+def _erase_layout_options(
+    state, layout, input_kind, region_mode, num_channels, dtype_str
+):
     if layout not in ("NHWC", "NCHW", "NCHW_FAKE"):
         state.skip("Erase benchmark supports only NHWC, NCHW, and NCHW_FAKE layouts")
         return None
@@ -96,11 +78,17 @@ def erase(state):
     if is_planar and input_kind == "VarShape" and dtype_str == "uchar4":
         state.skip("RGBA8p varshape is unsupported by the Python image API")
         return None
+    return is_planar, is_fake_planar
 
+
+def _erase_memory_traffic(
+    state, shape, dtype_str, num_erase, region_mode, is_fake_planar, num_channels
+):
+    batch_count, height, width = shape
     dtype_size = get_dtype_size(dtype_str)
-    image_bytes = N * H * W * dtype_size
-    region_height = max(H // 4, 1)
-    region_width = max(W // 4, 1)
+    image_bytes = batch_count * height * width * dtype_size
+    region_height = max(height // 4, 1)
+    region_width = max(width // 4, 1)
     param_bytes = (
         num_channels * region_height * region_width * 4
         if region_mode
@@ -112,6 +100,38 @@ def erase(state):
     else:
         state.add_global_memory_reads(image_bytes + param_bytes)
         state.add_global_memory_writes(image_bytes)
+    return region_height, region_width
+
+
+def erase(state):
+    """Erase operator benchmark matching C++ BenchErase.cpp"""
+
+    shape = parse_shape(state.get_string("shape"))
+    dtype_str = state.get_string("InOutDataType")
+    dtype = get_dtype(dtype_str)
+    num_channels = get_num_channels(dtype_str)
+    random_mode = state.get_string("randomMode")
+    input_kind = get_input_kind(state.get_string("inputKind"))
+    num_erase = state.get_int64("numErase")
+    device_id = state.get_device()
+
+    N, H, W = shape
+
+    region_mode = random_mode == "torchvision"
+    random = False if region_mode else {"random": True, "constant": False}[random_mode]
+    seed = 0
+    layout = get_layout(state)
+
+    layout_flags = _erase_layout_options(
+        state, layout, input_kind, region_mode, num_channels, dtype_str
+    )
+    if layout_flags is None:
+        return None
+    is_planar, is_fake_planar = layout_flags
+
+    region_height, region_width = _erase_memory_traffic(
+        state, shape, dtype_str, num_erase, region_mode, is_fake_planar, num_channels
+    )
 
     anchor = cvcuda.Tensor((num_erase,), cvcuda.Type._2S32, "N")
     erasing = cvcuda.Tensor((num_erase,), cvcuda.Type._3S32, "N")
@@ -126,7 +146,7 @@ def erase(state):
         layout="N",
         fill_mode=1.0,
     )
-    imgIdx = create_tensor(
+    img_idx = create_tensor(
         (num_erase,), cvcuda.Type.S32, device_id, layout="N", fill_mode=0
     )
     region_values = create_tensor(
@@ -178,7 +198,7 @@ def erase(state):
                     anchor,
                     erasing,
                     values,
-                    imgIdx,
+                    img_idx,
                     random=random,
                     seed=seed,
                     stream=stream,
@@ -242,7 +262,7 @@ def erase(state):
                 anchor,
                 erasing,
                 values,
-                imgIdx,
+                img_idx,
                 random=random,
                 seed=seed,
                 stream=stream,

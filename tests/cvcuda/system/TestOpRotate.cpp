@@ -368,7 +368,7 @@ TEST_P(OpRotate, varshape_correct_output)
     const nvcv::ImageFormat fmt = nvcv::FMT_RGB8;
 
     // Create input and output
-    std::default_random_engine    randEng;
+    std::default_random_engine    randEng; // NOSONAR: test data only.
     std::uniform_int_distribution rndSrcWidth(ScaledSize(srcWidthBase, 0.8), ScaledSize(srcWidthBase, 1.1));
     std::uniform_int_distribution rndSrcHeight(ScaledSize(srcHeightBase, 0.8), ScaledSize(srcHeightBase, 1.1));
     std::uniform_int_distribution rndAngle(0, 360);
@@ -965,7 +965,7 @@ TEST_P(OpRotateVarshape_Negative, op)
     int srcHeightBase = 4;
 
     // Create input and output
-    std::default_random_engine    randEng;
+    std::default_random_engine    randEng; // NOSONAR: test data only.
     std::uniform_int_distribution rndSrcWidth(ScaledSize(srcWidthBase, 0.8), ScaledSize(srcWidthBase, 1.1));
     std::uniform_int_distribution rndSrcHeight(ScaledSize(srcHeightBase, 0.8), ScaledSize(srcHeightBase, 1.1));
 
@@ -1022,7 +1022,7 @@ TEST(OpRotate_Negative, varshape_hasDifferentFormat)
     for (const auto &[inputFmtExtra, outputFmtExtra] : testSet)
     {
         // Create input and output
-        std::default_random_engine    randEng;
+        std::default_random_engine    randEng; // NOSONAR: test data only.
         std::uniform_int_distribution rndSrcWidth(ScaledSize(srcWidthBase, 0.8), ScaledSize(srcWidthBase, 1.1));
         std::uniform_int_distribution rndSrcHeight(ScaledSize(srcHeightBase, 0.8), ScaledSize(srcHeightBase, 1.1));
 

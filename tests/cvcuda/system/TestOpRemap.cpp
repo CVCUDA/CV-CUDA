@@ -43,9 +43,9 @@ namespace ttype = nvcv::test::type;
 // Fixed seed: random_device made tests non-deterministic across CI runs and
 // occasionally produced ill-conditioned numerical inputs that exceeded
 // EXPECT_NEAR tolerances on rare-config CI. Use a known-good fixed seed.
-static std::default_random_engine &Rng()
+static std::default_random_engine &Rng() // NOSONAR: test data only.
 {
-    static std::default_random_engine rng(12345);
+    static std::default_random_engine rng(12345); // NOSONAR: test data only.
     return rng;
 }
 
@@ -968,7 +968,7 @@ TEST_P(OpRemap_Negative, op)
     cvcuda::Remap op;
     EXPECT_EQ(NVCV_ERROR_INVALID_ARGUMENT, nvcv::ProtectCall(
                                                [&op, &stream, &srcTensor, &dstTensor, &mapTensor, &kSrcInterp,
-                                                &kMapInterp, &kMapValueType, &kAlignCorners, &kBorderType, &borderValue]
+                                                &kMapInterp, &kBorderType, &borderValue]
                                                {
                                                    op(stream, srcTensor, dstTensor, mapTensor, kSrcInterp, kMapInterp,
                                                       kMapValueType, kAlignCorners, kBorderType, borderValue);
@@ -1032,8 +1032,7 @@ TEST_P(OpRemapVarshape_Negative, op)
 
     cvcuda::Remap op;
     EXPECT_EQ(NVCV_ERROR_INVALID_ARGUMENT, nvcv::ProtectCall(
-                                               [&op, &stream, &batchSrc, &batchDst, &mapTensor, &kSrcInterp,
-                                                &kMapInterp, &kMapValueType, &kAlignCorners, &kBorderType, &borderValue]
+                                               [&op, &stream, &batchSrc, &batchDst, &mapTensor, &borderValue]
                                                {
                                                    op(stream, batchSrc, batchDst, mapTensor, kSrcInterp, kMapInterp,
                                                       kMapValueType, kAlignCorners, kBorderType, borderValue);
@@ -1071,7 +1070,7 @@ TEST(OpRemap_Negative, varshape_hasDifferentFormat)
     for (const auto &[inputFmtExtra, outputFmtExtra] : testSet)
     {
         // Create input and output
-        std::default_random_engine    randEng;
+        std::default_random_engine    randEng; // NOSONAR: test data only.
         std::uniform_int_distribution rndSrcWidth(ScaledSize(srcWidthBase, 0.8), ScaledSize(srcWidthBase, 1.1));
         std::uniform_int_distribution rndSrcHeight(ScaledSize(srcHeightBase, 0.8), ScaledSize(srcHeightBase, 1.1));
         std::uniform_int_distribution rndDstWidth(ScaledSize(dstWidthBase, 0.8), ScaledSize(dstWidthBase, 1.1));

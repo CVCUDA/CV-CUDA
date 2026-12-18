@@ -65,6 +65,8 @@ CVCUDA_PUBLIC NVCVStatus cvcudaBrightnessContrastCreate(NVCVOperatorHandle *hand
  *
  *  Limitations:
  *
+ *  Two-channel images require an interleaved layout.
+ *
  *  Input:
  *       Data Layout:    [kNHWC, kHWC, kNCHW, kCHW]
  *       Channels:       [1, 2, 3, 4]

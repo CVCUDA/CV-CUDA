@@ -34,10 +34,10 @@ Combines manylinux base with CUDA toolkit for building CV-CUDA packages.
 
 | Image Name | GCC Version | CUDA Version | Base Image |  Purpose |
 |------------|-------------|--------------|----------------|---------|
-| `builder_cu12.2.0_gcc10` | 10 | 12.2.0 | `manylinux_2_28` | CUDA 12.2 builds for CV-CUDA packages (multi-arch) |
-| `builder_cu12.5.0_gcc10` | 10 | 12.5.0 | `manylinux_2_28` | CUDA 12.5 builds for CV-CUDA packages (multi-arch) |
+| `builder_cu12.2.2_gcc10` | 10 | 12.2.2 | `manylinux_2_28` | CUDA 12.2 builds for CV-CUDA packages (multi-arch) |
+| `builder_cu12.5.1_gcc10` | 10 | 12.5.1 | `manylinux_2_28` | CUDA 12.5 builds for CV-CUDA packages (multi-arch) |
 | `builder_cu13.0.1_gcc10` | 10 | 13.0.1 | `manylinux_2_28` | CUDA 13.0 builds for CV-CUDA packages (multi-arch) |
-| `builder_cu13.3.0_gcc10` | 10 | 13.3.0 | `manylinux_2_28` | CUDA 13.3 builds for CV-CUDA packages (multi-arch) |
+| `builder_cu13.4.1_gcc10` | 10 | 13.4.1 | `manylinux_2_28` | CUDA 13.4 builds for CV-CUDA packages (multi-arch) |
 
 ### Build Dependencies
 
@@ -76,12 +76,20 @@ Combines manylinux base with CUDA toolkit for building CV-CUDA packages.
 ### Builder Image Features
 
 All builder images include:
-- **CMake 3.24.3** - Modern build system
+- **CMake 3.24.4** - Modern build system
 - **Python Support** - Multiple Python versions (3.10-3.14) from ManyLinux
 - **nanobind** - Installed for all Python versions (Python bindings build dependency)
 - **dlpack** - DLPack tensor exchange protocol headers (installed from source)
-- **Documentation Tools** - Sphinx 7.4.7, sphinx_rtd_theme, breathe
-- **Development Tools** - patchelf 0.17.2, setuptools, wheel, clang 14.0
+- **Documentation Tools** - Sphinx 8.1.3, sphinx_rtd_theme, breathe
+- **Development Tools** - patchelf 0.19.1.0, setuptools, wheel
+- **Host Compilers** - GCC 10 (gcc-toolset-10) and Clang 14.0.0 (pinned official LLVM 14.0.0
+  prebuilt, SHA256-verified). Clang is a commonly-supported version, compatible with every CUDA
+  toolkit in the matrix (CUDA 12.2 caps NVCC host Clang at 15). The plain
+  ``clang``/``clang++``/``clang-14``/``clang++-14`` on PATH are wrappers that pin
+  ``--gcc-toolchain`` to gcc-toolset-10, so Clang deterministically uses gcc-toolset-10's
+  headers, crt and libstdc++ (the GCC 10 compatibility this manylinux builder retains). One
+  image produces both GCC and Clang builds; override the host compiler with both ``CC`` and
+  ``CXX`` (e.g. ``CC=gcc CXX=g++`` or ``CC=clang-14 CXX=clang++-14``).
 - **CUDA Integration** - Full CUDA toolkit from base CUDA images
 - **Git Support** - git-lfs for large file handling
 
@@ -97,17 +105,18 @@ The build script `build_dockers.sh` creates several development image variants:
 
 | Image | Base Image | CUDA | NumPy | PyTorch | Python Versions |
 |-------|------------|------|-------|---------|-----------------|
-| `devel_u26.04_cu13.3.0_num2` | nvidia/cuda:13.3.0-devel-ubuntu26.04 | 13.3.0 | 2.x (2.2.6-2.3.3) | 2.11.0 | 3.14 (multi-arch)¹ |
-| `devel_u22.04_cu12.5.0_num1` | nvidia/cuda:12.5.0-devel-ubuntu22.04 | 12.5.0 | 1.26.4 | 2.9.1 | 3.10 (multi-arch) |
-| `devel_u22.04_py310-314_cu12.5.0_num2` | nvidia/cuda:12.5.0-devel-ubuntu22.04 | 12.5.0 | 2.x (2.2.6-2.3.3) | 2.9.1 | 3.10-3.14 (multi-arch) |
-| `devel_u26.04_py310-314_cu13.3.0_num2` | nvidia/cuda:13.3.0-devel-ubuntu26.04 | 13.3.0 | 2.x (2.2.6-2.3.3) | 2.11.0 | 3.10-3.14 (multi-arch)¹ |
+| `devel_u26.04_cu13.4.1_num2` | nvidia/cuda:13.4.1-devel-ubuntu26.04 | 13.4.1 | 2.x (2.2.6 / 2.4.6) | 2.14.0 | 3.14 (multi-arch)¹ |
+| `devel_u22.04_cu12.5.1_num1` | nvidia/cuda:12.5.1-devel-ubuntu22.04 | 12.5.1 | 1.26.4 | 2.14.0 | 3.10 (multi-arch) |
+| `devel_u22.04_py310-314_cu12.5.1_num2` | nvidia/cuda:12.5.1-devel-ubuntu22.04 | 12.5.1 | 2.x (2.2.6 / 2.4.6) | 2.14.0 | 3.10-3.14 (multi-arch) |
+| `devel_u26.04_py310-314_cu13.4.1_num2` | nvidia/cuda:13.4.1-devel-ubuntu26.04 | 13.4.1 | 2.x (2.2.6 / 2.4.6) | 2.14.0 | 3.10-3.14 (multi-arch)¹ |
 
 The NumPy 1 image uses CuPy 13.6.0, the newest release compatible with NumPy
-1.26. The NumPy 2 images use CuPy 14.0.1.
+1.26. The NumPy 2 images use CuPy 14.2.0.
 
-*Note: PyTorch 2.8.0 supports Python 3.10-3.13, PyTorch 2.9.0/2.11.0 support Python 3.10-3.14
+PyTorch 2.14.0 and torchvision 0.29.0 use the `cu126` and `cu130` wheel indexes.
+NumPy 2.2.6 is retained for Python 3.10; Python 3.11+ uses NumPy 2.4.6.
 
-¹ The CUDA 13.3 / Ubuntu 26.04 devel images are built with `INSTALL_NSIGHT_COMPUTE=1`,
+¹ The CUDA 13.4 / Ubuntu 26.04 devel images are built with `INSTALL_NSIGHT_COMPUTE=1`,
 which adds the Nsight Compute (`ncu`) and Nsight Systems (`nsys`) CLIs for kernel/timeline
 profiling (the `num2` 3.14 image is also the CI `TestBenchmarks` runner). The CUDA 12.5
 devel images leave the arg at its `0` default to stay lean (Nsight Compute alone is
@@ -115,9 +124,9 @@ devel images leave the arg at its `0` default to stay lean (Nsight Compute alone
 
 **Key Features:**
 - **Python Versions:** 3.10, 3.11, 3.12, 3.13, 3.14
-- **Development Tools:** CMake 3.31.1, build-essential, clang-14 (Ubuntu 22.04), clang-18 (Ubuntu 26.04), ninja-build
+- **Development Tools:** CMake 3.31.12, build-essential, clang-14 (Ubuntu 22.04), clang-18 (Ubuntu 26.04), ninja-build
 - **Compilers:** GCC 10-13 (Ubuntu 22.04), GCC 11-15 (Ubuntu 26.04)
-- **Profiling (CUDA 13.3 devel images):** Nsight Compute (`ncu`), Nsight Systems (`nsys`)
+- **Profiling (CUDA 13.4 devel images):** Nsight Compute (`ncu`), Nsight Systems (`nsys`)
 - **Testing:** Google Test/Mock, pytest
 - **ML Frameworks:** PyTorch, CuPy (CUDA-specific versions)
 - **Documentation:** Doxygen, Sphinx ecosystem
@@ -173,15 +182,62 @@ where $REGISTRY_PREFIX should be set to your remote registry.
 - `local` - Build for native architecture only, load into local Docker (default when no registry)
 - `multiarch` - Build for both x86_64 and aarch64, push to registry (default when registry provided)
 
+#### Incremental Builds and Disk Usage
+
+For routine rebuilds, leave `NO_CACHE` unset. The script imports each image's
+versioned registry cache and exports inline cache with every push. BuildKit
+compares the actual Dockerfile, build arguments, input files, and base images;
+unchanged layers are reused, rather than treating an existing tag as proof that
+the image is current. A cache-resolution/export pass still runs for each image,
+and evicted data may need downloading again, but cached `RUN` steps do not rerun.
+
+The dedicated builder is retained across invocations. Unused cache is pruned
+before the first image and immediately after each successful push or local load,
+instead of accumulating all nine images' build state until the end. Successful
+Buildx history records are removed; a failed build's record and cache remain
+available for diagnosis and retry. Concurrent script invocations using the same
+builder are rejected with an advisory lock.
+
+| Environment Variable | Default | Purpose |
+|----------------------|---------|---------|
+| `CACHE_MAX_USED_SPACE` | `20GB` | Target maximum retained builder cache after pruning |
+| `CACHE_MIN_FREE_SPACE` | `40GB` | Target free space on the builder's filesystem |
+| `BUILD_MAX_PARALLELISM` | `2` | Maximum concurrent BuildKit execution steps on newly created builders |
+
+Space settings accept whole `MB`, `GB`, or `TB` values. The maximum must be
+positive; the free-space target may be zero. Pruning retains a minimum of 1 MB.
+New builders also receive automatic garbage-collection settings using these
+limits. Existing builders keep their creation-time GC and parallelism settings,
+but per-image pruning always uses the current space settings. To change a
+builder's creation-time settings, remove it while idle and rerun the script;
+this discards its local cache, not the registry cache.
+
+These are **best-effort cache targets, not hard limits on peak disk usage**.
+Active layers and retained build results cannot always be pruned; both
+architectures of a large image can need substantially more space while building
+and exporting. Pruning affects only the selected builder, never unrelated Docker
+data. In `local` mode, images loaded into Docker's image store remain on disk and
+are outside this cache budget. Prefer `multiarch` mode for registry publication
+without retaining those additional local image copies.
+
+The host needs Python 3, `flock`, and a Docker Buildx version supporting
+`history rm` and the `prune --max-used-space`, `--min-free-space`, and
+`--reserved-space` options. The script checks these prerequisites before building.
+
+```bash
+CACHE_MAX_USED_SPACE=12GB CACHE_MIN_FREE_SPACE=40GB \
+  ./docker/build_dockers.sh "$REGISTRY_PREFIX" multiarch
+```
+
 ### Using Development Images
 ```bash
 # Run development container (automatically selects correct architecture)
-docker run -it --gpus all devel_u22.04_cu12.5.0_num1:v9
+docker run -it --gpus all devel_u22.04_cu12.5.1_num1:v19
 
 # Mount source code for development
 docker run -it --gpus all \
   -v /path/to/cvcuda:/workspace \
-  devel_u22.04_cu12.5.0_num1:v9
+  devel_u22.04_cu12.5.1_num1:v19
 ```
 
 ### Using Builder Images for Package Creation
@@ -189,7 +245,7 @@ docker run -it --gpus all \
 # Use builder for creating wheels (automatically selects correct architecture)
 docker run -it --gpus all \
   -v /path/to/cvcuda:/workspace \
-  builder_cu12.5.0_gcc10:v1
+  builder_cu12.5.1_gcc10:v19
 ```
 
 ## Maintenance Notes
@@ -220,9 +276,51 @@ For development images, update the build arguments to docker buildx in `build_do
 - Ensure sufficient disk space for multi-stage builds
 - Verify network connectivity for downloading CUDA installers
 
+### ARM64 Emulation and ldconfig
+
+Under QEMU, `ldconfig` can intermittently segfault during process startup,
+before it reads any libraries. A failure immediately after Python's successful
+`ensurepip` output can therefore come from the following `ldconfig` command,
+not Python itself.
+
+The Dockerfiles scope `QEMU_RESERVED_VA=0x100000000` to each explicit `ldconfig`
+invocation. This reserves 4 GiB of guest virtual address space for that command
+to avoid the observed startup failure. It does not allocate 4 GiB of physical
+memory or change the host's emulator registration. Do not turn it into a global
+Docker `ENV`: Python, compilers, and other tools must retain their normal address
+space. This mitigation does not establish that every QEMU segmentation fault
+has the same cause.
+
+### ARM64 Emulation and tar
+
+On Ubuntu 26.04, `tar: Cannot open: Invalid argument` after a successful archive
+checksum check can indicate a host-emulator incompatibility. The registered
+QEMU 9.2.2 reproduced this with the verified ccache 4.14 archive: `openat2`
+returned `EINVAL`. Updating only the host's ARM64 registration to the tested
+QEMU 10.2.3 resolved it, including in an uncached build through the same builder.
+
+Check the host's registered emulator rather than assuming BuildKit's bundled
+QEMU is used. Update the ARM64 registration only while builds are idle; this
+does not require changing the archive checksum, recreating the builder, or
+clearing its cache. The scoped `ldconfig` workaround addresses a separate
+startup failure and remains necessary for the tested emulation setup.
+
 ### Cache Issues
-- Use `docker system prune` to clear build cache
-- Remove and recreate buildx builder: `docker buildx rm cvcuda_multiarch_builder` (or `cvcuda_builder_x86_64`/`cvcuda_builder_aarch64` for local builds)
+
+Set `NO_CACHE=1` when invoking `build_dockers.sh` to pass `--no-cache --pull`
+to every image build and skip registry-cache imports. Cache exports remain
+enabled for subsequent builds. This still pushes images in `multiarch` mode:
+
+```bash
+NO_CACHE=1 VERSION=19 ./docker/build_dockers.sh <REGISTRY_PREFIX> multiarch
+```
+
+For a completely fresh start, including package-download cache mounts, first
+remove the relevant idle builder with `docker buildx rm cvcuda_multiarch_builder`
+(or `cvcuda_builder_x86_64`/`cvcuda_builder_aarch64` for local builds), without
+`--keep-state`. The script recreates it. Do not remove a builder while it is
+building, or prune unrelated Docker data. Removing the local builder alone does
+not prevent registry-cache reuse; use `NO_CACHE=1` for the next build as well.
 
 ### Registry Authentication
 - Ensure proper authentication to registry before using `REGISTRY_PREFIX`

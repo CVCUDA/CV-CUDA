@@ -81,7 +81,7 @@ even when the new object uses fewer bytes:
    :start-after: # docs-start: main
    :end-before: # docs-end: main
 
-In this example, ``tensor2`` has a different shape but fits in ``tensor1``'s allocation.
+In this example, ``_tensor2`` has a different shape but fits in ``_tensor1``'s allocation.
 No new GPU memory allocation occurs.
 
 Cache reuse also applies to wrapped objects, improving efficiency even though they don't consume cache memory.

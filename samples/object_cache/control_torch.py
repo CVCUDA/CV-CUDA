@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -32,7 +32,7 @@ def set_default_cache_limit() -> None:
 # docs-start: query
 def query_cache_size() -> None:
     print(cvcuda.current_cache_size_inbytes())
-    img = cvcuda.Image.zeros((1, 1), cvcuda.Format.F32)  # noqa: F841
+    _img = cvcuda.Image.zeros((1, 1), cvcuda.Format.F32)  # noqa: F841
     print(cvcuda.current_cache_size_inbytes())
 
 

@@ -33,9 +33,9 @@ namespace gt   = ::testing;
 namespace test = nvcv::test;
 using namespace cvcuda::priv;
 
-static std::mt19937 &Rng()
+static std::mt19937 &Rng() // NOSONAR: test data only.
 {
-    static std::mt19937 rng;
+    static std::mt19937 rng; // NOSONAR: test data only.
     return rng;
 }
 

@@ -21,6 +21,7 @@
 #include <nvcv/util/Ranges.hpp>
 
 #include <array>
+#include <cassert>
 #include <list>
 #include <map>
 #include <vector>
@@ -38,11 +39,14 @@ public:
     explicit RangeMember(int len = DEFAULT_RANGE_SIZE)
         : m_length(len)
     {
+        assert(0 <= len && len <= DEFAULT_RANGE_SIZE);
     }
 
+    // Point into real storage: offsetting (or dereferencing) a null pointer is undefined behavior,
+    // which clang's -fsanitize=undefined reports.
     int *begin() const
     {
-        return nullptr;
+        return m_storage.data();
     }
 
     int *end() const
@@ -51,14 +55,13 @@ public:
     }
 
 private:
-    int m_length;
+    int                                         m_length;
+    mutable std::array<int, DEFAULT_RANGE_SIZE> m_storage{};
 };
 
 class NotRangeBegin
 {
 public:
-    explicit NotRangeBegin(int = DEFAULT_RANGE_SIZE) {}
-
     int *begin() const
     {
         return nullptr;
@@ -68,8 +71,6 @@ public:
 class NotRangeEnd
 {
 public:
-    explicit NotRangeEnd(int = DEFAULT_RANGE_SIZE) {}
-
     int *end() const
     {
         return nullptr;
@@ -78,8 +79,6 @@ public:
 
 class NotRange
 {
-public:
-    explicit NotRange(int = DEFAULT_RANGE_SIZE) {}
 };
 
 namespace range {
@@ -89,11 +88,14 @@ public:
     explicit RangeGlobal(int len = DEFAULT_RANGE_SIZE)
         : m_length(len)
     {
+        assert(0 <= len && len <= DEFAULT_RANGE_SIZE);
     }
 
+    // Point into real storage: offsetting (or dereferencing) a null pointer is undefined behavior,
+    // which clang's -fsanitize=undefined reports.
     int *my_begin() const
     {
-        return nullptr;
+        return m_storage.data();
     }
 
     int *my_end() const
@@ -102,7 +104,8 @@ public:
     }
 
 private:
-    int m_length;
+    int                                         m_length;
+    mutable std::array<int, DEFAULT_RANGE_SIZE> m_storage{};
 };
 
 int *begin(const RangeGlobal &r)

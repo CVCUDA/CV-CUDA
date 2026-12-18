@@ -19,6 +19,7 @@
 #include "PlanarParityUtils.hpp"
 
 #include <common/TensorDataUtils.hpp>
+#include <common/TypedTests.hpp>
 #include <common/ValueTests.hpp>
 #include <cvcuda/OpPosterize.hpp>
 
@@ -84,30 +85,33 @@ BT PosterizePaddedValue(uint64_t ordinal, bool firstRow)
 }
 
 template<typename BT>
-void RunPosterizePaddedTensor(nvcv::ImageFormat fmt, int width, int height, int batch, int padBytes, int bits)
+auto MakePosterizePaddedTensorWrapper(nvcv::ImageFormat fmt, int width, int height, int batch, int64_t rowStride,
+                                      bool unbatched, int pointerOffset)
 {
-    const bool    planar        = fmt.numPlanes() > 1;
-    const int     channels      = fmt.numChannels();
-    const int64_t elemBytes     = sizeof(BT);
-    const int64_t rowElems      = static_cast<int64_t>(width) * (planar ? 1 : channels);
-    const int64_t rowBytes      = rowElems * elemBytes;
-    const int64_t rowStride     = rowBytes + padBytes;
-    const int64_t planeStride   = rowStride * height;
-    const int64_t sampleStride  = planeStride * (planar ? channels : 1);
-    const int     rowsPerSample = height * (planar ? channels : 1);
-    const size_t  totalBytes    = static_cast<size_t>(sampleStride) * batch;
+    const bool    planar       = fmt.numPlanes() > 1;
+    const int     channels     = fmt.numChannels();
+    const int64_t elemBytes    = sizeof(BT);
+    const int64_t planeStride  = rowStride * height;
+    const int64_t sampleStride = planeStride * (planar ? channels : 1);
 
-    NVCVByte *srcPtr = nullptr;
-    NVCVByte *dstPtr = nullptr;
-    ASSERT_EQ(cudaSuccess, cudaMalloc(&srcPtr, totalBytes));
-    ASSERT_EQ(cudaSuccess, cudaMalloc(&dstPtr, totalBytes));
-
-    auto wrapTensor = [&](NVCVByte *ptr)
+    return [fmt, width, height, batch, rowStride, unbatched, pointerOffset, planar, channels, planeStride,
+            sampleStride](NVCVByte *ptr)
     {
         nvcv::TensorDataStridedCuda::Buffer buffer{};
-        buffer.basePtr = ptr;
+        buffer.basePtr = ptr + pointerOffset;
         if (planar)
         {
+            if (unbatched)
+            {
+                buffer.strides[0] = planeStride;
+                buffer.strides[1] = rowStride;
+                buffer.strides[2] = elemBytes;
+                return nvcv::TensorWrapData(nvcv::TensorDataStridedCuda{
+                    nvcv::TensorShape{{channels, height, width}, "CHW"},
+                    nvcv::DataType{     fmt.planeDataType(0)      },
+                    buffer
+                });
+            }
             buffer.strides[0] = sampleStride;
             buffer.strides[1] = planeStride;
             buffer.strides[2] = rowStride;
@@ -115,6 +119,17 @@ void RunPosterizePaddedTensor(nvcv::ImageFormat fmt, int width, int height, int 
             return nvcv::TensorWrapData(nvcv::TensorDataStridedCuda{
                 nvcv::TensorShape{{batch, channels, height, width}, "NCHW"},
                 nvcv::DataType{            fmt.planeDataType(0)       },
+                buffer
+            });
+        }
+        if (unbatched)
+        {
+            buffer.strides[0] = rowStride;
+            buffer.strides[1] = channels * elemBytes;
+            buffer.strides[2] = elemBytes;
+            return nvcv::TensorWrapData(nvcv::TensorDataStridedCuda{
+                nvcv::TensorShape{          {height, width, channels}, "HWC"},
+                nvcv::DataType{fmt.planeDataType(0).channelType(0)      },
                 buffer
             });
         }
@@ -128,13 +143,19 @@ void RunPosterizePaddedTensor(nvcv::ImageFormat fmt, int width, int height, int 
             buffer
         });
     };
+}
 
+template<typename BT>
+std::vector<uint8_t> MakePosterizePaddedInput(size_t totalBytes, int pointerOffset, int batch, int rowsPerSample,
+                                              int64_t sampleStride, int64_t rowStride, int64_t rowElems)
+{
+    constexpr int64_t    elemBytes = sizeof(BT);
     std::vector<uint8_t> srcBytes(totalBytes, 0x3D);
     for (int row = 0; row < batch * rowsPerSample; ++row)
     {
         const int  n         = row / rowsPerSample;
         const int  r         = row % rowsPerSample;
-        const auto rowOffset = static_cast<size_t>(n * sampleStride + r * rowStride);
+        const auto rowOffset = pointerOffset + static_cast<size_t>(n * sampleStride + r * rowStride);
         for (int64_t e = 0; e < rowElems; ++e)
         {
             const uint64_t ordinal = (static_cast<uint64_t>(n) * rowsPerSample + r) * rowElems + e;
@@ -142,9 +163,53 @@ void RunPosterizePaddedTensor(nvcv::ImageFormat fmt, int width, int height, int 
             std::memcpy(srcBytes.data() + rowOffset + static_cast<size_t>(e * elemBytes), &value, elemBytes);
         }
     }
+    return srcBytes;
+}
+
+template<typename BT>
+void RunPosterizePaddedTensor(nvcv::ImageFormat fmt, int width, int height, int batch, int padBytes, int bits,
+                              bool inPlace = false, bool unbatched = false, int pointerOffset = 0)
+{
+    SCOPED_TRACE(testing::Message() << "width=" << width << " height=" << height << " batch=" << batch << " format="
+                                    << fmt << " padBytes=" << padBytes << " bits=" << bits << " inPlace=" << inPlace
+                                    << " unbatched=" << unbatched << " pointerOffset=" << pointerOffset);
+    ASSERT_TRUE(!unbatched || batch == 1);
+    const bool    planar        = fmt.numPlanes() > 1;
+    const int     channels      = fmt.numChannels();
+    const int64_t elemBytes     = sizeof(BT);
+    const int64_t rowElems      = static_cast<int64_t>(width) * (planar ? 1 : channels);
+    const int64_t rowBytes      = rowElems * elemBytes;
+    const int64_t rowStride     = rowBytes + padBytes;
+    const int64_t planeStride   = rowStride * height;
+    const int     planes        = planar ? channels : 1;
+    const int64_t sampleStride  = planeStride * planes;
+    const int     rowsPerSample = height * planes;
+    const size_t  payloadEnd    = pointerOffset + static_cast<size_t>(sampleStride) * batch;
+    const size_t  totalBytes    = payloadEnd + 32;
+
+    NVCVByte *srcPtr = nullptr;
+    NVCVByte *dstPtr = nullptr;
+    ASSERT_EQ(cudaSuccess, cudaMalloc(&srcPtr, totalBytes));
+    if (inPlace)
+    {
+        dstPtr = srcPtr;
+    }
+    else
+    {
+        ASSERT_EQ(cudaSuccess, cudaMalloc(&dstPtr, totalBytes));
+    }
+
+    auto wrapTensor
+        = MakePosterizePaddedTensorWrapper<BT>(fmt, width, height, batch, rowStride, unbatched, pointerOffset);
+
+    std::vector<uint8_t>       srcBytes = MakePosterizePaddedInput<BT>(totalBytes, pointerOffset, batch, rowsPerSample,
+                                                                 sampleStride, rowStride, rowElems);
     const std::vector<uint8_t> dstSentinel(totalBytes, 0xA5);
     ASSERT_EQ(cudaSuccess, cudaMemcpy(srcPtr, srcBytes.data(), totalBytes, cudaMemcpyHostToDevice));
-    ASSERT_EQ(cudaSuccess, cudaMemcpy(dstPtr, dstSentinel.data(), totalBytes, cudaMemcpyHostToDevice));
+    if (!inPlace)
+    {
+        ASSERT_EQ(cudaSuccess, cudaMemcpy(dstPtr, dstSentinel.data(), totalBytes, cudaMemcpyHostToDevice));
+    }
 
     nvcv::Tensor src = wrapTensor(srcPtr);
     nvcv::Tensor dst = wrapTensor(dstPtr);
@@ -157,14 +222,21 @@ void RunPosterizePaddedTensor(nvcv::ImageFormat fmt, int width, int height, int 
 
     std::vector<uint8_t> dstBytes(totalBytes);
     ASSERT_EQ(cudaSuccess, cudaMemcpy(dstBytes.data(), dstPtr, totalBytes, cudaMemcpyDeviceToHost));
+    if (!inPlace)
+    {
+        std::vector<uint8_t> sourceAfter(totalBytes);
+        ASSERT_EQ(cudaSuccess, cudaMemcpy(sourceAfter.data(), srcPtr, totalBytes, cudaMemcpyDeviceToHost));
+        EXPECT_EQ(srcBytes, sourceAfter);
+        ASSERT_EQ(cudaSuccess, cudaFree(dstPtr));
+    }
     ASSERT_EQ(cudaSuccess, cudaFree(srcPtr));
-    ASSERT_EQ(cudaSuccess, cudaFree(dstPtr));
 
+    const uint8_t sentinel = inPlace ? 0x3D : 0xA5;
     for (int row = 0; row < batch * rowsPerSample; ++row)
     {
         const int  n         = row / rowsPerSample;
         const int  r         = row % rowsPerSample;
-        const auto rowOffset = static_cast<size_t>(n * sampleStride + r * rowStride);
+        const auto rowOffset = pointerOffset + static_cast<size_t>(n * sampleStride + r * rowStride);
         for (int64_t e = 0; e < rowElems; ++e)
         {
             BT           in{};
@@ -177,9 +249,17 @@ void RunPosterizePaddedTensor(nvcv::ImageFormat fmt, int width, int height, int 
         }
         for (int64_t b = rowBytes; b < rowStride; ++b)
         {
-            ASSERT_EQ(0xA5, dstBytes[rowOffset + static_cast<size_t>(b)])
+            ASSERT_EQ(sentinel, dstBytes[rowOffset + static_cast<size_t>(b)])
                 << "padding overwritten at sample " << n << " row " << r;
         }
+    }
+    for (size_t b = 0; b < static_cast<size_t>(pointerOffset); ++b)
+    {
+        ASSERT_EQ(sentinel, dstBytes[b]) << "prefix overwritten at byte " << b;
+    }
+    for (size_t b = payloadEnd; b < totalBytes; ++b)
+    {
+        ASSERT_EQ(sentinel, dstBytes[b]) << "suffix overwritten at byte " << b;
     }
 }
 
@@ -465,6 +545,35 @@ TEST(OpPosterize, padded_tensor_dispatch_and_valid_bit_boundaries)
     RunPosterizePaddedTensor<uint8_t>(nvcv::FMT_RGB8p, 41, 13, 2, 2, 8); // unaligned rows: scalar path
 }
 
+TEST(OpPosterize, byte_stream_small_and_medium_workloads)
+{
+    for (auto format : {nvcv::FMT_U8, nvcv::FMT_RGB8, nvcv::FMT_RGBA8, nvcv::FMT_RGB8p, nvcv::FMT_RGBA8p})
+    {
+        RunPosterizePaddedTensor<uint8_t>(format, 224, 224, 1, 0, 4);
+        RunPosterizePaddedTensor<uint8_t>(format, 224, 224, 8, 0, 4);
+        RunPosterizePaddedTensor<uint8_t>(format, 224, 224, 32, 0, 4);
+        RunPosterizePaddedTensor<uint8_t>(format, 1280, 720, 1, 0, 4);
+        RunPosterizePaddedTensor<uint8_t>(format, 1920, 1080, 1, 16, 4);
+        RunPosterizePaddedTensor<uint8_t>(format, 224, 224, 8, 0, 4, true);
+    }
+}
+
+TEST(OpPosterize, byte_stream_masks_layouts_and_tails)
+{
+    for (auto format : {nvcv::FMT_U8, nvcv::FMT_RGB8, nvcv::FMT_RGBA8, nvcv::FMT_RGB8p, nvcv::FMT_RGBA8p})
+    {
+        for (int bits : {0, 1, 4, 7, 8})
+        {
+            for (bool inPlace : {false, true})
+            {
+                RunPosterizePaddedTensor<uint8_t>(format, 257, 3, 2, 0, bits, inPlace);
+                RunPosterizePaddedTensor<uint8_t>(format, 257, 3, 1, 0, bits, inPlace, true);
+                RunPosterizePaddedTensor<uint8_t>(format, 257, 3, 2, 13, bits, inPlace, false, 1);
+            }
+        }
+    }
+}
+
 TEST(OpPosterize, planar_tensor_and_varshape_vector_dispatch)
 {
     // Keep Tensor rows outside the 16-byte carrier alignment while retaining 4-byte Vec4 alignment,
@@ -556,6 +665,169 @@ TEST(OpPosterize, planar_varshape_plane_grid_fallback)
 
     ASSERT_EQ(cudaSuccess, cudaFree(srcPtr));
     ASSERT_EQ(cudaSuccess, cudaFree(dstPtr));
+}
+
+namespace {
+
+struct PosterizeWrappedRgbStorage
+{
+    int                  width;
+    int                  height;
+    int64_t              srcPitch;
+    int64_t              dstPitch;
+    size_t               srcOffset;
+    size_t               dstOffset;
+    std::vector<uint8_t> input;
+    std::vector<uint8_t> expected;
+    NVCVByte            *src = nullptr;
+    NVCVByte            *dst = nullptr;
+};
+
+void SetUpPosterizeWrappedRgbStorage(PosterizeWrappedRgbStorage &image, int width, int n, int alignmentCase,
+                                     bool inPlace)
+{
+    constexpr std::array<int, 3> kHeights{1, 5, 7};
+    image.width            = width + n;
+    image.height           = kHeights[n];
+    const int64_t rowBytes = image.width * 3;
+    const int64_t aligned  = (rowBytes + 15) / 16 * 16;
+    image.srcPitch         = aligned + 16 + (alignmentCase == 1 ? 1 : 0);
+    image.dstPitch         = aligned + 32 + (alignmentCase == 1 ? 3 : 0);
+    image.srcOffset        = 16 + (alignmentCase == 2 ? 1 : 0);
+    image.dstOffset        = 16 + (alignmentCase == 3 ? 1 : 0);
+    if (inPlace)
+    {
+        image.dstPitch  = image.srcPitch;
+        image.dstOffset = image.srcOffset;
+    }
+    image.input.assign(image.srcOffset + image.srcPitch * image.height + 16, 0x3D);
+    image.expected.resize(image.dstOffset + image.dstPitch * image.height + 16);
+    for (int y = 0; y < image.height; ++y)
+    {
+        for (int b = 0; b < rowBytes; ++b)
+        {
+            image.input[image.srcOffset + y * image.srcPitch + b]
+                = static_cast<uint8_t>((n * 131 + y * 17 + b) * 37 + 11);
+        }
+        image.input[image.srcOffset + y * image.srcPitch]     = 0;
+        image.input[image.srcOffset + y * image.srcPitch + 1] = 255;
+    }
+    ASSERT_EQ(cudaSuccess, cudaMalloc(&image.src, image.input.size()));
+    if (inPlace)
+    {
+        image.dst = image.src;
+    }
+    else
+    {
+        ASSERT_EQ(cudaSuccess, cudaMalloc(&image.dst, image.expected.size()));
+    }
+}
+
+void PreparePosterizeWrappedRgbExpected(PosterizeWrappedRgbStorage &image, int bits, bool inPlace)
+{
+    ASSERT_EQ(cudaSuccess, cudaMemcpy(image.src, image.input.data(), image.input.size(), cudaMemcpyHostToDevice));
+    if (inPlace)
+    {
+        image.expected = image.input;
+    }
+    else
+    {
+        std::fill_n(image.expected.begin(), image.expected.size(), 0xA5);
+        ASSERT_EQ(cudaSuccess, cudaMemset(image.dst, 0xA5, image.expected.size()));
+    }
+    for (int y = 0; y < image.height; ++y)
+    {
+        for (int b = 0; b < image.width * 3; ++b)
+        {
+            image.expected[image.dstOffset + y * image.dstPitch + b]
+                = PosterizeScalarGold(image.input[image.srcOffset + y * image.srcPitch + b], bits);
+        }
+    }
+}
+
+void CheckPosterizeWrappedRgbStorage(const PosterizeWrappedRgbStorage &image, bool inPlace)
+{
+    std::vector<uint8_t> got(image.expected.size());
+    ASSERT_EQ(cudaSuccess, cudaMemcpy(got.data(), image.dst, got.size(), cudaMemcpyDeviceToHost));
+    EXPECT_EQ(image.expected, got);
+    if (!inPlace)
+    {
+        std::vector<uint8_t> sourceAfter(image.input.size());
+        ASSERT_EQ(cudaSuccess, cudaMemcpy(sourceAfter.data(), image.src, sourceAfter.size(), cudaMemcpyDeviceToHost));
+        EXPECT_EQ(image.input, sourceAfter);
+    }
+}
+
+void RunPosterizeWrappedRgbBits(std::array<PosterizeWrappedRgbStorage, 3> &images, nvcv::ImageBatchVarShape &srcBatch,
+                                nvcv::ImageBatchVarShape &dstBatch, cudaStream_t stream, int bits, bool inPlace)
+{
+    SCOPED_TRACE(bits);
+    for (auto &image : images)
+    {
+        ASSERT_NO_FATAL_FAILURE(PreparePosterizeWrappedRgbExpected(image, bits, inPlace));
+    }
+    ASSERT_NO_THROW(invokeBits(bits)(stream, srcBatch, dstBatch));
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream));
+    for (const auto &image : images)
+    {
+        ASSERT_NO_FATAL_FAILURE(CheckPosterizeWrappedRgbStorage(image, inPlace));
+    }
+}
+
+void RunPosterizeWrappedRgbVarShape(int width, int alignmentCase, bool inPlace)
+{
+    SCOPED_TRACE(testing::Message() << "width=" << width << " alignmentCase=" << alignmentCase
+                                    << " inPlace=" << inPlace);
+    constexpr int                                 batch = 3;
+    std::array<PosterizeWrappedRgbStorage, batch> images{};
+    nvcv::ImageBatchVarShape                      srcBatch(batch);
+    nvcv::ImageBatchVarShape                      dstBatch(batch);
+    auto                                          wrapImage = [](NVCVByte *ptr, int w, int h, int64_t pitch)
+    {
+        nvcv::ImageDataStridedCuda::Buffer buffer{};
+        buffer.numPlanes           = 1;
+        buffer.planes[0].width     = w;
+        buffer.planes[0].height    = h;
+        buffer.planes[0].rowStride = static_cast<int32_t>(pitch);
+        buffer.planes[0].basePtr   = ptr;
+        return nvcv::ImageWrapData(nvcv::ImageDataStridedCuda{nvcv::FMT_RGB8, buffer});
+    };
+    for (int n = 0; n < batch; ++n)
+    {
+        auto &image = images[n];
+        ASSERT_NO_FATAL_FAILURE(SetUpPosterizeWrappedRgbStorage(image, width, n, alignmentCase, inPlace));
+        srcBatch.pushBack(wrapImage(image.src + image.srcOffset, image.width, image.height, image.srcPitch));
+        dstBatch.pushBack(wrapImage(image.dst + image.dstOffset, image.width, image.height, image.dstPitch));
+    }
+    cudaStream_t stream;
+    ASSERT_EQ(cudaSuccess, cudaStreamCreate(&stream));
+    for (int bits = 0; bits <= 8; ++bits)
+    {
+        ASSERT_NO_FATAL_FAILURE(RunPosterizeWrappedRgbBits(images, srcBatch, dstBatch, stream, bits, inPlace));
+    }
+    ASSERT_EQ(cudaSuccess, cudaStreamDestroy(stream));
+    for (auto &image : images)
+    {
+        if (!inPlace)
+        {
+            ASSERT_EQ(cudaSuccess, cudaFree(image.dst));
+        }
+        ASSERT_EQ(cudaSuccess, cudaFree(image.src));
+    }
+}
+
+} // namespace
+
+TEST(OpPosterize, varshape_rgb8_wrapped_masks_alignment_and_aliasing)
+{
+    // RGB rows cross 16-byte carriers and both live-group boundaries at 512 and 1024 bytes.
+    for (int width : {5, 170, 341})
+    {
+        for (int alignmentCase : {0, 1, 2, 3})
+            ASSERT_NO_FATAL_FAILURE(RunPosterizeWrappedRgbVarShape(width, alignmentCase, false));
+        for (int alignmentCase : {0, 1, 2})
+            ASSERT_NO_FATAL_FAILURE(RunPosterizeWrappedRgbVarShape(width, alignmentCase, true));
+    }
 }
 
 // Negative tests: the complement of the support matrix must be rejected -------------------------
@@ -768,7 +1040,7 @@ void CheckPosterizeFloatEdges(cudaStream_t stream, Invoke invoke, NVCVByte *dstP
 }
 
 template<typename T>
-void RunPosterizeFloatEdges(nvcv::DataType dtype, int channels, bool planar, int packing)
+void RunPosterizeFloatEdges(nvcv::DataType dtype, int channels, bool planar, int packing, bool varShape)
 {
     constexpr int batch       = 2;
     constexpr int height      = 5;
@@ -823,25 +1095,25 @@ void RunPosterizeFloatEdges(nvcv::DataType dtype, int channels, bool planar, int
     }
     cudaStream_t stream;
     ASSERT_EQ(cudaSuccess, cudaStreamCreate(&stream));
-    auto runBits
-        = [bytes, rowElements, offset, rowStride, srcPtr, stream, &src, &dst, dstPtr, &srcBatch, &dstBatch](int bits)
+    auto runBits = [bytes, rowElements, offset, rowStride, srcPtr, stream, &src, &dst, dstPtr, &srcBatch, &dstBatch,
+                    varShape](int bits)
     {
         SCOPED_TRACE(bits);
         std::vector<uint8_t> input(bytes, 0xA5);
         std::vector<uint8_t> expected(bytes, 0xA5);
         const auto nanOffsets = MakePosterizeFloatGold<T>(bits, rowElements, offset, rowStride, input, expected);
         ASSERT_EQ(cudaSuccess, cudaMemcpy(srcPtr, input.data(), bytes, cudaMemcpyHostToDevice));
+        if (varShape)
         {
-            SCOPED_TRACE(false);
-            ASSERT_NO_FATAL_FAILURE(CheckPosterizeFloatEdges<T>(
-                stream, [bits, stream, &src, &dst] { invokeBits(bits)(stream, src, dst); }, dstPtr, nanOffsets,
-                expected));
-        }
-        {
-            SCOPED_TRACE(true);
             ASSERT_NO_FATAL_FAILURE(CheckPosterizeFloatEdges<T>(
                 stream, [bits, stream, &srcBatch, &dstBatch] { invokeBits(bits)(stream, srcBatch, dstBatch); }, dstPtr,
                 nanOffsets, expected));
+        }
+        else
+        {
+            ASSERT_NO_FATAL_FAILURE(CheckPosterizeFloatEdges<T>(
+                stream, [bits, stream, &src, &dst] { invokeBits(bits)(stream, src, dst); }, dstPtr, nanOffsets,
+                expected));
         }
     };
     for (int bits = 0; bits <= 8; ++bits)
@@ -855,22 +1127,38 @@ void RunPosterizeFloatEdges(nvcv::DataType dtype, int channels, bool planar, int
 
 } // namespace
 
-static void RunPosterizeFloatEdgeTypes(int channels, bool planar, int packing)
+template<typename T>
+void RunPosterizeFloatEdgeConfigurations(bool varShape)
 {
-    ASSERT_NO_FATAL_FAILURE(RunPosterizeFloatEdges<__half>(nvcv::TYPE_F16, channels, planar, packing));
-    ASSERT_NO_FATAL_FAILURE(RunPosterizeFloatEdges<float>(nvcv::TYPE_F32, channels, planar, packing));
-    ASSERT_NO_FATAL_FAILURE(RunPosterizeFloatEdges<double>(nvcv::TYPE_F64, channels, planar, packing));
-}
-
-TEST(OpPosterize, floating_boundaries_and_strides)
-{
+    const nvcv::DataType dtype = []
+    {
+        if constexpr (std::is_same_v<T, __half>)
+            return nvcv::TYPE_F16;
+        else if constexpr (std::is_same_v<T, float>)
+            return nvcv::TYPE_F32;
+        else
+            return nvcv::TYPE_F64;
+    }();
     const auto cases = test::Combine(test::ValueList<int>{1, 3, 4}, test::ValueList<bool>{false, true},
                                      test::ValueList<int>{0, 1, 2});
     for (const auto &[channels, planar, packing] : cases)
     {
         SCOPED_TRACE(::testing::Message() << "channels=" << channels << " planar=" << planar << " packing=" << packing);
-        ASSERT_NO_FATAL_FAILURE(RunPosterizeFloatEdgeTypes(channels, planar, packing));
+        ASSERT_NO_FATAL_FAILURE(RunPosterizeFloatEdges<T>(dtype, channels, planar, packing, varShape));
     }
+}
+
+// Separate failure identities retain the complete matrix while identifying the failing dtype and container.
+NVCV_TYPED_TEST_SUITE(OpPosterizeFloatEdges, ::testing::Types<__half, float, double>);
+
+TYPED_TEST(OpPosterizeFloatEdges, tensor_floating_boundaries_and_strides)
+{
+    ASSERT_NO_FATAL_FAILURE(RunPosterizeFloatEdgeConfigurations<TypeParam>(false));
+}
+
+TYPED_TEST(OpPosterizeFloatEdges, varshape_floating_boundaries_and_strides)
+{
+    ASSERT_NO_FATAL_FAILURE(RunPosterizeFloatEdgeConfigurations<TypeParam>(true));
 }
 
 static void RunPosterizeHalfQuantization(cudaStream_t stream, const nvcv::Tensor &src, nvcv::Tensor &dst,

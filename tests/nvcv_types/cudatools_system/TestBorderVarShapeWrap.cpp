@@ -85,7 +85,7 @@ TYPED_TEST(BorderVarShapeWrapTest, correct_fill)
     nvcv::ImageBatchVarShape srcImageBatch(samples);
     nvcv::ImageBatchVarShape dstImageBatch(samples);
 
-    std::default_random_engine             randEng{0};
+    std::default_random_engine             randEng{0}; // NOSONAR: test data only.
     std::uniform_int_distribution          randSize{-varSize, varSize};
     std::uniform_int_distribution<uint8_t> randValues{0, 255};
 
@@ -266,7 +266,7 @@ TYPED_TEST(BorderVarShapeWrapNHWCTest, correct_fill)
     nvcv::ImageBatchVarShape srcImageBatch(samples);
     nvcv::ImageBatchVarShape dstImageBatch(samples);
 
-    std::default_random_engine             randEng{0};
+    std::default_random_engine             randEng{0}; // NOSONAR: test data only.
     std::uniform_int_distribution          randSize{-varSize, varSize};
     std::uniform_int_distribution<uint8_t> randValues{0, 255};
 

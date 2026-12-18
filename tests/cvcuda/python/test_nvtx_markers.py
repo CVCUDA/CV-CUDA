@@ -33,11 +33,11 @@ C_API_SOURCE_DIR = ROOT / "src" / "cvcuda"
 
 PYTHON_BINDING_RE = re.compile(r'\bm\.def\(\s*"([^"]+)"')
 C_API_DECLARATION_RE = re.compile(
-    r"\bCVCUDA_PUBLIC\s+NVCVStatus\s+(cvcuda[A-Za-z0-9]+Submit)\s*\("
+    r"\bCVCUDA_PUBLIC\s+NVCVStatus\s+(cvcuda[A-Za-z0-9]+Submit(?:Ex)?)\s*\("
 )
 C_API_DEFINITION_RE = re.compile(
     r"CVCUDA_DEFINE_API\(\s*[^,]+,\s*[^,]+,\s*NVCVStatus\s*,\s*"
-    r"(cvcuda[A-Za-z0-9]+Submit)\s*,"
+    r"(cvcuda[A-Za-z0-9]+Submit(?:Ex)?)\s*,"
 )
 
 
@@ -98,7 +98,24 @@ def _tvresize():
     cvcuda.tvresize(_tensor(), (8, 12))
 
 
-OPERATORS = {"tvresize": ("cvcudaTvResizeSubmit", _tvresize)}
+def _lut():
+    cvcuda.lut(_tensor(), _tensor((256,), layout="X"))
+
+
+def _paste():
+    cvcuda.paste(_tensor(), _tensor())
+
+
+def _debayer():
+    cvcuda.debayer(_tensor((2, 16, 24, 1)), (0, 0))
+
+
+OPERATORS = {
+    "debayer": ("cvcudaDebayerSubmit", _debayer),
+    "tvresize": ("cvcudaTvResizeSubmit", _tvresize),
+    "lut": ("cvcudaLUTSubmit", _lut),
+    "paste": ("cvcudaPasteSubmit", _paste),
+}
 
 
 @requires_probe
@@ -108,6 +125,31 @@ def test_registered_operator_submit_marker(name):
     _reset_probe()
     invoke()
     assert marker in _captured_ranges()
+
+
+@requires_probe
+@pytest.mark.parametrize("varshape", [False, True])
+@pytest.mark.parametrize("into", [False, True])
+def test_debayer_overload_markers(varshape, into):
+    if varshape:
+        source = cvcuda.ImageBatchVarShape(2)
+        source.pushback(cvcuda.Image((24, 16), cvcuda.Format.U8))
+    else:
+        source = _tensor((2, 16, 24, 1))
+    output = cvcuda.debayer(source, (0, 0))
+    _reset_probe()
+    if into:
+        cvcuda.debayer_into(output, source, (0, 0))
+    else:
+        cvcuda.debayer(source, (0, 0))
+    ranges = _captured_ranges()
+    assert ("cvcuda.debayer_into" if into else "cvcuda.debayer") in ranges
+    assert (
+        "cvcudaDebayerVarShapeSubmit" if varshape else "cvcudaDebayerSubmit"
+    ) in ranges
+    assert (
+        f"cvcuda::Debayer::operator()[{'VarShape' if varshape else 'Tensor'}]" in ranges
+    )
 
 
 def _public_operator_names():
@@ -259,6 +301,18 @@ def test_split_merge_varshape_submit_markers(into):
         assert marker in captured
         assert captured.index(python_marker) < captured.index(marker)
     cvcuda.Stream.current.sync()
+
+
+@requires_probe
+def test_pillowresize_extended_submit_markers():
+    _reset_probe()
+    cvcuda.pillowresize(_tensor(), (2, 8, 12, 3), cvcuda.Format.RGB8, mode="RGB")
+    batch = cvcuda.ImageBatchVarShape(1)
+    batch.pushback(cvcuda.Image((24, 16), cvcuda.Format.RGB8))
+    cvcuda.pillowresize(batch, [(12, 8)], mode="RGB")
+    captured = _captured_ranges()
+    assert "cvcudaPillowResizeSubmitEx" in captured
+    assert "cvcudaPillowResizeVarShapeSubmitEx" in captured
 
 
 @requires_probe

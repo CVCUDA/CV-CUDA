@@ -61,7 +61,10 @@ constexpr int kBlockSize = 512;
 // Tuned pixels-per-RNG-segment: balances per-thread RNG state/register pressure
 // with enough segmented work to keep target GPUs occupied. Retune if the RNG
 // state layout or the per-pixel RNG consumption changes.
-constexpr int kSegmentPixels = 128;
+constexpr int  kSegmentPixels             = 128;
+constexpr bool kDeferBoundForCuda13       = __CUDACC_VER_MAJOR__ == 13;
+constexpr bool kDeferBoundForCompiler     = kDeferBoundForCuda13 && __CUDACC_VER_MINOR__ == 4;
+constexpr int  kPlanarTensorSegmentPixels = 64;
 
 __global__ void SetupGaussianRandKernel(curandState *state, unsigned long long seed)
 {
@@ -69,24 +72,28 @@ __global__ void SetupGaussianRandKernel(curandState *state, unsigned long long s
     curand_init(seed, id, 0, &state[id]);
 }
 
-inline int GaussianNoiseSegments(int totalSize, int blockSize)
+inline int GaussianNoiseSegments(int totalSize, int blockSize, int segmentPixels = kSegmentPixels)
 {
-    int segments = nvcv::util::DivUp(totalSize, blockSize * kSegmentPixels);
+    int segments = nvcv::util::DivUp(totalSize, blockSize * segmentPixels);
     return segments > 0 ? segments : 1;
 }
 
+template<bool DeferBound, int SegmentPixels = kSegmentPixels>
 __device__ __forceinline__ bool GaussianNoiseSegmentRange(int totalSize, int &segmentStart, int &offset,
                                                           int &segmentEnd)
 {
-    segmentStart = blockIdx.y * kSegmentPixels;
+    segmentStart = blockIdx.y * SegmentPixels;
     offset       = threadIdx.x + segmentStart * blockDim.x;
     if (offset >= totalSize)
     {
         return false;
     }
 
-    segmentEnd = threadIdx.x + (segmentStart + kSegmentPixels) * blockDim.x;
-    segmentEnd = segmentEnd < totalSize ? segmentEnd : totalSize;
+    segmentEnd = threadIdx.x + (segmentStart + SegmentPixels) * blockDim.x;
+    if constexpr (!DeferBound)
+    {
+        segmentEnd = segmentEnd < totalSize ? segmentEnd : totalSize;
+    }
     return true;
 }
 
@@ -123,11 +130,12 @@ __device__ __forceinline__ void GaussianNoiseAdvanceNormalState(unsigned long lo
     }
 }
 
+template<bool DeferBound = false, int SegmentPixels = kSegmentPixels>
 __device__ __forceinline__ bool GaussianNoiseSegmentState(curandState *state, int id, int totalSize, int rngsPerPixel,
                                                           int &offset, int &segmentEnd, curandState &localState)
 {
     int segmentStart;
-    if (!GaussianNoiseSegmentRange(totalSize, segmentStart, offset, segmentEnd))
+    if (!GaussianNoiseSegmentRange<DeferBound, SegmentPixels>(totalSize, segmentStart, offset, segmentEnd))
     {
         return false;
     }
@@ -138,6 +146,10 @@ __device__ __forceinline__ bool GaussianNoiseSegmentState(curandState *state, in
     if (segmentStart > 0)
     {
         GaussianNoiseAdvanceNormalState(static_cast<unsigned long long>(segmentStart) * rngsPerPixel, localState);
+    }
+    if constexpr (DeferBound)
+    {
+        segmentEnd = segmentEnd < totalSize ? segmentEnd : totalSize;
     }
     return true;
 }
@@ -170,17 +182,29 @@ inline void GaussianNoiseCopySegmentStates(curandState *dst, const curandState *
     NVCV_CHECK_THROW(cudaMemcpyAsync(dst, src, stateBytes, cudaMemcpyDeviceToDevice, stream));
 }
 
-// Every noise launch is bracketed the same way: seed the staging half from the live states, run the
-// kernel, then adopt whatever the last segment published.  Both copies are no-ops for a single
-// segment, which is the common case.
+// Seed the staging half when a segmented launch can leave threads idle. Uniform interleaved tensor
+// launches with multiple segments give every thread work, so all active states are published without
+// seeding. A full batch adopts the staging half by swapping; partial batches copy back their prefix.
 template<class Launch>
 inline void LaunchSegmented(int batch, int segments, curandState *states, curandState *nextStates, cudaStream_t stream,
-                            Launch &&launch)
+                            Launch &&launch, cvcuda::priv::GaussianNoiseDeviceStates *fullBatchStates = nullptr,
+                            bool copyIdleStates = true)
 {
-    GaussianNoiseCopySegmentStates(nextStates, states, batch, segments, stream);
+    if (copyIdleStates)
+    {
+        GaussianNoiseCopySegmentStates(nextStates, states, batch, segments, stream);
+    }
     launch();
     NVCV_CHECK_THROW(cudaGetLastError());
-    GaussianNoiseCopySegmentStates(states, nextStates, batch, segments, stream);
+    if (segments > 1 && fullBatchStates != nullptr && batch == fullBatchStates->maxBatchSize
+        && !fullBatchStates->graphCaptured)
+    {
+        fullBatchStates->Swap();
+    }
+    else
+    {
+        GaussianNoiseCopySegmentStates(states, nextStates, batch, segments, stream);
+    }
 }
 
 __device__ __forceinline__ float2 GaussianNoiseNormal2(curandState &localState)
@@ -330,6 +354,8 @@ template<class T, class SrcWrap, class DstWrap, class MuWrap>
 __global__ void GaussianNoiseSharedKernel(const SrcWrap src, DstWrap dst, curandState *state, curandState *nextState,
                                           MuWrap mu, MuWrap sigma, int rows, int cols)
 {
+    constexpr bool kScalarTensor = !IsVarShapeWrap<DstWrap>::value
+                                && (std::is_same_v<T, uchar> || std::is_same_v<T, __half> || std::is_same_v<T, float>);
     int batchIdx = blockIdx.x;
     int id       = threadIdx.x + blockIdx.x * blockDim.x;
     int width, totalSize;
@@ -339,7 +365,8 @@ __global__ void GaussianNoiseSharedKernel(const SrcWrap src, DstWrap dst, curand
     const float batchMu    = mu[batchIdx];
     const float batchSigma = sigma[batchIdx];
     curandState localState;
-    if (!GaussianNoiseSegmentState(state, id, totalSize, 1, offset, segmentEnd, localState))
+    if (!GaussianNoiseSegmentState<(kDeferBoundForCompiler && kScalarTensor)>(state, id, totalSize, 1, offset,
+                                                                              segmentEnd, localState))
     {
         return;
     }
@@ -402,7 +429,8 @@ __global__ void GaussianNoisePerChannelKernel(const SrcWrap src, DstWrap dst, cu
     const float batchMu    = mu[batchIdx];
     const float batchSigma = sigma[batchIdx];
     curandState localState;
-    if (!GaussianNoiseSegmentState(state, id, totalSize, channels, offset, segmentEnd, localState))
+    if (!GaussianNoiseSegmentState<(kDeferBoundForCuda13 && !IsVarShapeWrap<DstWrap>::value)>(
+            state, id, totalSize, channels, offset, segmentEnd, localState))
     {
         return;
     }
@@ -512,7 +540,7 @@ __global__ void GaussianNoisePlanarSharedKernel(const SrcWrap src, DstWrap dst, 
 }
 
 // One noise value per plane and pixel.
-template<class T, class SrcWrap, class DstWrap, class MuWrap>
+template<class T, int SegmentPixels = kSegmentPixels, class SrcWrap, class DstWrap, class MuWrap>
 __global__ void GaussianNoisePlanarPerChannelKernel(const SrcWrap src, DstWrap dst, curandState *state,
                                                     curandState *nextState, MuWrap mu, MuWrap sigma, int rows, int cols,
                                                     int channels)
@@ -521,12 +549,17 @@ __global__ void GaussianNoisePlanarPerChannelKernel(const SrcWrap src, DstWrap d
     int id       = threadIdx.x + blockIdx.x * blockDim.x;
     int width, totalSize;
     GaussianNoiseExtent(dst, batchIdx, rows, cols, width, totalSize);
-    int         offset     = 0;
-    int         segmentEnd = 0;
+    int offset = 0;
+#if __CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ == 4
+    int segmentEnd;
+#else
+    int segmentEnd = 0;
+#endif
     const float batchMu    = mu[batchIdx];
     const float batchSigma = sigma[batchIdx];
     curandState localState;
-    if (!GaussianNoiseSegmentState(state, id, totalSize, channels, offset, segmentEnd, localState))
+    if (!GaussianNoiseSegmentState<kDeferBoundForCompiler, SegmentPixels>(state, id, totalSize, channels, offset,
+                                                                          segmentEnd, localState))
     {
         return;
     }
@@ -1077,13 +1110,15 @@ inline curandState *AsStates(std::byte *raw)
 
 struct TensorLaunchParams
 {
-    int          batch;
-    int          channels;
-    int          rows;
-    int          cols;
-    curandState *states;
-    curandState *nextStates;
-    cudaStream_t stream;
+    int                                      batch;
+    int                                      channels;
+    int                                      rows;
+    int                                      cols;
+    curandState                             *states;
+    curandState                             *nextStates;
+    cudaStream_t                             stream;
+    int                                      multiprocessorCount;
+    cvcuda::priv::GaussianNoiseDeviceStates *deviceStates = nullptr;
 };
 
 inline void RunGaussianNoiseTensor(const nvcv::TensorDataStridedCuda &inData,
@@ -1095,12 +1130,16 @@ inline void RunGaussianNoiseTensor(const nvcv::TensorDataStridedCuda &inData,
     cuda::Tensor1DWrap<float, int32_t> mu(muData);
     cuda::Tensor1DWrap<float, int32_t> sigma(sigmaData);
 
-    const int  segments = GaussianNoiseSegments(p.rows * p.cols, kBlockSize);
+    const bool tunedPlanar = isPlanar && perChannel && type == NoiseDataType::U8 && (p.channels == 3 || p.channels == 4)
+                          && cvcuda::priv::UsePlanarTensorFastSegments(p.batch, p.multiprocessorCount);
+    const int segments
+        = GaussianNoiseSegments(p.rows * p.cols, kBlockSize, tunedPlanar ? kPlanarTensorSegmentPixels : kSegmentPixels);
     const dim3 grid(p.batch, segments);
 
     auto launchSegmented = [&](auto &&launch)
     {
-        LaunchSegmented(p.batch, segments, p.states, p.nextStates, p.stream, launch);
+        LaunchSegmented(p.batch, segments, p.states, p.nextStates, p.stream, launch,
+                        isPlanar ? nullptr : p.deviceStates, isPlanar);
     };
 
     if (isPlanar)
@@ -1117,8 +1156,25 @@ inline void RunGaussianNoiseTensor(const nvcv::TensorDataStridedCuda &inData,
                     {
                         if (perChannel)
                         {
-                            GaussianNoisePlanarPerChannelKernel<T><<<grid, kBlockSize, 0, p.stream>>>(
-                                src, dst, p.states, p.nextStates, mu, sigma, p.rows, p.cols, p.channels);
+                            if constexpr (std::is_same_v<T, uchar>)
+                            {
+                                if (tunedPlanar)
+                                {
+                                    GaussianNoisePlanarPerChannelKernel<T, kPlanarTensorSegmentPixels>
+                                        <<<grid, kBlockSize, 0, p.stream>>>(src, dst, p.states, p.nextStates, mu, sigma,
+                                                                            p.rows, p.cols, p.channels);
+                                }
+                                else
+                                {
+                                    GaussianNoisePlanarPerChannelKernel<T><<<grid, kBlockSize, 0, p.stream>>>(
+                                        src, dst, p.states, p.nextStates, mu, sigma, p.rows, p.cols, p.channels);
+                                }
+                            }
+                            else
+                            {
+                                GaussianNoisePlanarPerChannelKernel<T><<<grid, kBlockSize, 0, p.stream>>>(
+                                    src, dst, p.states, p.nextStates, mu, sigma, p.rows, p.cols, p.channels);
+                            }
                         }
                         else
                         {
@@ -1215,9 +1271,13 @@ inline void RunGaussianNoiseVarShape(const nvcv::ImageBatchVarShapeDataStridedCu
             GaussianNoisePlanarPerChannel3Kernel<float>
                 <<<grid, kBlockSize, 0, p.stream>>>(src, dst, states, nextStates, mu, sigma);
             NVCV_CHECK_THROW(cudaGetLastError());
-            if (segments > 1)
+            if (segments > 1 && p.batch == p.deviceStates->maxBatchSize && !p.deviceStates->graphCaptured)
             {
                 p.deviceStates->Swap();
+            }
+            else
+            {
+                GaussianNoiseCopySegmentStates(states, nextStates, p.batch, segments, p.stream);
             }
             return;
         }
@@ -1345,6 +1405,13 @@ inline void DispatchGaussianNoiseScalar(const nvcv::TensorDataStridedCuda &inDat
 inline void EnsureSeeded(cvcuda::priv::GaussianNoiseDeviceStates &st, unsigned long long seed, bool reseed,
                          cudaStream_t stream)
 {
+    if (!st.graphCaptured)
+    {
+        cudaStreamCaptureStatus captureStatus;
+        NVCV_CHECK_THROW(cudaStreamIsCapturing(stream, &captureStatus));
+        st.graphCaptured = captureStatus != cudaStreamCaptureStatusNone;
+    }
+
     if (!reseed && st.setupDone)
     {
         return;
@@ -1359,9 +1426,10 @@ inline void EnsureSeeded(cvcuda::priv::GaussianNoiseDeviceStates &st, unsigned l
 
 namespace cvcuda::priv {
 
-GaussianNoiseDeviceStates::GaussianNoiseDeviceStates(int maxBatchSize)
+GaussianNoiseDeviceStates::GaussianNoiseDeviceStates(int maxBatchSize, int deviceId)
     : maxBatchSize(maxBatchSize)
 {
+    NVCV_CHECK_THROW(cudaDeviceGetAttribute(&multiprocessorCount, cudaDevAttrMultiProcessorCount, deviceId));
     const size_t stateBytes = CheckedMulMany(
         {sizeof(curandState), static_cast<size_t>(kBlockSize), CheckedNonNegativeToSize(maxBatchSize, "maxBatchSize")},
         "GaussianNoise curand state allocation size overflow");
@@ -1389,8 +1457,10 @@ GaussianNoise::GaussianNoise(int maxBatchSize)
     // with no device-switching logic. PerDeviceResource creates one instance per CUDA device for
     // transparent multi-GPU support. The tensor and var-shape paths keep separate generators, as
     // the two legacy operator classes did.
-    : m_tensorStates([maxBatchSize](int) { return std::make_unique<GaussianNoiseDeviceStates>(maxBatchSize); })
-    , m_varShapeStates([maxBatchSize](int) { return std::make_unique<GaussianNoiseDeviceStates>(maxBatchSize); })
+    : m_tensorStates([maxBatchSize](int deviceId)
+                     { return std::make_unique<GaussianNoiseDeviceStates>(maxBatchSize, deviceId); })
+    , m_varShapeStates([maxBatchSize](int deviceId)
+                       { return std::make_unique<GaussianNoiseDeviceStates>(maxBatchSize, deviceId); })
 {
     if (maxBatchSize < 0)
     {
@@ -1479,9 +1549,15 @@ void GaussianNoise::operator()(cudaStream_t stream, const nvcv::Tensor &in, cons
 
     EnsureSeeded(states, seed, states.seed != seed, stream);
 
-    const TensorLaunchParams params{
-        batch, channels, inAccess->numRows(), inAccess->numCols(), AsStates(states.states), AsStates(states.nextStates),
-        stream};
+    const TensorLaunchParams params{batch,
+                                    channels,
+                                    inAccess->numRows(),
+                                    inAccess->numCols(),
+                                    AsStates(states.states),
+                                    AsStates(states.nextStates),
+                                    stream,
+                                    states.multiprocessorCount,
+                                    &states};
     RunGaussianNoiseTensor(*inData, *outData, *muData, *sigmaData, inType, isPlanar, per_channel, params);
 }
 
@@ -1561,9 +1637,14 @@ void GaussianNoise::operator()(cudaStream_t stream, const nvcv::Tensor &in, cons
 
     EnsureSeeded(states, seed, reseed, stream);
 
-    const TensorLaunchParams params{
-        batch, channels, inAccess->numRows(), inAccess->numCols(), AsStates(states.states), AsStates(states.nextStates),
-        stream};
+    const TensorLaunchParams params{batch,
+                                    channels,
+                                    inAccess->numRows(),
+                                    inAccess->numCols(),
+                                    AsStates(states.states),
+                                    AsStates(states.nextStates),
+                                    stream,
+                                    states.multiprocessorCount};
 
     if (inType == NoiseDataType::F32)
     {

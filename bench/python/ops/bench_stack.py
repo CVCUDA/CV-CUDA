@@ -36,6 +36,71 @@ from python_bench_utils import (  # noqa: E402
 )
 
 
+def _fake_planar_stack(shape, channels, dtype, device_id, get_stream):
+    samples, height, width = shape
+    planar_src_tensors = []
+    inter_src_tensors = []
+    inter_src = cvcuda.TensorBatch(samples)
+    for _ in range(samples):
+        planar_src = create_tensor(
+            (channels, height, width),
+            dtype,
+            device_id,
+            layout="CHW",
+            fill_mode="checkerboard",
+        )
+        interleaved_src = create_tensor(
+            (height, width, channels), dtype, device_id, layout="HWC", fill_mode=0
+        )
+        planar_src_tensors.append(planar_src)
+        inter_src_tensors.append(interleaved_src)
+        inter_src.pushback(interleaved_src)
+
+    inter_dst = create_tensor(
+        (samples, height, width, channels), dtype, device_id, layout="NHWC", fill_mode=0
+    )
+    dst = create_tensor(
+        (samples, channels, height, width), dtype, device_id, layout="NCHW", fill_mode=0
+    )
+
+    def run_fake(launch):
+        stream = get_stream(launch)
+        for planar_src, interleaved_src in zip(
+            planar_src_tensors, inter_src_tensors, strict=True
+        ):
+            cvcuda.reformat_into(interleaved_src, planar_src, stream=stream)
+        cvcuda.stack_into(inter_dst, inter_src, stream=stream)
+        cvcuda.reformat_into(dst, inter_dst, stream=stream)
+
+    return run_fake
+
+
+def _stack_inputs(shape, channels, dtype, dtype_str, device_id, input_kind, is_planar):
+    samples, height, width = shape
+    if input_kind == "Tensor":
+        src = cvcuda.TensorBatch(samples)
+        src_layout = "CHW" if is_planar else "HWC"
+        src_shape = (
+            (channels, height, width) if is_planar else (height, width, channels)
+        )
+        for _ in range(samples):
+            tensor = create_tensor(
+                src_shape, dtype, device_id, layout=src_layout, fill_mode="checkerboard"
+            )
+            src.pushback(tensor)
+    else:
+        img_format = get_format_from_dtype(dtype_str, channels, planar=is_planar)
+        src = create_image_batch_varshape(
+            (samples, height, width, channels),
+            0,
+            img_format,
+            dtype,
+            device_id,
+            fill_mode="checkerboard",
+        )
+    return src
+
+
 def stack(state):
     """Stack operator benchmark matching C++ BenchStack.cpp"""
 
@@ -69,58 +134,12 @@ def stack(state):
     get_stream = create_stream_cache()
 
     if is_fake_planar:
-        planar_src_tensors = []
-        inter_src_tensors = []
-        inter_src = cvcuda.TensorBatch(N)
-        for _ in range(N):
-            planar_src = create_tensor(
-                (ch, H, W), dtype, device_id, layout="CHW", fill_mode="checkerboard"
-            )
-            interleaved_src = create_tensor(
-                (H, W, ch), dtype, device_id, layout="HWC", fill_mode=0
-            )
-            planar_src_tensors.append(planar_src)
-            inter_src_tensors.append(interleaved_src)
-            inter_src.pushback(interleaved_src)
-
-        inter_dst = create_tensor(
-            (N, H, W, ch), dtype, device_id, layout="NHWC", fill_mode=0
-        )
-        dst = create_tensor((N, ch, H, W), dtype, device_id, layout="NCHW", fill_mode=0)
-
-        def run_fake(launch):
-            stream = get_stream(launch)
-            for planar_src, interleaved_src in zip(
-                planar_src_tensors, inter_src_tensors, strict=True
-            ):
-                cvcuda.reformat_into(interleaved_src, planar_src, stream=stream)
-            cvcuda.stack_into(inter_dst, inter_src, stream=stream)
-            cvcuda.reformat_into(dst, inter_dst, stream=stream)
-
-        return run_fake
+        return _fake_planar_stack(shape, ch, dtype, device_id, get_stream)
 
     dst_shape = (N, ch, H, W) if is_planar else (N, H, W, ch)
     dst = create_tensor(dst_shape, dtype, device_id, layout=layout, fill_mode=0)
 
-    if input_kind == "Tensor":
-        src = cvcuda.TensorBatch(N)
-        src_layout = "CHW" if is_planar else "HWC"
-        src_shape = (ch, H, W) if is_planar else (H, W, ch)
-        for _ in range(N):
-            t = create_tensor(
-                src_shape, dtype, device_id, layout=src_layout, fill_mode="checkerboard"
-            )
-            src.pushback(t)
-    else:
-        img_format = get_format_from_dtype(dtype_str, ch, planar=is_planar)
-        src = create_image_batch_varshape(
-            (N, H, W, ch),
-            0,
-            img_format,
-            dtype,
-            device_id,
-            fill_mode="checkerboard",
-        )
+    src = _stack_inputs(shape, ch, dtype, dtype_str, device_id, input_kind, is_planar)
 
     def run(launch):
         stream = get_stream(launch)

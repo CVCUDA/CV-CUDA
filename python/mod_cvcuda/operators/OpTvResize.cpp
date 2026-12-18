@@ -91,11 +91,24 @@ TensorExtents GetExtents(const nvcv::Tensor &tensor)
     return result;
 }
 
-int32_t CheckBatch(const nvcv::ImageBatchVarShape &batch)
+struct BatchExtents
+{
+    std::vector<int32_t> heights;
+    std::vector<int32_t> widths;
+};
+
+int32_t CheckBatch(const nvcv::ImageBatchVarShape &batch, BatchExtents *extents = nullptr)
 {
     Require(batch.numImages() <= 65535, "Batch size exceeds 65535");
     if (batch.numImages() == 0)
+    {
+        if (extents)
+        {
+            extents->heights.assign(1, 1);
+            extents->widths.assign(1, 1);
+        }
         return 1;
+    }
     auto format = batch.uniqueFormat();
     Require(static_cast<bool>(format), "Image batch must have a uniform format");
     int channels = format.numChannels();
@@ -107,10 +120,21 @@ int32_t CheckBatch(const nvcv::ImageBatchVarShape &batch)
     Require(SupportedType(scalar) && type.numChannels() == channels, "Unsupported image scalar dtype");
     for (int c = 1; c < channels; ++c)
         Require(type.channelType(c) == scalar, "Image channels must have the same scalar dtype");
+    if (extents)
+    {
+        extents->heights.resize(batch.numImages());
+        extents->widths.resize(batch.numImages());
+    }
     for (int i = 0; i < batch.numImages(); ++i)
     {
-        Extent(batch[i].size().h);
-        Extent(batch[i].size().w);
+        auto    size   = batch[i].size();
+        int32_t height = Extent(size.h);
+        int32_t width  = Extent(size.w);
+        if (extents)
+        {
+            extents->heights[i] = height;
+            extents->widths[i]  = width;
+        }
     }
     return channels;
 }
@@ -208,32 +232,23 @@ cvcuda::WorkspaceRequirements Requirements(const cvcuda::TvResize &op, const nvc
 {
     auto in  = GetExtents(src);
     auto out = GetExtents(dst);
-    Require(src.dtype() == dst.dtype() && src.layout() == dst.layout() && in.n == out.n && in.c == out.c,
-            "Input/output dtype, layout, count and channels must match");
+    Require(src.dtype() == dst.dtype() || dst.dtype() == nvcv::TYPE_F32, "Output dtype must match input or be float32");
+    Require(src.layout() == dst.layout() && in.n == out.n && in.c == out.c,
+            "Input/output layout, count and channels must match");
     return op.getWorkspaceRequirements(in.n, in.h, in.w, out.h, out.w, in.c, interp, aa);
 }
 
 cvcuda::WorkspaceRequirements Requirements(const cvcuda::TvResize &op, const nvcv::ImageBatchVarShape &src,
                                            const nvcv::ImageBatchVarShape &dst, NVCVInterpolationType interp, bool aa)
 {
-    int32_t channels = CheckBatch(src);
-    CheckBatch(dst);
+    BatchExtents in;
+    BatchExtents out;
+    int32_t      channels = CheckBatch(src, &in);
+    CheckBatch(dst, &out);
     Require(src.numImages() == dst.numImages() && src.uniqueFormat() == dst.uniqueFormat(),
             "Input/output image count and uniform format must match");
-    int                  n = src.numImages();
-    // Empty C queries still require nonnull extent arrays.
-    std::vector<int32_t> sh(std::max(n, 1), 1);
-    std::vector<int32_t> sw(std::max(n, 1), 1);
-    std::vector<int32_t> dh(std::max(n, 1), 1);
-    std::vector<int32_t> dw(std::max(n, 1), 1);
-    for (int i = 0; i < n; ++i)
-    {
-        sh[i] = src[i].size().h;
-        sw[i] = src[i].size().w;
-        dh[i] = dst[i].size().h;
-        dw[i] = dst[i].size().w;
-    }
-    return op.getWorkspaceRequirements(n, sh.data(), sw.data(), dh.data(), dw.data(), channels, interp, aa);
+    return op.getWorkspaceRequirements(src.numImages(), in.heights.data(), in.widths.data(), out.heights.data(),
+                                       out.widths.data(), channels, interp, aa);
 }
 
 class PyTvResize : public OperatorResource
@@ -390,7 +405,8 @@ void ExportOpTvResize(py::module_ &m)
 
         Args:
             dst (cvcuda.Tensor or cvcuda.ImageBatchVarShape): Destination defining output H/W.
-                Dtype, layout, sample count and channels/format must match src.
+                Layout, sample count and channels must match src. Tensor dtype may
+                match src or be float32; image batches must preserve their format.
             src (cvcuda.Tensor or cvcuda.ImageBatchVarShape): Source; supported types/layouts
                 and numerical semantics are the same as tvresize.
             interp (cvcuda.Interp): LINEAR (default), CUBIC, NEAREST, or NEAREST_FLOOR.
@@ -402,6 +418,9 @@ void ExportOpTvResize(py::module_ &m)
 
         size and max_size are not accepted. Source and destination storage must not overlap,
         including identity resize. Empty matched containers enqueue no work.
+        A float32 Tensor destination converts source values during loading, retains
+        floating-point resize results without integer rounding or clipping, and does
+        not rescale values. This matches resizing an explicitly float32-cast input.
     )pbdoc";
 
     m.def("tvresize", NvtxTrace("cvcuda.tvresize", &ResizeTensor), "src"_a, "size"_a = nullptr,

@@ -96,3 +96,22 @@ def test_datatype_is_hashable_and_value_consistent():
 
     assert len({wrapper, named, npdt}) == 1
     assert len({cvcuda.Type.U8, cvcuda.Type.S8}) == 2
+
+
+def test_datatype_bf16_is_native_type():
+    # NumPy has no bfloat16 dtype, so BF16 constants stay cvcuda.Type values
+    # instead of degrading to IEEE float16 or uint16.
+    assert repr(cvcuda.Type.BF16) == "nvcv.Type.BF16"
+    assert cvcuda.Type.BF16 != cvcuda.Type.F16
+    assert cvcuda.Type.BF16 != cvcuda.Type.U16
+    assert cvcuda.Type.BF16 != np.float16
+    assert hash(cvcuda.Type.BF16) == hash(cvcuda.Type(cvcuda.Type.BF16))
+    bf16_types = [
+        cvcuda.Type.BF16,
+        cvcuda.Type._2BF16,
+        cvcuda.Type._3BF16,
+        cvcuda.Type._4BF16,
+    ]
+    for components, cv_type in enumerate(bf16_types, start=1):
+        assert isinstance(cv_type, cvcuda.Type)
+        assert cv_type.components == components

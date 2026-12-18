@@ -46,24 +46,24 @@ RNG = np.random.default_rng(0)
     ],
 )
 def test_op_median_blur(input_args, ksize):
-    input = cvcuda.Tensor(*input_args)
-    out = cvcuda.median_blur(input, ksize)
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    input_data = cvcuda.Tensor(*input_args)
+    out = cvcuda.median_blur(input_data, ksize)
+    assert out.layout == input_data.layout
+    assert out.shape == input_data.shape
+    assert out.dtype == input_data.dtype
 
     stream = cvcuda.Stream()
-    out = cvcuda.Tensor(input.shape, input.dtype, input.layout)
+    out = cvcuda.Tensor(input_data.shape, input_data.dtype, input_data.layout)
     tmp = cvcuda.median_blur_into(
-        src=input,
+        src=input_data,
         dst=out,
         ksize=ksize,
         stream=stream,
     )
     assert tmp is out
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    assert out.layout == input_data.layout
+    assert out.shape == input_data.shape
+    assert out.dtype == input_data.dtype
 
 
 @pytest.mark.parametrize(
@@ -87,7 +87,7 @@ def test_op_median_blur(input_args, ksize):
 )
 def test_op_median_blurvarshape(nimages, format, max_size, max_pixel, max_ksize):
 
-    input = util.create_image_batch(
+    input_data = util.create_image_batch(
         nimages, format, max_size=max_size, max_random=max_pixel, rng=RNG
     )
 
@@ -100,26 +100,26 @@ def test_op_median_blurvarshape(nimages, format, max_size, max_pixel, max_ksize)
         transform_dist=util.dist_odd,
     )
 
-    out = cvcuda.median_blur(input, ksize)
-    assert len(out) == len(input)
-    assert out.capacity == input.capacity
-    assert out.uniqueformat == input.uniqueformat
-    assert out.maxsize == input.maxsize
+    out = cvcuda.median_blur(input_data, ksize)
+    assert len(out) == len(input_data)
+    assert out.capacity == input_data.capacity
+    assert out.uniqueformat == input_data.uniqueformat
+    assert out.maxsize == input_data.maxsize
 
     stream = cvcuda.Stream()
 
-    out = util.clone_image_batch(input)
+    out = util.clone_image_batch(input_data)
     tmp = cvcuda.median_blur_into(
-        src=input,
+        src=input_data,
         dst=out,
         ksize=ksize,
         stream=stream,
     )
     assert tmp is out
-    assert len(out) == len(input)
-    assert out.capacity == input.capacity
-    assert out.uniqueformat == input.uniqueformat
-    assert out.maxsize == input.maxsize
+    assert len(out) == len(input_data)
+    assert out.capacity == input_data.capacity
+    assert out.uniqueformat == input_data.uniqueformat
+    assert out.maxsize == input_data.maxsize
 
 
 def _medianblur_params(dtype, layout, channels):

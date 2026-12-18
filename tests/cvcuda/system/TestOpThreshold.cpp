@@ -368,8 +368,8 @@ void ThresholdWrapper(std::vector<uint8_t> &src, std::vector<uint8_t> &dst, doub
 }
 
 template<typename T>
-void myGenerate( // NOSONAR: std::span is C++20.
-    T *src, std::size_t size, std::default_random_engine &randEng)
+void myGenerate(                                                   // NOSONAR: std::span is C++20.
+    T *src, std::size_t size, std::default_random_engine &randEng) // NOSONAR: test data only.
 {
     std::uniform_int_distribution rand(0u, 255u);
     for (std::size_t idx = 0; idx < size; ++idx)
@@ -379,8 +379,8 @@ void myGenerate( // NOSONAR: std::span is C++20.
 }
 
 template<>
-void myGenerate( // NOSONAR: std::span is C++20.
-    double *src, std::size_t size, std::default_random_engine &randEng)
+void myGenerate(                                                        // NOSONAR: std::span is C++20.
+    double *src, std::size_t size, std::default_random_engine &randEng) // NOSONAR: test data only.
 {
     std::uniform_real_distribution rand(0., 1.);
     for (std::size_t idx = 0; idx < size; ++idx)
@@ -1289,7 +1289,7 @@ TEST_P(OpThreshold, tensor_correct_output)
 
     //Generate input
     std::vector<std::vector<uint8_t>> srcVec(batch);
-    std::default_random_engine        randEng;
+    std::default_random_engine        randEng; // NOSONAR: test data only.
     int                               rowStride = width * fmt.planePixelStrideBytes(0);
 
     for (int i = 0; i < batch; i++)
@@ -1352,7 +1352,7 @@ TEST_P(OpThreshold, varshape_correct_shape)
     ASSERT_EQ(NVCV_SUCCESS, nvcvImageFormatGetPlaneDataType(static_cast<NVCVImageFormat>(fmt), 0, &nvcvDataType));
 
     // Create input and output
-    std::default_random_engine    randEng;
+    std::default_random_engine    randEng; // NOSONAR: test data only.
     std::uniform_int_distribution rndWidth(ScaledSize(width, 0.8), ScaledSize(width, 1.1));
     std::uniform_int_distribution rndHeight(ScaledSize(height, 0.8), ScaledSize(height, 1.1));
 
@@ -1817,7 +1817,7 @@ TEST_P(OpThreshold_Negative, varshape_invalid_inputs)
     nvcv::DataType    maxvalDataType = GetParamValue<11>();
 
     // Create input and output
-    std::default_random_engine    randEng;
+    std::default_random_engine    randEng; // NOSONAR: test data only.
     std::uniform_int_distribution rndWidth(ScaledSize(width, 0.8), ScaledSize(width, 1.1));
     std::uniform_int_distribution rndHeight(ScaledSize(height, 0.8), ScaledSize(height, 1.1));
 
@@ -1934,7 +1934,7 @@ TEST(OpThreshold, otsu_corner_cases)
 
     //Generate input
     std::vector<std::vector<uint8_t>> srcVec(batch);
-    std::default_random_engine        randEng;
+    std::default_random_engine        randEng; // NOSONAR: test data only.
     int                               rowStride = width * fmt.planePixelStrideBytes(0);
 
     for (int i = 0; i < batch; i++)
@@ -2003,7 +2003,7 @@ TEST(OpThreshold, otsu_corner_cases_varshape)
     ASSERT_EQ(NVCV_SUCCESS, nvcvImageFormatGetPlaneDataType(static_cast<NVCVImageFormat>(fmt), 0, &nvcvDataType));
 
     // Create input and output
-    std::default_random_engine    randEng;
+    std::default_random_engine    randEng; // NOSONAR: test data only.
     std::uniform_int_distribution rndWidth(ScaledSize(width, 0.8), ScaledSize(width, 1.1));
     std::uniform_int_distribution rndHeight(ScaledSize(height, 0.8), ScaledSize(height, 1.1));
 
@@ -2186,7 +2186,7 @@ TEST(OpThreshold, triangle_corner_cases)
 
     // Generate input
     std::vector<std::vector<uint8_t>> srcVec(batch);
-    std::default_random_engine        randEng;
+    std::default_random_engine        randEng; // NOSONAR: test data only.
     int                               rowStride = width * fmt.planePixelStrideBytes(0);
 
     for (size_t i = 0; i < batch; i++)

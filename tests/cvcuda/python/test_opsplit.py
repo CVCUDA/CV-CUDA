@@ -125,6 +125,22 @@ def test_split_pillow_oracle(fixture):
         assert_bits_equal(read(band), expected)
 
 
+def _assert_split_tensor_layout_parity(index, value, allocated_images, stream):
+    for layout in LAYOUTS:
+        tensor_values = value if len(layout) == 3 else value[None]
+        source_layout = "HWC" if len(layout) == 3 else "NHWC"
+        tensor_values = transpose(tensor_values, source_layout, layout)
+        tensor_bands = cvcuda.split(
+            upload(np.ascontiguousarray(tensor_values), layout), stream=stream
+        )
+        stream.sync()
+        for channel, tensor in enumerate(tensor_bands):
+            actual = transpose(read(tensor), layout, source_layout).reshape(
+                value.shape[:2] + (1,)
+            )
+            assert_bits_equal(actual, read_image(allocated_images[channel][index]))
+
+
 @pytest.mark.parametrize("dtype,channels,planar", VARSHAPE_MATRIX)
 def test_split_varshape_bit_exact_cpu_gold_and_tensor_parity(dtype, channels, planar):
     values = [
@@ -169,21 +185,7 @@ def test_split_varshape_bit_exact_cpu_gold_and_tensor_parity(dtype, channels, pl
     for index, value in enumerate(values):
         sources[index].check()
         if not planar:
-            for layout in LAYOUTS:
-                tensor_values = value if len(layout) == 3 else value[None]
-                source_layout = "HWC" if len(layout) == 3 else "NHWC"
-                tensor_values = transpose(tensor_values, source_layout, layout)
-                tensor_bands = cvcuda.split(
-                    upload(np.ascontiguousarray(tensor_values), layout), stream=stream
-                )
-                stream.sync()
-                for channel, tensor in enumerate(tensor_bands):
-                    actual = transpose(read(tensor), layout, source_layout).reshape(
-                        value.shape[:2] + (1,)
-                    )
-                    assert_bits_equal(
-                        actual, read_image(allocated_images[channel][index])
-                    )
+            _assert_split_tensor_layout_parity(index, value, allocated_images, stream)
     for buffer in sources:
         for storage in buffer.storage:
             storage.fill(0)
@@ -203,7 +205,7 @@ def test_split_varshape_physical_order_repeated_sources_and_streams(
     sequence_type, format
 ):
     values = image_pattern(np.uint8, format.channels, 17, 3)
-    source_buffer = ImageBuffer(values, format.planes > 1, format=format)
+    source_buffer = ImageBuffer(values, format.planes > 1, image_format=format)
     source = image_batch([source_buffer.image, source_buffer.view()])
     destinations = [
         [
@@ -248,7 +250,7 @@ def test_split_varshape_invalid_metadata_leaves_all_destinations_untouched():
     wrong_size = ImageBuffer(image_pattern(np.uint8, 1, 9, 3))
     wrong_type = ImageBuffer(image_pattern(np.int8, 1, 7, 3))
     wrong_format = ImageBuffer(
-        image_pattern(np.uint8, 1, 7, 3), format=cvcuda.Format.Y8
+        image_pattern(np.uint8, 1, 7, 3), image_format=cvcuda.Format.Y8
     )
     empty = image_batch([])
     invalid = [[], good[:1], good + good, [good[0]] * 2, [good[0], empty]]

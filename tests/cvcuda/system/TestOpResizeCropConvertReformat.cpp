@@ -48,9 +48,9 @@ namespace ttype = test::type;
 // Fixed seed: random_device made tests non-deterministic across CI runs and
 // occasionally produced ill-conditioned numerical inputs that exceeded
 // EXPECT_NEAR tolerances on rare-config CI. Use a known-good fixed seed.
-static std::default_random_engine &Rng()
+static std::default_random_engine &Rng() // NOSONAR: test data only.
 {
-    static std::default_random_engine rng(12345);
+    static std::default_random_engine rng(12345); // NOSONAR: test data only.
     return rng;
 }
 

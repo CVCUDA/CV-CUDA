@@ -21,21 +21,21 @@ import numpy as np
 
 
 def create_tensor1():
-    tensor1 = cvcuda.Tensor(  # noqa: F841
+    _tensor1 = cvcuda.Tensor(  # noqa: F841
         (16, 32, 4), np.float32, cvcuda.TensorLayout.HWC
     )
 
 
 def create_tensor2():
     # The wider, shorter tensor fits in the first allocation.
-    tensor2 = cvcuda.Tensor(  # noqa: F841
+    _tensor2 = cvcuda.Tensor(  # noqa: F841
         (4, 64, 4), np.float32, cvcuda.TensorLayout.HWC
     )
 
 
 def main() -> None:
     create_tensor1()
-    # tensor1 runs out of scope after leaving create_tensor1()
+    # _tensor1 runs out of scope after leaving create_tensor1()
     create_tensor2()
 
 

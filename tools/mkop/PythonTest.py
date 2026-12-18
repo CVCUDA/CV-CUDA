@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2023-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -27,36 +27,42 @@ import numpy as np
 )
 def test_op___OPNAMELOW__(input, dtype):
 
-    inputTensor = cvcuda.Tensor(*input)
+    input_tensor = cvcuda.Tensor(*input)
 
-    out = cvcuda.__OPNAMELOW__(inputTensor, dtype)
-    assert out.layout == inputTensor.layout
-    assert out.shape == inputTensor.shape
+    out = cvcuda.__OPNAMELOW__(input_tensor, dtype)
+    assert out.layout == input_tensor.layout
+    assert out.shape == input_tensor.shape
     assert out.dtype == dtype
 
-    out = cvcuda.Tensor(input.shape, dtype, inputTensor.layout)
-    tmp = cvcuda.__OPNAMELOW___into(out, inputTensor)
+    out = cvcuda.Tensor(input_tensor.shape, dtype, input_tensor.layout)
+    tmp = cvcuda.__OPNAMELOW___into(out, input_tensor)
     assert tmp is out
-    assert out.layout == inputTensor.layout
-    assert out.shape == inputTensor.shape
+    assert out.layout == input_tensor.layout
+    assert out.shape == input_tensor.shape
     assert out.dtype == dtype
 
-    out = cvcuda.__OPNAMELOW__(inputTensor, dtype)
+    out = cvcuda.__OPNAMELOW__(input_tensor, dtype)
+    assert out.layout == input_tensor.layout
+    assert out.shape == input_tensor.shape
+    assert out.dtype == dtype
 
-    out = cvcuda.Tensor(inputTensor.shape, dtype, inputTensor.layout)
-    tmp = cvcuda.__OPNAMELOW___into(out, inputTensor)
+    out = cvcuda.Tensor(input_tensor.shape, dtype, input_tensor.layout)
+    tmp = cvcuda.__OPNAMELOW___into(out, input_tensor)
+    assert tmp is out
+    assert out.layout == input_tensor.layout
+    assert out.shape == input_tensor.shape
+    assert out.dtype == dtype
 
     stream = cvcuda.Stream()
-    out = cvcuda.__OPNAMELOW__(src=inputTensor, dtype=dtype, stream=stream)
-    assert out.layout == inputTensor.layout
-    assert out.shape == inputTensor.shape
+    out = cvcuda.__OPNAMELOW__(src=input_tensor, dtype=dtype, stream=stream)
+    assert out.layout == input_tensor.layout
+    assert out.shape == input_tensor.shape
     assert out.dtype == dtype
 
-    tmp = cvcuda.__OPNAMELOW___into(dst=out, src=inputTensor, stream=stream)
+    tmp = cvcuda.__OPNAMELOW___into(dst=out, src=input_tensor, stream=stream)
     assert tmp is out
-    assert out.layout == inputTensor.layout
-    assert out.shape == inputTensor.shape
+    assert out.layout == input_tensor.layout
+    assert out.shape == input_tensor.shape
     assert out.dtype == dtype
 
-    # TODO make test pass
     t.fail("Test failed intentionally")

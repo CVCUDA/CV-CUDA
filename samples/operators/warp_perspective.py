@@ -67,9 +67,9 @@ def main() -> None:
         for (sx, sy), (dx, dy) in zip(src, dst, strict=True):
             A.append([-sx, -sy, -1, 0, 0, 0, dx * sx, dx * sy, dx])
             A.append([0, 0, 0, -sx, -sy, -1, dy * sx, dy * sy, dy])
-        A_mat = np.array(A, dtype=np.float64)
-        _, _, Vt = np.linalg.svd(A_mat)
-        H = Vt[-1].reshape(3, 3)
+        affine_matrix = np.array(A, dtype=np.float64)
+        _, _, right_vectors = np.linalg.svd(affine_matrix)
+        H = right_vectors[-1].reshape(3, 3)
         return (H / H[2, 2]).astype(np.float32)
 
     xform = _get_perspective_transform(dst_pts, src_pts)

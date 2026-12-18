@@ -116,12 +116,12 @@ def main() -> None:
 
     # imgIdx: which image in the batch each rectangle belongs to.
     # All areas are applied to image index 0.
-    imgIdx_host = np.array([0, 0, 0, 0, 0, 0], dtype=np.int32)
-    imgIdx = cvcuda.Tensor((num_areas,), cvcuda.Type.S32, "N")
-    cuda_memcpy_h2d(imgIdx_host, imgIdx.cuda())
-    # docs_tag: end_erase_setup
+    image_indices_host = np.array([0, 0, 0, 0, 0, 0], dtype=np.int32)
+    image_indices = cvcuda.Tensor((num_areas,), cvcuda.Type.S32, "N")
+    cuda_memcpy_h2d(image_indices_host, image_indices.cuda())
+    # End of the erase setup sample.
 
-    # docs_tag: begin_erase
+    # Begin the erase operator call sample.
     # Erase the defined rectangles from the image.
     # random=False uses the per-area fill values supplied above.
     # random=True would ignore values and fill with pseudo-random noise seeded by seed.
@@ -130,7 +130,7 @@ def main() -> None:
         anchor=anchor,
         erasing=erasing,
         values=values,
-        imgIdx=imgIdx,
+        imgIdx=image_indices,
         random=False,
         seed=0,
     )
@@ -138,7 +138,7 @@ def main() -> None:
     # Drop the batch dimension before saving; write_image expects HWC layout.
     out_hwc: cvcuda.Tensor = out_nhwc.reshape((height, width, channels), "HWC")
     write_image(out_hwc, args.output)
-    # docs_tag: end_erase
+    # End of the erase sample.
     # docs_tag: end_main
 
 

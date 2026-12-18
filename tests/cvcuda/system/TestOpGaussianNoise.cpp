@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+#include "../../../src/cvcuda/priv/OpGaussianNoise.hpp"
 #include "Definitions.hpp"
 #include "HalfTestUtils.hpp"
 #include "PlanarParityUtils.hpp"
@@ -27,12 +28,15 @@
 #include <cuda_fp16.h>
 #include <cvcuda/OpGaussianNoise.hpp>
 #include <cvcuda/cuda_tools/MathWrappers.hpp>
+#include <cvcuda/cuda_tools/SaturateCast.hpp>
 #include <cvcuda/cuda_tools/StaticCast.hpp>
 #include <nvcv/Image.hpp>
 #include <nvcv/ImageBatch.hpp>
 #include <nvcv/Tensor.hpp>
 #include <nvcv/TensorDataAccess.hpp>
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -182,6 +186,26 @@ std::vector<uint8_t> MakeGaussianNoiseInput(nvcv::ImageFormat fmt, int width, in
     return bytes;
 }
 
+void CheckGaussianNoiseU8Gold(const std::vector<uint8_t> &input, const std::vector<uint8_t> &planarInter, int sample,
+                              int channels, int callIndex, float mu, float sigma)
+{
+    std::vector<uint8_t> gold(input.size());
+    std::vector<float>   noise(gold.size());
+    get_random(noise.data(), true, sample, static_cast<int>(noise.size()), channels, callIndex);
+    for (size_t index = 0; index < gold.size(); ++index)
+    {
+        gold[index] = nvcv::cuda::SaturateCast<uint8_t>(static_cast<float>(input[index]) + (mu + noise[index] * sigma));
+    }
+    ASSERT_EQ(gold.size(), planarInter.size());
+    auto firstMismatch = std::mismatch(gold.begin(), gold.end(), planarInter.begin()).first;
+    if (firstMismatch != gold.end())
+    {
+        const auto offset = firstMismatch - gold.begin();
+        ADD_FAILURE() << "first differing byte " << offset << ": reference " << static_cast<int>(*firstMismatch)
+                      << ", planar " << static_cast<int>(planarInter[offset]);
+    }
+}
+
 void RunGaussianNoiseTensorPlanarParity(nvcv::ImageFormat planarFmt, nvcv::ImageFormat interleavedFmt, int width,
                                         int height, int batch, float mu, float sigma, bool per_channel)
 {
@@ -209,9 +233,11 @@ void RunGaussianNoiseTensorPlanarParity(nvcv::ImageFormat planarFmt, nvcv::Image
     auto dstPAcc = nvcv::TensorDataAccessStridedImagePlanar::Create(*dstPData);
     ASSERT_TRUE(srcIAcc && dstIAcc && srcPAcc && dstPAcc);
 
+    std::vector<std::vector<uint8_t>> inputs(batch);
     for (int i = 0; i < batch; ++i)
     {
-        auto hwc = MakeGaussianNoiseInput(interleavedFmt, width, height, i + 17);
+        auto &hwc = inputs[i];
+        hwc       = MakeGaussianNoiseInput(interleavedFmt, width, height, i + 17);
         nvcv::test::planar::UploadInterleavedSample(*srcIAcc, i, hwc, width, height, rowStride);
         nvcv::test::planar::UploadPlanarSample(
             *srcPAcc, i, nvcv::test::planar::DeinterleaveToPlanes(hwc, width, height, channels, elemSize), width,
@@ -224,17 +250,28 @@ void RunGaussianNoiseTensorPlanarParity(nvcv::ImageFormat planarFmt, nvcv::Image
     unsigned long long    seed = 12345;
     cvcuda::GaussianNoise interleavedOp(batch);
     cvcuda::GaussianNoise planarOp(batch);
-    EXPECT_NO_THROW(interleavedOp(stream, srcI, dstI, muval, sigmaval, per_channel, seed));
-    EXPECT_NO_THROW(planarOp(stream, srcP, dstP, muval, sigmaval, per_channel, seed));
-    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream));
-
-    for (int i = 0; i < batch; ++i)
+    const int             submissions
+        = batch == 2 && per_channel && elemSize == 1 && planarFmt.dataKind() == nvcv::DataKind::UNSIGNED ? 2 : 1;
+    for (int callIndex = 0; callIndex < submissions; ++callIndex)
     {
-        SCOPED_TRACE(i);
-        auto gpuInter    = nvcv::test::planar::DownloadInterleavedSample(*dstIAcc, i, width, height, rowStride);
-        auto planesOut   = nvcv::test::planar::DownloadPlanarSample(*dstPAcc, i, width, height, channels, elemSize);
-        auto planarInter = nvcv::test::planar::InterleaveFromPlanes(planesOut, width, height, channels, elemSize);
-        EXPECT_EQ(gpuInter, planarInter);
+        EXPECT_NO_THROW(interleavedOp(stream, srcI, dstI, muval, sigmaval, per_channel, seed));
+        EXPECT_NO_THROW(planarOp(stream, srcP, dstP, muval, sigmaval, per_channel, seed));
+        ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream));
+
+        for (int i = 0; i < batch; ++i)
+        {
+            SCOPED_TRACE(callIndex);
+            SCOPED_TRACE(i);
+            auto gpuInter    = nvcv::test::planar::DownloadInterleavedSample(*dstIAcc, i, width, height, rowStride);
+            auto planesOut   = nvcv::test::planar::DownloadPlanarSample(*dstPAcc, i, width, height, channels, elemSize);
+            auto planarInter = nvcv::test::planar::InterleaveFromPlanes(planesOut, width, height, channels, elemSize);
+            EXPECT_EQ(gpuInter, planarInter);
+
+            if (per_channel && elemSize == 1 && planarFmt.dataKind() == nvcv::DataKind::UNSIGNED)
+            {
+                CheckGaussianNoiseU8Gold(inputs[i], planarInter, i, channels, callIndex, mu, sigma);
+            }
+        }
     }
 
     EXPECT_EQ(cudaSuccess, cudaStreamDestroy(stream));
@@ -471,6 +508,16 @@ static void tensor_correct_output_test(int batch, int height, int width, float m
     EXPECT_EQ(cudaSuccess, cudaStreamDestroy(stream));
 }
 
+TEST(OpGaussianNoise, planar_segment_policy_avoids_extra_sm86_waves)
+{
+    EXPECT_FALSE(cvcuda::priv::UsePlanarTensorFastSegments(0, 108));
+    EXPECT_TRUE(cvcuda::priv::UsePlanarTensorFastSegments(1, 82));
+    EXPECT_FALSE(cvcuda::priv::UsePlanarTensorFastSegments(2, 82));
+    EXPECT_FALSE(cvcuda::priv::UsePlanarTensorFastSegments(4, 82));
+    EXPECT_TRUE(cvcuda::priv::UsePlanarTensorFastSegments(2, 108));
+    EXPECT_TRUE(cvcuda::priv::UsePlanarTensorFastSegments(4, 114));
+}
+
 TEST_P(OpGaussianNoise, tensor_correct_output)
 {
     int   batch       = GetParamValue<0>();
@@ -576,14 +623,30 @@ TEST(OpGaussianNoise, tensor_variable_batch_preserves_rng_state_across_streams)
     ASSERT_EQ(cudaSuccess, cudaEventRecord(firstSubmitDone, stream1));
     ASSERT_EQ(cudaSuccess, cudaStreamWaitEvent(stream2, firstSubmitDone));
     EXPECT_NO_THROW(op(stream2, src2, dst2, mu2, sigma2, perCh, seed));
+    EXPECT_NO_THROW(op(stream2, src1, dst1, mu1, sigma1, perCh, seed));
+    EXPECT_NO_THROW(op(stream2, src2, dst2, mu2, sigma2, perCh, seed));
 
-    EXPECT_NO_THROW(ref0(stream2, src1, ref0Dst, mu1, sigma1, perCh, seed));
-    EXPECT_NO_THROW(ref0(stream2, src1, ref0Dst, mu1, sigma1, perCh, seed));
-    EXPECT_NO_THROW(ref12(stream2, src2, ref12Dst, mu2, sigma2, perCh, seed));
+    for (int call = 0; call < 4; ++call)
+    {
+        EXPECT_NO_THROW(ref0(stream2, src1, ref0Dst, mu1, sigma1, perCh, seed));
+    }
+    for (int call = 0; call < 2; ++call)
+    {
+        EXPECT_NO_THROW(ref12(stream2, src2, ref12Dst, mu2, sigma2, perCh, seed));
+    }
     ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream2));
 
     EXPECT_EQ(nvcv::test::planar::DownloadInterleavedSample(*dst2Access, 0, width, height, rowStride),
               nvcv::test::planar::DownloadInterleavedSample(*ref0Access, 0, width, height, rowStride));
+    EXPECT_EQ(nvcv::test::planar::DownloadInterleavedSample(*dst2Access, 1, width, height, rowStride),
+              nvcv::test::planar::DownloadInterleavedSample(*ref12Access, 1, width, height, rowStride));
+
+    constexpr auto reseed = 67890ULL;
+    EXPECT_NO_THROW(op(stream2, src2, dst2, mu2, sigma2, perCh, reseed));
+    EXPECT_NO_THROW(ref12(stream2, src2, ref12Dst, mu2, sigma2, perCh, reseed));
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream2));
+    EXPECT_EQ(nvcv::test::planar::DownloadInterleavedSample(*dst2Access, 0, width, height, rowStride),
+              nvcv::test::planar::DownloadInterleavedSample(*ref12Access, 0, width, height, rowStride));
     EXPECT_EQ(nvcv::test::planar::DownloadInterleavedSample(*dst2Access, 1, width, height, rowStride),
               nvcv::test::planar::DownloadInterleavedSample(*ref12Access, 1, width, height, rowStride));
 
@@ -748,6 +811,358 @@ static void varshape_correct_output_test(int batch, int height, int width, float
     EXPECT_EQ(cudaSuccess, cudaStreamDestroy(stream));
 }
 
+TEST(OpGaussianNoise, full_batch_segmented_calls_preserve_rng_state)
+{
+    tensor_correct_output_test<uint8_t>(4, 257, 263, 0.f, 1e20f, true, nvcv::FMT_RGB8, 2);
+    tensor_correct_output_test<uint8_t>(4, 257, 263, 0.f, 1e20f, false, nvcv::FMT_RGB8, 2);
+    varshape_correct_output_test<uint8_t>(4, 257, 263, 0.f, 1e20f, true, nvcv::FMT_RGB8, 2);
+    varshape_correct_output_test<uint8_t>(4, 257, 263, 0.f, 1e20f, false, nvcv::FMT_RGB8, 2);
+}
+
+TEST(OpGaussianNoise, tensor_short_tail_segment_preserves_rng_state)
+{
+    constexpr int width     = 32769;
+    constexpr int height    = 1;
+    constexpr int rowStride = width * 3;
+
+    nvcv::Tensor src     = nvcv::util::CreateTensor(2, width, height, nvcv::FMT_RGB8);
+    nvcv::Tensor dst     = nvcv::util::CreateTensor(2, width, height, nvcv::FMT_RGB8);
+    nvcv::Tensor refDst  = nvcv::util::CreateTensor(2, width, height, nvcv::FMT_RGB8);
+    auto         srcData = src.exportData<nvcv::TensorDataStridedCuda>();
+    auto         dstData = dst.exportData<nvcv::TensorDataStridedCuda>();
+    auto         refData = refDst.exportData<nvcv::TensorDataStridedCuda>();
+    ASSERT_TRUE(srcData && dstData && refData);
+    auto srcAccess = nvcv::TensorDataAccessStridedImagePlanar::Create(*srcData);
+    auto dstAccess = nvcv::TensorDataAccessStridedImagePlanar::Create(*dstData);
+    auto refAccess = nvcv::TensorDataAccessStridedImagePlanar::Create(*refData);
+    ASSERT_TRUE(srcAccess && dstAccess && refAccess);
+
+    for (int sample = 0; sample < 2; ++sample)
+    {
+        auto pixels = MakeGaussianNoiseInput(nvcv::FMT_RGB8, width, height, 101 + sample);
+        nvcv::test::planar::UploadInterleavedSample(*srcAccess, sample, pixels, width, height, rowStride);
+    }
+
+    nvcv::Tensor          mu    = MakeGaussianNoiseParam(2, 0.f);
+    nvcv::Tensor          sigma = MakeGaussianNoiseParam(2, 25.f);
+    cvcuda::GaussianNoise candidate(2);
+    cvcuda::GaussianNoise reference(3);
+    cudaStream_t          stream;
+    ASSERT_EQ(cudaSuccess, cudaStreamCreate(&stream));
+    for (int call = 0; call < 2; ++call)
+    {
+        EXPECT_NO_THROW(candidate(stream, src, dst, mu, sigma, true, 12345ULL));
+        EXPECT_NO_THROW(reference(stream, src, refDst, mu, sigma, true, 12345ULL));
+        ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream));
+        for (int sample = 0; sample < 2; ++sample)
+        {
+            EXPECT_EQ(nvcv::test::planar::DownloadInterleavedSample(*dstAccess, sample, width, height, rowStride),
+                      nvcv::test::planar::DownloadInterleavedSample(*refAccess, sample, width, height, rowStride));
+        }
+    }
+    EXPECT_EQ(cudaSuccess, cudaStreamDestroy(stream));
+}
+
+TEST(OpGaussianNoise, tensor_segmented_graph_replay_advances_rng_state)
+{
+    constexpr int width     = 263;
+    constexpr int height    = 257;
+    constexpr int rowStride = width * 3;
+
+    nvcv::Tensor src     = nvcv::util::CreateTensor(2, width, height, nvcv::FMT_RGB8);
+    nvcv::Tensor dst     = nvcv::util::CreateTensor(2, width, height, nvcv::FMT_RGB8);
+    nvcv::Tensor refDst  = nvcv::util::CreateTensor(2, width, height, nvcv::FMT_RGB8);
+    auto         srcData = src.exportData<nvcv::TensorDataStridedCuda>();
+    auto         dstData = dst.exportData<nvcv::TensorDataStridedCuda>();
+    auto         refData = refDst.exportData<nvcv::TensorDataStridedCuda>();
+    ASSERT_TRUE(srcData && dstData && refData);
+    auto srcAccess = nvcv::TensorDataAccessStridedImagePlanar::Create(*srcData);
+    auto dstAccess = nvcv::TensorDataAccessStridedImagePlanar::Create(*dstData);
+    auto refAccess = nvcv::TensorDataAccessStridedImagePlanar::Create(*refData);
+    ASSERT_TRUE(srcAccess && dstAccess && refAccess);
+
+    for (int sample = 0; sample < 2; ++sample)
+    {
+        auto pixels = MakeGaussianNoiseInput(nvcv::FMT_RGB8, width, height, 101 + sample);
+        nvcv::test::planar::UploadInterleavedSample(*srcAccess, sample, pixels, width, height, rowStride);
+    }
+
+    nvcv::Tensor          mu    = MakeGaussianNoiseParam(2, 0.f);
+    nvcv::Tensor          sigma = MakeGaussianNoiseParam(2, 1e20f);
+    cvcuda::GaussianNoise optimized(2);
+    cvcuda::GaussianNoise reference(3);
+    constexpr auto        seed = 12345ULL;
+    cudaStream_t          stream;
+    ASSERT_EQ(cudaSuccess, cudaStreamCreate(&stream));
+    EXPECT_NO_THROW(optimized(stream, src, dst, mu, sigma, true, seed));
+    EXPECT_NO_THROW(reference(stream, src, refDst, mu, sigma, true, seed));
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream));
+
+    cudaGraph_t     graph;
+    cudaGraphExec_t executable;
+    ASSERT_EQ(cudaSuccess, cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    EXPECT_NO_THROW(optimized(stream, src, dst, mu, sigma, true, seed));
+    ASSERT_EQ(cudaSuccess, cudaStreamEndCapture(stream, &graph));
+    ASSERT_EQ(cudaSuccess, cudaGraphInstantiateWithFlags(&executable, graph, 0));
+    for (int replay = 0; replay < 2; ++replay)
+    {
+        SCOPED_TRACE(replay);
+        ASSERT_EQ(cudaSuccess, cudaGraphLaunch(executable, stream));
+        EXPECT_NO_THROW(reference(stream, src, refDst, mu, sigma, true, seed));
+        ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream));
+        for (int sample = 0; sample < 2; ++sample)
+        {
+            SCOPED_TRACE(sample);
+            EXPECT_EQ(nvcv::test::planar::DownloadInterleavedSample(*dstAccess, sample, width, height, rowStride),
+                      nvcv::test::planar::DownloadInterleavedSample(*refAccess, sample, width, height, rowStride));
+        }
+        if (replay == 0)
+        {
+            EXPECT_NO_THROW(optimized(stream, src, dst, mu, sigma, true, seed));
+            EXPECT_NO_THROW(reference(stream, src, refDst, mu, sigma, true, seed));
+            ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream));
+            for (int sample = 0; sample < 2; ++sample)
+            {
+                EXPECT_EQ(nvcv::test::planar::DownloadInterleavedSample(*dstAccess, sample, width, height, rowStride),
+                          nvcv::test::planar::DownloadInterleavedSample(*refAccess, sample, width, height, rowStride));
+            }
+        }
+    }
+    EXPECT_EQ(cudaSuccess, cudaGraphExecDestroy(executable));
+    EXPECT_EQ(cudaSuccess, cudaGraphDestroy(graph));
+    EXPECT_EQ(cudaSuccess, cudaStreamDestroy(stream));
+}
+
+TEST(OpGaussianNoise, varshape_full_partial_and_reseed_preserve_rng_state)
+{
+    constexpr int width  = 263;
+    constexpr int height = 257;
+    constexpr int stride = width * 3;
+
+    std::vector<nvcv::Image> srcImages;
+    std::vector<nvcv::Image> dstImages;
+    std::vector<nvcv::Image> refImages;
+    for (int sample = 0; sample < 2; ++sample)
+    {
+        srcImages.emplace_back(nvcv::Size2D{width, height}, nvcv::FMT_RGB8);
+        dstImages.emplace_back(nvcv::Size2D{width, height}, nvcv::FMT_RGB8);
+        refImages.emplace_back(nvcv::Size2D{width, height}, nvcv::FMT_RGB8);
+        auto srcData = srcImages.back().exportData<nvcv::ImageDataStridedCuda>();
+        ASSERT_TRUE(srcData);
+        ASSERT_EQ(cudaSuccess,
+                  cudaMemset2D(srcData->plane(0).basePtr, srcData->plane(0).rowStride, 17 + sample, stride, height));
+    }
+
+    nvcv::ImageBatchVarShape srcFull(2);
+    nvcv::ImageBatchVarShape dstFull(2);
+    nvcv::ImageBatchVarShape refFull(2);
+    nvcv::ImageBatchVarShape srcPartial(1);
+    nvcv::ImageBatchVarShape dstPartial(1);
+    nvcv::ImageBatchVarShape refPartial(1);
+    srcFull.pushBack(srcImages.begin(), srcImages.end());
+    dstFull.pushBack(dstImages.begin(), dstImages.end());
+    refFull.pushBack(refImages.begin(), refImages.end());
+    srcPartial.pushBack(srcImages.begin(), srcImages.begin() + 1);
+    dstPartial.pushBack(dstImages.begin(), dstImages.begin() + 1);
+    refPartial.pushBack(refImages.begin(), refImages.begin() + 1);
+
+    nvcv::Tensor          muFull       = MakeGaussianNoiseParam(2, 0.f);
+    nvcv::Tensor          sigmaFull    = MakeGaussianNoiseParam(2, 1e20f);
+    nvcv::Tensor          muPartial    = MakeGaussianNoiseParam(1, 0.f);
+    nvcv::Tensor          sigmaPartial = MakeGaussianNoiseParam(1, 1e20f);
+    cvcuda::GaussianNoise optimized(2);
+    cvcuda::GaussianNoise reference(3);
+
+    cudaStream_t stream;
+    ASSERT_EQ(cudaSuccess, cudaStreamCreate(&stream));
+    auto download = [&](const nvcv::Image &image)
+    {
+        std::vector<uint8_t> pixels(stride * height);
+        auto                 data = image.exportData<nvcv::ImageDataStridedCuda>();
+        EXPECT_TRUE(data);
+        if (data)
+        {
+            EXPECT_EQ(cudaSuccess, cudaMemcpy2D(pixels.data(), stride, data->plane(0).basePtr, data->plane(0).rowStride,
+                                                stride, height, cudaMemcpyDeviceToHost));
+        }
+        return pixels;
+    };
+
+    for (int call = 0; call < 4; ++call)
+    {
+        const bool         full  = call != 1;
+        unsigned long long seed  = call == 3 ? 67890ULL : 12345ULL;
+        const auto        &src   = full ? srcFull : srcPartial;
+        const auto        &dst   = full ? dstFull : dstPartial;
+        const auto        &ref   = full ? refFull : refPartial;
+        const auto        &mu    = full ? muFull : muPartial;
+        const auto        &sigma = full ? sigmaFull : sigmaPartial;
+        EXPECT_NO_THROW(optimized(stream, src, dst, mu, sigma, true, seed));
+        EXPECT_NO_THROW(reference(stream, src, ref, mu, sigma, true, seed));
+        ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream));
+        for (int sample = 0; sample < (full ? 2 : 1); ++sample)
+        {
+            EXPECT_EQ(download(dstImages[sample]), download(refImages[sample]));
+        }
+    }
+
+    EXPECT_EQ(cudaSuccess, cudaStreamDestroy(stream));
+}
+
+TEST(OpGaussianNoise, varshape_uneven_segmented_batches_preserve_rng_state)
+{
+    constexpr std::array<int, 3> widths{1, 65537, 513};
+
+    std::vector<nvcv::Image> srcImages;
+    std::vector<nvcv::Image> dstImages;
+    std::vector<nvcv::Image> refImages;
+    for (int sample = 0; sample < 3; ++sample)
+    {
+        int width = widths[sample];
+        srcImages.emplace_back(nvcv::Size2D{width, 1}, nvcv::FMT_RGB8);
+        dstImages.emplace_back(nvcv::Size2D{width, 1}, nvcv::FMT_RGB8);
+        refImages.emplace_back(nvcv::Size2D{width, 1}, nvcv::FMT_RGB8);
+        auto srcData = srcImages.back().exportData<nvcv::ImageDataStridedCuda>();
+        ASSERT_TRUE(srcData);
+        ASSERT_EQ(cudaSuccess,
+                  cudaMemset2D(srcData->plane(0).basePtr, srcData->plane(0).rowStride, 17 + sample, width * 3, 1));
+    }
+
+    nvcv::ImageBatchVarShape srcFull(3);
+    nvcv::ImageBatchVarShape dstFull(3);
+    nvcv::ImageBatchVarShape refFull(3);
+    nvcv::ImageBatchVarShape srcPartial(2);
+    nvcv::ImageBatchVarShape dstPartial(2);
+    nvcv::ImageBatchVarShape refPartial(2);
+    srcFull.pushBack(srcImages.begin(), srcImages.end());
+    dstFull.pushBack(dstImages.begin(), dstImages.end());
+    refFull.pushBack(refImages.begin(), refImages.end());
+    srcPartial.pushBack(srcImages.begin(), srcImages.begin() + 2);
+    dstPartial.pushBack(dstImages.begin(), dstImages.begin() + 2);
+    refPartial.pushBack(refImages.begin(), refImages.begin() + 2);
+
+    nvcv::Tensor muFull       = MakeGaussianNoiseParam(3, 0.f);
+    nvcv::Tensor sigmaFull    = MakeGaussianNoiseParam(3, 25.f);
+    nvcv::Tensor muPartial    = MakeGaussianNoiseParam(2, 0.f);
+    nvcv::Tensor sigmaPartial = MakeGaussianNoiseParam(2, 25.f);
+    cudaStream_t stream;
+    ASSERT_EQ(cudaSuccess, cudaStreamCreate(&stream));
+    auto expectSameOutput = [&](int sample)
+    {
+        auto download = [&](const nvcv::Image &image)
+        {
+            int                  rowBytes = widths[sample] * 3;
+            std::vector<uint8_t> pixels(rowBytes);
+            auto                 data = image.exportData<nvcv::ImageDataStridedCuda>();
+            EXPECT_TRUE(data);
+            if (data)
+            {
+                EXPECT_EQ(cudaSuccess, cudaMemcpy2D(pixels.data(), rowBytes, data->plane(0).basePtr,
+                                                    data->plane(0).rowStride, rowBytes, 1, cudaMemcpyDeviceToHost));
+            }
+            return pixels;
+        };
+        EXPECT_EQ(download(dstImages[sample]), download(refImages[sample]));
+    };
+    for (bool perChannel : {false, true})
+    {
+        SCOPED_TRACE(perChannel);
+        cvcuda::GaussianNoise candidate(3);
+        cvcuda::GaussianNoise reference(4);
+        for (int call = 0; call < 5; ++call)
+        {
+            SCOPED_TRACE(call);
+            bool        full  = call != 1;
+            const auto &src   = full ? srcFull : srcPartial;
+            const auto &dst   = full ? dstFull : dstPartial;
+            const auto &ref   = full ? refFull : refPartial;
+            const auto &mu    = full ? muFull : muPartial;
+            const auto &sigma = full ? sigmaFull : sigmaPartial;
+            auto        seed  = call == 4 ? 67890ULL : 12345ULL;
+            EXPECT_NO_THROW(candidate(stream, src, dst, mu, sigma, perChannel, seed));
+            EXPECT_NO_THROW(reference(stream, src, ref, mu, sigma, perChannel, seed));
+            ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream));
+            for (int sample = 0; sample < (full ? 3 : 2); ++sample)
+            {
+                SCOPED_TRACE(sample);
+                expectSameOutput(sample);
+            }
+        }
+    }
+    EXPECT_EQ(cudaSuccess, cudaStreamDestroy(stream));
+}
+
+TEST(OpGaussianNoise, planar_varshape_partial_batch_preserves_other_sample_rng_state)
+{
+    constexpr int width      = 263;
+    constexpr int height     = 257;
+    constexpr int rowBytes   = width * sizeof(float);
+    constexpr int planeBytes = rowBytes * height;
+
+    std::vector<nvcv::Image> srcImages;
+    std::vector<nvcv::Image> dstImages;
+    std::vector<nvcv::Image> refImages;
+    for (int sample = 0; sample < 2; ++sample)
+    {
+        srcImages.emplace_back(nvcv::Size2D{width, height}, nvcv::FMT_RGBf32p);
+        dstImages.emplace_back(nvcv::Size2D{width, height}, nvcv::FMT_RGBf32p);
+        refImages.emplace_back(nvcv::Size2D{width, height}, nvcv::FMT_RGBf32p);
+        auto srcData = srcImages.back().exportData<nvcv::ImageDataStridedCuda>();
+        ASSERT_TRUE(srcData);
+        for (int plane = 0; plane < 3; ++plane)
+        {
+            ASSERT_EQ(cudaSuccess, cudaMemset2D(srcData->plane(plane).basePtr, srcData->plane(plane).rowStride, 0,
+                                                rowBytes, height));
+        }
+    }
+
+    nvcv::ImageBatchVarShape srcFull(2);
+    nvcv::ImageBatchVarShape dstFull(2);
+    nvcv::ImageBatchVarShape refFull(2);
+    nvcv::ImageBatchVarShape srcPartial(1);
+    nvcv::ImageBatchVarShape dstPartial(1);
+    srcFull.pushBack(srcImages.begin(), srcImages.end());
+    dstFull.pushBack(dstImages.begin(), dstImages.end());
+    refFull.pushBack(refImages.begin(), refImages.end());
+    srcPartial.pushBack(srcImages.begin(), srcImages.begin() + 1);
+    dstPartial.pushBack(dstImages.begin(), dstImages.begin() + 1);
+
+    nvcv::Tensor          muFull       = MakeGaussianNoiseParam(2, 0.f);
+    nvcv::Tensor          sigmaFull    = MakeGaussianNoiseParam(2, 0.4f);
+    nvcv::Tensor          muPartial    = MakeGaussianNoiseParam(1, 0.f);
+    nvcv::Tensor          sigmaPartial = MakeGaussianNoiseParam(1, 0.4f);
+    cvcuda::GaussianNoise candidate(2);
+    cvcuda::GaussianNoise reference(2);
+    cudaStream_t          stream;
+    ASSERT_EQ(cudaSuccess, cudaStreamCreate(&stream));
+
+    auto download = [&](const nvcv::Image &image)
+    {
+        std::vector<uint8_t> pixels(planeBytes * 3);
+        auto                 data = image.exportData<nvcv::ImageDataStridedCuda>();
+        EXPECT_TRUE(data);
+        if (data)
+        {
+            for (int plane = 0; plane < 3; ++plane)
+            {
+                EXPECT_EQ(cudaSuccess,
+                          cudaMemcpy2D(pixels.data() + plane * planeBytes, rowBytes, data->plane(plane).basePtr,
+                                       data->plane(plane).rowStride, rowBytes, height, cudaMemcpyDeviceToHost));
+            }
+        }
+        return pixels;
+    };
+
+    EXPECT_NO_THROW(candidate(stream, srcFull, dstFull, muFull, sigmaFull, true, 12345ULL));
+    EXPECT_NO_THROW(reference(stream, srcFull, refFull, muFull, sigmaFull, true, 12345ULL));
+    EXPECT_NO_THROW(candidate(stream, srcPartial, dstPartial, muPartial, sigmaPartial, true, 12345ULL));
+    EXPECT_NO_THROW(candidate(stream, srcFull, dstFull, muFull, sigmaFull, true, 12345ULL));
+    EXPECT_NO_THROW(reference(stream, srcFull, refFull, muFull, sigmaFull, true, 12345ULL));
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream));
+    EXPECT_EQ(download(dstImages[1]), download(refImages[1]));
+    EXPECT_EQ(cudaSuccess, cudaStreamDestroy(stream));
+}
+
 TEST_P(OpGaussianNoise, varshape_correct_shape)
 {
     int   batch       = GetParamValue<0>();
@@ -830,6 +1245,9 @@ NVCV_TEST_SUITE_P(OpGaussianNoisePlanar, nvcv::test::ValueList<int, int, int, fl
     {    1,      7,    11, 0.f,  0.005f,       false, nvcv::FMT_RGBAf32p, nvcv::FMT_RGBAf32},
     {    1,      7,    11, 0.f,  0.005f,        true, nvcv::FMT_RGBAf32p, nvcv::FMT_RGBAf32},
     {    1,    257,   263, 3.f,   25.f,         true,     nvcv::FMT_RGB8p,     nvcv::FMT_RGB8},
+    {    1,    257,   263, 3.f,   25.f,         true,    nvcv::FMT_RGBA8p,    nvcv::FMT_RGBA8},
+    {    2,    257,   263, 3.f,   25.f,         true,     nvcv::FMT_RGB8p,     nvcv::FMT_RGB8},
+    {    2,    257,   263, 3.f,   25.f,         true,    nvcv::FMT_RGBA8p,    nvcv::FMT_RGBA8},
     {    1,    263,   257, 0.f,  0.05f,        false, nvcv::FMT_RGBAf32p, nvcv::FMT_RGBAf32},
     // F16 rides the float kernels; both layouts consume the same RNG stream in the same order and
     // round once at the store, so parity stays bit-exact like the other dtypes.

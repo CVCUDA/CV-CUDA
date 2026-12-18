@@ -20,16 +20,21 @@
 
 #include <cvcuda/OpCvtColor.hpp>
 #include <cvcuda/OpReformat.hpp>
+#include <nvcv/TensorDataAccess.hpp>
 
 #include <nvbench/nvbench.cuh>
 
+#include <cstddef>
 #include <map>
 #include <stdexcept>
 #include <string_view>
 #include <tuple>
+#include <type_traits>
 
 using ConvCodeToFormat = std::tuple<NVCVColorConversionCode, NVCVImageFormat, NVCVImageFormat>;
 using CodeMap          = std::map<std::string, ConvCodeToFormat, std::less<>>;
+
+#define BENCH_CVTCOLOR_FORMAT_LA8 NVCV_DETAIL_MAKE_NONCOLOR_FMT1(PL, UNSIGNED, XXXY, ASSOCIATED, X8_Y8)
 
 template<typename BT>
 inline float bytesPerPixel(NVCVImageFormat imgFormat);
@@ -82,6 +87,13 @@ int NumFormatChannels(nvcv::ImageFormat format)
 
 nvcv::ImageFormat PlanarVarShapeFormat(nvcv::ImageFormat format)
 {
+    if (format == NVCV_IMAGE_FORMAT_YUV8)
+        return nvcv::FMT_YUV8p;
+    if (format == NVCV_IMAGE_FORMAT_Y8_ER)
+        return nvcv::FMT_Y8_ER;
+    if (format == BENCH_CVTCOLOR_FORMAT_LA8)
+        return nvcv::ImageFormat{nvcv::MemLayout::PITCH_LINEAR, nvcv::DataKind::UNSIGNED, nvcv::Swizzle::S_XXXY,
+                                 nvcv::Packing::X8, nvcv::Packing::X8};
     if (format == NVCV_IMAGE_FORMAT_RGB8)
     {
         return nvcv::FMT_RGB8p;
@@ -131,7 +143,7 @@ nvcv::ImageFormat PlanarVarShapeFormat(nvcv::ImageFormat format)
         return nvcv::FMT_LABf32p;
     }
 
-    throw std::invalid_argument("Planar CvtColor var-shape benchmark supports only RGB/BGR/RGBA/Lab formats");
+    throw std::invalid_argument("Unsupported planar CvtColor benchmark format");
 }
 
 // HSV/YUV/Y f16 formats are not predefined by NVCV; build them like the operator tests do.
@@ -225,7 +237,7 @@ void FillCvtColorImageBatch(nvcv::ImageBatchVarShape &batch, int3 shape, nvcv::I
 
     if (planar)
     {
-        benchutils::FillPlanarImageBatch<PixelT>(batch, long2{shape.z, shape.y}, long2{0, 0}, checker);
+        benchutils::FillPlanarImageBatch<PixelT>(batch, long2{shape.z, shape.y}, long2{0, 0}, checker, format);
         return;
     }
 
@@ -242,6 +254,8 @@ void FillCvtColorImageBatch(nvcv::ImageBatchVarShape &batch, int3 shape, nvcv::I
     {
     case 1:
         return FillCvtColorImageBatch<BaseT, 1>(batch, shape, format, planar, checker);
+    case 2:
+        return FillCvtColorImageBatch<BaseT, 2>(batch, shape, format, planar, checker);
     case 3:
         return FillCvtColorImageBatch<BaseT, 3>(batch, shape, format, planar, checker);
     case 4:
@@ -251,12 +265,80 @@ void FillCvtColorImageBatch(nvcv::ImageBatchVarShape &batch, int3 shape, nvcv::I
     }
 }
 
+bool IsAlphaConversion(NVCVColorConversionCode code)
+{
+    return code == NVCV_COLOR_RGBA2mRGBA || code == NVCV_COLOR_mRGBA2RGBA || code == NVCV_COLOR_LA2mLA
+        || code == NVCV_COLOR_mLA2LA;
+}
+
+void SetAlphaEndpoints(std::byte *alpha, int64_t pixelStride, int width)
+{
+    CUDA_CHECK_ERROR(cudaMemset(alpha, 0, 1));
+    if (width > 1)
+        CUDA_CHECK_ERROR(cudaMemset(alpha + pixelStride, 255, 1));
+}
+
+template<typename BaseT>
+void FillCvtColorTensor(const nvcv::Tensor &tensor, bool alphaConversion)
+{
+    if (!alphaConversion)
+    {
+        benchutils::FillTensor<BaseT>(tensor, benchutils::CheckerboardValues<BaseT>());
+        return;
+    }
+    benchutils::FillTensor<BaseT>(tensor, benchutils::LcgValues<BaseT>());
+    auto data = tensor.exportData<nvcv::TensorDataStridedCuda>();
+    CVCUDA_CHECK_DATA(data);
+    auto access = nvcv::TensorDataAccessStridedImagePlanar::Create(*data);
+    CVCUDA_CHECK_DATA(access);
+    SetAlphaEndpoints(
+        reinterpret_cast<std::byte *>(access->sampleData(0)) + (access->numChannels() - 1) * access->chStride(),
+        access->colStride(), access->numCols());
+}
+
+void FillAlphaImageBatch(nvcv::ImageBatchVarShape &batch, int3 shape, nvcv::ImageFormat format)
+{
+    const int  channels = format.numChannels();
+    const bool planar   = format.numPlanes() > 1;
+    for (int sample = 0; sample < shape.x; ++sample)
+    {
+        nvcv::Image image({shape.z, shape.y}, format);
+        auto        data = image.exportData<nvcv::ImageDataStridedCuda>();
+        CVCUDA_CHECK_DATA(data);
+        for (int plane = 0; plane < format.numPlanes(); ++plane)
+        {
+            const auto &planeData = data->plane(plane);
+            benchutils::launchRandomFillTyped<uint8_t>(
+                &planeData.basePtr->value, static_cast<size_t>(planeData.rowStride) * planeData.height,
+                0x9e3779b97f4a7c15ULL + static_cast<std::uint64_t>(sample), nullptr);
+        }
+        if (sample == 0)
+        {
+            const auto &plane = data->plane(planar ? channels - 1 : 0);
+            SetAlphaEndpoints(reinterpret_cast<std::byte *>(plane.basePtr) + (planar ? 0 : channels - 1),
+                              planar ? 1 : channels, plane.width);
+        }
+        batch.pushBack(image);
+    }
+    CUDA_CHECK_ERROR(cudaStreamSynchronize(nullptr));
+}
+
 } // namespace
 
 inline static ConvCodeToFormat str2Frmt(const std::string &str)
 {
     // clang-format off
     static const CodeMap codeMap {
+        {"RGB2YCbCr_BT601_LIMITED", {NVCV_COLOR_RGB2YCbCr_BT601_LIMITED, NVCV_IMAGE_FORMAT_RGB8, NVCV_IMAGE_FORMAT_YUV8}},
+        {"BGR2YCbCr_BT601_LIMITED", {NVCV_COLOR_BGR2YCbCr_BT601_LIMITED, NVCV_IMAGE_FORMAT_BGR8, NVCV_IMAGE_FORMAT_YUV8}},
+        {"YCbCr2RGB_BT601_LIMITED", {NVCV_COLOR_YCbCr2RGB_BT601_LIMITED, NVCV_IMAGE_FORMAT_YUV8, NVCV_IMAGE_FORMAT_RGB8}},
+        {"YCbCr2BGR_BT601_LIMITED", {NVCV_COLOR_YCbCr2BGR_BT601_LIMITED, NVCV_IMAGE_FORMAT_YUV8, NVCV_IMAGE_FORMAT_BGR8}},
+        {"GRAY2YCbCr_BT601_LIMITED", {NVCV_COLOR_GRAY2YCbCr_BT601_LIMITED, NVCV_IMAGE_FORMAT_Y8_ER, NVCV_IMAGE_FORMAT_YUV8}},
+        {"YCbCr2GRAY_BT601_LIMITED", {NVCV_COLOR_YCbCr2GRAY_BT601_LIMITED, NVCV_IMAGE_FORMAT_YUV8, NVCV_IMAGE_FORMAT_Y8_ER}},
+        {"RGBA2mRGBA", {NVCV_COLOR_RGBA2mRGBA, NVCV_IMAGE_FORMAT_RGBA8, NVCV_IMAGE_FORMAT_RGBA8}},
+        {"mRGBA2RGBA", {NVCV_COLOR_mRGBA2RGBA, NVCV_IMAGE_FORMAT_RGBA8, NVCV_IMAGE_FORMAT_RGBA8}},
+        {"LA2mLA", {NVCV_COLOR_LA2mLA, BENCH_CVTCOLOR_FORMAT_LA8, BENCH_CVTCOLOR_FORMAT_LA8}},
+        {"mLA2LA", {NVCV_COLOR_mLA2LA, BENCH_CVTCOLOR_FORMAT_LA8, BENCH_CVTCOLOR_FORMAT_LA8}},
         {     "RGB2BGR", {NVCV_COLOR_RGB2BGR,      NVCV_IMAGE_FORMAT_RGB8,  NVCV_IMAGE_FORMAT_BGR8 }},
         {    "RGB2RGBA", {NVCV_COLOR_RGB2RGBA,     NVCV_IMAGE_FORMAT_RGB8,  NVCV_IMAGE_FORMAT_RGBA8}},
         {    "RGBA2RGB", {NVCV_COLOR_RGBA2RGB,     NVCV_IMAGE_FORMAT_RGBA8, NVCV_IMAGE_FORMAT_RGB8 }},
@@ -303,9 +385,11 @@ inline float bytesPerPixel(NVCVImageFormat imgFormat)
         BPP_CASE(NVCV_IMAGE_FORMAT_HSV8, 3);
         BPP_CASE(NVCV_IMAGE_FORMAT_LAB8, 3);
         BPP_CASE(NVCV_IMAGE_FORMAT_RGBA8, 4);
+        BPP_CASE(BENCH_CVTCOLOR_FORMAT_LA8, 2);
         BPP_CASE(NVCV_IMAGE_FORMAT_YUV8, 3);
         BPP_CASE(NVCV_IMAGE_FORMAT_NV12, 1.5f);
         BPP_CASE(NVCV_IMAGE_FORMAT_Y8, 1);
+        BPP_CASE(NVCV_IMAGE_FORMAT_Y8_ER, 1);
     default:
         throw std::invalid_argument("Unrecognized format");
     }
@@ -353,7 +437,7 @@ void RunFakePlanarBenchmark(nvbench::state &state, cvcuda::CvtColor &op, int3 sh
     nvcv::Tensor interDst = CreateTensor(shape.x, shape.z, shape.y, outFormat);
     nvcv::Tensor dst      = CreatePlanarTensor<BaseT>(shape.x, shape.z, shape.y, outFormat);
 
-    benchutils::FillTensor<BaseT>(src, benchutils::CheckerboardValues<BaseT>());
+    FillCvtColorTensor<BaseT>(src, IsAlphaConversion(code));
 
     cvcuda::Reformat reformatOp;
 
@@ -375,7 +459,7 @@ void RunTensorBenchmark(nvbench::state &state, cvcuda::CvtColor &op, int3 shape,
     nvcv::Tensor dst = IsPlanar(layout) ? CreatePlanarTensor<BaseT>(shape.x, shape.z, shape.y, outFormat)
                                         : CreateTensor(shape.x, shape.z, shape.y, outFormat);
 
-    benchutils::FillTensor<BaseT>(src, benchutils::CheckerboardValues<BaseT>());
+    FillCvtColorTensor<BaseT>(src, IsAlphaConversion(code));
 
     benchutils::warmup_and_exec(state, BENCH_CVTCOLOR_WARMUP_ITERATIONS,
                                 [&op, &src, &dst, &code](cudaStream_t s) { op(s, src, dst, code); });
@@ -394,7 +478,10 @@ inline static void RunVarShapeBenchmark(nvbench::state &state, cvcuda::CvtColor 
         inFormat  = PlanarVarShapeFormat(inFormat);
         outFormat = PlanarVarShapeFormat(outFormat);
     }
-    FillCvtColorImageBatch<BaseT>(src, shape, inFormat, IsPlanar(layout), true);
+    if (IsAlphaConversion(code))
+        FillAlphaImageBatch(src, shape, inFormat);
+    else
+        FillCvtColorImageBatch<BaseT>(src, shape, inFormat, IsPlanar(layout), true);
     FillCvtColorImageBatch<BaseT>(dst, shape, outFormat, IsPlanar(layout), false);
 
     benchutils::warmup_and_exec(state, BENCH_CVTCOLOR_WARMUP_ITERATIONS,
@@ -413,6 +500,12 @@ try
     using BaseT                           = nvcv::cuda::BaseType<BT>;
 
     auto [code, inFormatValue, outFormatValue] = str2Frmt(state.get_string("code"));
+    if (code >= NVCV_COLOR_RGB2YCbCr_BT601_LIMITED && code <= NVCV_COLOR_YCbCr2GRAY_BT601_LIMITED
+        && !std::is_same_v<BaseT, uint8_t>)
+    {
+        state.skip("BT.601 limited-range CvtColor benchmarks support only U8");
+        return;
+    }
 
     CvtColorLayout layout = GetCvtColorLayout(layoutStr, inputKind);
     if (inputKind == benchutils::InputKind::VarShape)
@@ -422,7 +515,8 @@ try
             state.skip("Skipping formats that have subsampled planes for the varshape benchmark");
             return;
         }
-        if (inFormatValue == NVCV_IMAGE_FORMAT_YUV8 || outFormatValue == NVCV_IMAGE_FORMAT_YUV8)
+        if ((inFormatValue == NVCV_IMAGE_FORMAT_YUV8 || outFormatValue == NVCV_IMAGE_FORMAT_YUV8)
+            && (code < NVCV_COLOR_RGB2YCbCr_BT601_LIMITED || code > NVCV_COLOR_YCbCr2GRAY_BT601_LIMITED))
         {
             state.skip("Skipping YUV8 format for varshape benchmark (planar format limitation)");
             return;

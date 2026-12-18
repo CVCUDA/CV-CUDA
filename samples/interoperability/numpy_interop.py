@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -39,7 +39,8 @@ def numpy_to_cvcuda_via_cuda_python():
     from cuda_python_interop_1 import CudaBuffer, cuda_memcpy_d2h, cuda_memcpy_h2d
 
     # docs_tag: begin_numpy_cuda_python
-    numpy_array = np.random.randn(10, 10).astype(np.float32)
+    rng = np.random.default_rng(0)
+    numpy_array = rng.standard_normal((10, 10)).astype(np.float32)
     cuda_buffer = CudaBuffer(numpy_array.shape, numpy_array.dtype)
     cuda_memcpy_h2d(numpy_array, cuda_buffer.ptr)
 
@@ -66,7 +67,8 @@ def numpy_to_cvcuda_via_torch():
     import torch
 
     # docs_tag: begin_numpy_torch
-    numpy_array = np.random.randn(10, 10).astype(np.float32)
+    rng = np.random.default_rng(0)
+    numpy_array = rng.standard_normal((10, 10)).astype(np.float32)
 
     torch_tensor = torch.from_numpy(numpy_array).cuda()
 
@@ -89,7 +91,8 @@ def numpy_to_cvcuda_via_cupy():
     import cupy as cp
 
     # docs_tag: begin_numpy_cupy
-    numpy_array = np.random.randn(10, 10).astype(np.float32)
+    rng = np.random.default_rng(0)
+    numpy_array = rng.standard_normal((10, 10)).astype(np.float32)
 
     cupy_array = cp.asarray(numpy_array)
 
@@ -113,7 +116,8 @@ def numpy_to_cvcuda_via_pycuda():
     import pycuda.gpuarray as gpuarray
 
     # docs_tag: begin_numpy_pycuda
-    numpy_array = np.random.randn(10, 10).astype(np.float32)
+    rng = np.random.default_rng(0)
+    numpy_array = rng.standard_normal((10, 10)).astype(np.float32)
 
     pycuda_array = gpuarray.to_gpu(numpy_array)
 

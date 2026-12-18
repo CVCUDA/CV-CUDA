@@ -316,6 +316,55 @@ a 10% slowdown may not trigger, and noisier cases can require a substantially
 larger change. Inspect the retained process medians when investigating a pass
 with a large measured slowdown.
 
+### Binding noise calibration
+
+`--interference-telemetry` records per-case context-switch and page-fault
+deltas for the benchmark thread, visible CPU-cgroup counters and limits, and
+CPU-frequency policy and before/after frequency observations. Reads occur
+outside timed chunks, after warmups and around the measured windows; deltas
+also cover excluded synchronization and boundary work. Missing cgroup data is
+reported as unavailable, not zero throttling. Cgroup counters cover all threads
+in that group and may not expose ancestor throttling. Frequency observations
+are diagnostic snapshots, not proof of the actual clock during each call.
+
+An opt-in `--cpu-manager-state <checkpoint>` requires Kubernetes CPU Manager's
+static allocation for this pod's `build-container`, runtime affinity equal to
+that allocation before pinning, a full SMT sibling set for the selected core,
+and no overlap with the checkpoint's shared pool or other container allocations.
+`K8S_POD_UID` must identify the pod. Missing or inconsistent proof fails before
+timing; requesting CPUs alone is not evidence of isolation. This does not
+exclude host daemons, IRQs, or the benchmark process's own auxiliary threads.
+Use only on an administratively approved benchmark pool: the checkpoint exposes
+node allocation metadata and requires a read-only mount allowed by cluster policy.
+
+Compare shared and isolated legs within the same CPU tier, runtime image and
+wheel identities, including identical-wheel self-comparisons. Telemetry is
+advisory: it does not discard processes, change scoring, normalize latencies,
+or turn high variance into evidence of equivalence. Calibration leaves the
+production timing windows, iteration counts, and regression thresholds unchanged.
+
+The paired CI runner accepts the same diagnostic flags for both wheels and
+both suites. Set `JP_BINDING_INTERFERENCE_TELEMETRY=true` on a binding job to
+collect telemetry, or `JP_BINDING_CPU_ISOLATION=true` to request the verified
+allocation and telemetry together. Isolation requests matching CPU and memory
+requests/limits for both pod containers (four build CPUs and two agent CPUs);
+it requires the approved pool's static CPU Manager policy and checkpoint mount.
+Isolated x86 jobs use the pinned inbound-agent image without runtime agent
+injection, whose generated init container has no resource guarantees. Verify
+that image's remoting compatibility on the approved pool. No init containers
+are added by this calibration path; pools that inject init containers with
+exclusive CPU allocations are unsupported because completed-init CPU reuse
+cannot be distinguished safely from live competition using the checkpoint alone.
+Incomplete or empty shared/competitor CPU masks fail closed.
+The single-file checkpoint mount is a startup snapshot and can become stale
+when kubelet replaces the file. Thread affinity does not establish every other
+container's effective cpuset or completion of CPU Manager reconciliation.
+Inspect the final admitted pod (including injected containers), checkpoint and
+effective runtime cpusets on the approved pool before interpreting allocation
+metadata as sustained isolation evidence.
+Both parameters default to `false`; ordinary binding jobs retain their current
+resources, scheduling pool, measurement order and scorer.
+
 Exit status is `0` for a valid passing comparison, `1` for a regression, and
 `2` for invalid measurements. JUnit distinguishes regressions from invalid
 measurements. There are no automatic timing retries.
@@ -617,6 +666,15 @@ cmake --build build-rel --target bench_resize
 configuration. Passing zero disables warmup.
 
 ## Advanced Baseline Maintenance
+
+`sku_shapes` overrides shapes per canonical SKU from `config/sku_map.json`,
+keeping distinct positive `NxHxW` shapes and the default list length. Other axes
+are shared; case keys and required baselines use the executed shapes per SKU.
+`run_bench.py` uses default shapes unless `--baseline-sku STEM` is supplied;
+wheel comparisons require it for overrides. Direct Python scripts require
+`--workload-sku STEM` (`default` uses defaults); bounded SOL collection defaults
+unless that option is supplied. Selection preserves the measured GPU identity,
+and an explicit baseline SKU conflicting with a mapped device is rejected.
 
 Baseline blocks are generated data. Do not hand-edit them except for surgical
 recovery; keep the source run or CI link with every reviewed update.

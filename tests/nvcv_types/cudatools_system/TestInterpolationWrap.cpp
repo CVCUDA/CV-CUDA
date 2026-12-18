@@ -35,14 +35,14 @@ namespace cuda  = nvcv::cuda;
 namespace test  = nvcv::test;
 namespace ttype = nvcv::test::type;
 
-constexpr auto U8      = NVCV_IMAGE_FORMAT_U8;
-constexpr auto S16     = NVCV_IMAGE_FORMAT_S16;
-constexpr auto _2S16   = NVCV_IMAGE_FORMAT_2S16;
-constexpr auto F32     = NVCV_IMAGE_FORMAT_F32;
-constexpr auto RGB8    = NVCV_IMAGE_FORMAT_RGB8;
-constexpr auto RGBA8   = NVCV_IMAGE_FORMAT_RGBA8;
-constexpr auto RGBf32  = NVCV_IMAGE_FORMAT_RGBf32;
-constexpr auto RGBAf32 = NVCV_IMAGE_FORMAT_RGBAf32;
+constexpr auto                  U8      = NVCV_IMAGE_FORMAT_U8;
+constexpr auto                  S16     = NVCV_IMAGE_FORMAT_S16;
+constexpr auto                  _2S16   = NVCV_IMAGE_FORMAT_2S16;
+[[maybe_unused]] constexpr auto F32     = NVCV_IMAGE_FORMAT_F32;
+constexpr auto                  RGB8    = NVCV_IMAGE_FORMAT_RGB8;
+constexpr auto                  RGBA8   = NVCV_IMAGE_FORMAT_RGBA8;
+constexpr auto                  RGBf32  = NVCV_IMAGE_FORMAT_RGBf32;
+constexpr auto                  RGBAf32 = NVCV_IMAGE_FORMAT_RGBAf32;
 
 template<int N, typename BorderWrap>
 auto BorderValueAt(BorderWrap &borderWrap, int x, int y, int z = 0, int k = 0)
@@ -355,7 +355,7 @@ TYPED_TEST(InterpolationWrap2DTest, correct_grid_unaligned_values_in_host)
 
     const int2 shapes{InputType::kShapes[1], InputType::kShapes[0]};
 
-    std::default_random_engine            randEng{0};
+    std::default_random_engine            randEng{0}; // NOSONAR: test data only.
     std::uniform_real_distribution<float> randCoord{0.f, 1.f};
     const float2                          scale{scaleX, scaleY};
 
@@ -450,7 +450,7 @@ TYPED_TEST(InterpolationWrapHWTest, correct_shift_in_device)
 
     std::vector<uint8_t> srcVec(srcSizeBytes);
 
-    std::default_random_engine             randEng{0};
+    std::default_random_engine             randEng{0}; // NOSONAR: test data only.
     std::uniform_int_distribution<uint8_t> srcRand{0u, 255u};
     std::ranges::generate(srcVec, [&srcRand, &randEng]() { return srcRand(randEng); });
 
@@ -616,7 +616,7 @@ TYPED_TEST(InterpolationWrap3DTest, correct_grid_unaligned_values_in_host)
 
     const int3 shapes{InputType::kShapes[2], InputType::kShapes[1], InputType::kShapes[0]};
 
-    std::default_random_engine            randEng{0};
+    std::default_random_engine            randEng{0}; // NOSONAR: test data only.
     std::uniform_real_distribution<float> randCoord{0.f, 1.f};
     const float2                          scale{scaleX, scaleY};
 
@@ -708,7 +708,7 @@ TYPED_TEST(InterpolationWrapNHWTest, correct_shift_in_device)
 
     std::vector<uint8_t> srcVec(srcSizeBytes);
 
-    std::default_random_engine             randEng{0};
+    std::default_random_engine             randEng{0}; // NOSONAR: test data only.
     std::uniform_int_distribution<uint8_t> srcRand{0u, 255u};
     std::ranges::generate(srcVec, [&srcRand, &randEng]() { return srcRand(randEng); });
 
@@ -881,7 +881,7 @@ TYPED_TEST(InterpolationWrap4DTest, correct_grid_unaligned_values_in_host)
 
     const int4 shapes{InputType::kShapes[2], InputType::kShapes[1], InputType::kShapes[0], InputType::kShapes[3]};
 
-    std::default_random_engine            randEng{0};
+    std::default_random_engine            randEng{0}; // NOSONAR: test data only.
     std::uniform_real_distribution<float> randCoord{0.f, 1.f};
     const float2                          scale{scaleX, scaleY};
 
@@ -977,7 +977,7 @@ TYPED_TEST(InterpolationWrapNHWCTest, correct_shift_in_device)
 
     std::vector<uint8_t> srcVec(srcSizeBytes);
 
-    std::default_random_engine             randEng{0};
+    std::default_random_engine             randEng{0}; // NOSONAR: test data only.
     std::uniform_int_distribution<uint8_t> srcRand{0u, 255u};
     std::ranges::generate(srcVec, [&srcRand, &randEng]() { return srcRand(randEng); });
 

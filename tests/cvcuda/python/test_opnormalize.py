@@ -68,24 +68,24 @@ RNG = np.random.default_rng(0)
 def test_op_normalize(
     input_args, base_args, scale_args, globalscale, globalshift, epsilon, flags
 ):
-    input = cvcuda.Tensor(*input_args)
+    input_tensor = cvcuda.Tensor(*input_args)
     base = cvcuda.Tensor(*base_args)
     scale = cvcuda.Tensor(*scale_args)
-    out = cvcuda.normalize(input, base, scale)
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    out = cvcuda.normalize(input_tensor, base, scale)
+    assert out.layout == input_tensor.layout
+    assert out.shape == input_tensor.shape
+    assert out.dtype == input_tensor.dtype
 
-    out = cvcuda.Tensor(input.shape, input.dtype, input.layout)
-    tmp = cvcuda.normalize_into(out, input, base, scale)
+    out = cvcuda.Tensor(input_tensor.shape, input_tensor.dtype, input_tensor.layout)
+    tmp = cvcuda.normalize_into(out, input_tensor, base, scale)
     assert tmp is out
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    assert out.layout == input_tensor.layout
+    assert out.shape == input_tensor.shape
+    assert out.dtype == input_tensor.dtype
 
     stream = cvcuda.Stream()
     out = cvcuda.normalize(
-        src=input,
+        src=input_tensor,
         base=base,
         scale=scale,
         flags=flags,
@@ -94,12 +94,12 @@ def test_op_normalize(
         epsilon=epsilon,
         stream=stream,
     )
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    assert out.layout == input_tensor.layout
+    assert out.shape == input_tensor.shape
+    assert out.dtype == input_tensor.dtype
 
     tmp = cvcuda.normalize_into(
-        src=input,
+        src=input_tensor,
         dst=out,
         base=base,
         scale=scale,
@@ -110,9 +110,9 @@ def test_op_normalize(
         stream=stream,
     )
     assert tmp is out
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    assert out.layout == input_tensor.layout
+    assert out.shape == input_tensor.shape
+    assert out.dtype == input_tensor.dtype
 
 
 @pytest.mark.parametrize(
@@ -159,27 +159,27 @@ def test_op_rotatevarshape(
     base = cvcuda.Tensor(*base_args)
     scale = cvcuda.Tensor(*scale_args)
 
-    input = util.create_image_batch(
+    input_batch = util.create_image_batch(
         nimages, format, max_size=max_size, max_random=max_pixel, rng=RNG
     )
 
-    out = cvcuda.normalize(input, base, scale)
-    assert len(out) == len(input)
-    assert out.capacity == input.capacity
-    assert out.uniqueformat == input.uniqueformat
-    assert out.maxsize == input.maxsize
+    out = cvcuda.normalize(input_batch, base, scale)
+    assert len(out) == len(input_batch)
+    assert out.capacity == input_batch.capacity
+    assert out.uniqueformat == input_batch.uniqueformat
+    assert out.maxsize == input_batch.maxsize
 
-    out = util.clone_image_batch(input)
-    tmp = cvcuda.normalize_into(out, input, base, scale)
+    out = util.clone_image_batch(input_batch)
+    tmp = cvcuda.normalize_into(out, input_batch, base, scale)
     assert tmp is out
-    assert len(out) == len(input)
-    assert out.capacity == input.capacity
-    assert out.uniqueformat == input.uniqueformat
-    assert out.maxsize == input.maxsize
+    assert len(out) == len(input_batch)
+    assert out.capacity == input_batch.capacity
+    assert out.uniqueformat == input_batch.uniqueformat
+    assert out.maxsize == input_batch.maxsize
 
     stream = cvcuda.Stream()
     out = cvcuda.normalize(
-        src=input,
+        src=input_batch,
         base=base,
         scale=scale,
         flags=flags,
@@ -188,13 +188,13 @@ def test_op_rotatevarshape(
         epsilon=epsilon,
         stream=stream,
     )
-    assert len(out) == len(input)
-    assert out.capacity == input.capacity
-    assert out.uniqueformat == input.uniqueformat
-    assert out.maxsize == input.maxsize
+    assert len(out) == len(input_batch)
+    assert out.capacity == input_batch.capacity
+    assert out.uniqueformat == input_batch.uniqueformat
+    assert out.maxsize == input_batch.maxsize
 
     tmp = cvcuda.normalize_into(
-        src=input,
+        src=input_batch,
         dst=out,
         base=base,
         scale=scale,
@@ -205,10 +205,10 @@ def test_op_rotatevarshape(
         stream=stream,
     )
     assert tmp is out
-    assert len(out) == len(input)
-    assert out.capacity == input.capacity
-    assert out.uniqueformat == input.uniqueformat
-    assert out.maxsize == input.maxsize
+    assert len(out) == len(input_batch)
+    assert out.capacity == input_batch.capacity
+    assert out.uniqueformat == input_batch.uniqueformat
+    assert out.maxsize == input_batch.maxsize
 
 
 def _get_base_and_std(layout, channels):
@@ -264,23 +264,23 @@ def test_op_normalize_varshape_planar():
     base = util.to_cvcuda_tensor(np.zeros((1, 4, 1, 1), dtype=np.float32), "NCHW")
     scale = util.to_cvcuda_tensor(np.ones((1, 4, 1, 1), dtype=np.float32), "NCHW")
 
-    input = cvcuda.ImageBatchVarShape(nimages)
+    input_data = cvcuda.ImageBatchVarShape(nimages)
     for i in range(nimages):
-        input.pushback(cvcuda.Image((16 + i * 3, 23 + i * 2), img_format))
+        input_data.pushback(cvcuda.Image((16 + i * 3, 23 + i * 2), img_format))
 
-    out = cvcuda.normalize(input, base, scale)
-    assert len(out) == len(input)
-    assert out.capacity == input.capacity
-    assert out.uniqueformat == input.uniqueformat
-    assert out.maxsize == input.maxsize
+    out = cvcuda.normalize(input_data, base, scale)
+    assert len(out) == len(input_data)
+    assert out.capacity == input_data.capacity
+    assert out.uniqueformat == input_data.uniqueformat
+    assert out.maxsize == input_data.maxsize
 
-    out = util.clone_image_batch(input)
-    tmp = cvcuda.normalize_into(out, input, base, scale)
+    out = util.clone_image_batch(input_data)
+    tmp = cvcuda.normalize_into(out, input_data, base, scale)
     assert tmp is out
-    assert len(out) == len(input)
-    assert out.capacity == input.capacity
-    assert out.uniqueformat == input.uniqueformat
-    assert out.maxsize == input.maxsize
+    assert len(out) == len(input_data)
+    assert out.capacity == input_data.capacity
+    assert out.uniqueformat == input_data.uniqueformat
+    assert out.maxsize == input_data.maxsize
 
 
 def _scalar_input(dtype, layout, channels):
@@ -342,9 +342,12 @@ def test_op_normalize_list_matches_tensor(
     base_t = _scalar_param_tensor(base_vals, layout)
     scale_t = _scalar_param_tensor(scale_vals, layout)
 
-    kw = dict(
-        flags=flags, globalscale=globalscale, globalshift=globalshift, epsilon=epsilon
-    )
+    kw = {
+        "flags": flags,
+        "globalscale": globalscale,
+        "globalshift": globalshift,
+        "epsilon": epsilon,
+    }
 
     # Allocating overload: list result must equal tensor result byte-for-byte.
     out_ref = cvcuda.normalize(inp, base_t, scale_t, **kw)

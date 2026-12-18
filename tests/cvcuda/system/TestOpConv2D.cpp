@@ -124,7 +124,7 @@ TEST_P(OpConv2D, varshape_correct_output)
 
     // Create input varshape
 
-    std::default_random_engine rng;
+    std::default_random_engine rng; // NOSONAR: test data only.
 
     std::uniform_int_distribution udistWidth(ScaledSize(width, 0.8), ScaledSize(width, 1.1));
     std::uniform_int_distribution udistHeight(ScaledSize(height, 0.8), ScaledSize(height, 1.1));
@@ -685,7 +685,7 @@ TEST_P(OpConv2D_Negative, varshape_op)
 
     // Create input varshape
 
-    std::default_random_engine rng;
+    std::default_random_engine rng; // NOSONAR: test data only.
 
     std::uniform_int_distribution udistWidth(ScaledSize(width, 0.8), ScaledSize(width, 1.1));
     std::uniform_int_distribution udistHeight(ScaledSize(height, 0.8), ScaledSize(height, 1.1));
@@ -796,7 +796,7 @@ TEST(OpConv2D_Negative, varshape_hasDifferentFormat)
 
         // Create input varshape
 
-        std::default_random_engine rng;
+        std::default_random_engine rng; // NOSONAR: test data only.
 
         std::uniform_int_distribution udistWidth(ScaledSize(width, 0.8), ScaledSize(width, 1.1));
         std::uniform_int_distribution udistHeight(ScaledSize(height, 0.8), ScaledSize(height, 1.1));

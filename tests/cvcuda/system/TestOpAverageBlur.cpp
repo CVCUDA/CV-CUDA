@@ -136,7 +136,7 @@ TEST_P(OpAverageBlur, correct_output)
 
     std::vector<uint8_t> inVec(inBufSize);
 
-    std::default_random_engine             randEng(0);
+    std::default_random_engine             randEng(0); // NOSONAR: test data only.
     std::uniform_int_distribution<uint8_t> rand(0, 255);
 
     std::ranges::generate(inVec, [&rand, &randEng]() { return rand(randEng); });
@@ -192,7 +192,7 @@ TEST_P(OpAverageBlur, varshape_correct_output)
     int2 kernelAnchor{kanchorX, kanchorY};
 
     // Create input varshape
-    std::default_random_engine    rng;
+    std::default_random_engine    rng; // NOSONAR: test data only.
     std::uniform_int_distribution udistWidth(ScaledSize(width, 0.8), ScaledSize(width, 1.1));
     std::uniform_int_distribution udistHeight(ScaledSize(height, 0.8), ScaledSize(height, 1.1));
 

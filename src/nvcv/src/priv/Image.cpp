@@ -27,6 +27,7 @@
 #include <nvcv/util/Math.hpp>
 
 #include <cmath>
+#include <limits>
 #include <numeric>
 
 namespace nvcv::priv {
@@ -98,12 +99,10 @@ NVCVImageRequirements Image::CalcRequirements(Size2D size, ImageFormat fmt, int3
     baseAlign = std::lcm(baseAlign, rowAlign);
 
     reqs.alignBytes = baseAlign;
-    if (reqs.alignBytes > NVCV_MAX_MEM_REQUIREMENTS_BLOCK_SIZE)
-    {
-        throw Exception(NVCV_ERROR_INVALID_ARGUMENT,
-                        "Alignment requirement of %d is larger than the maximum allowed %ld", reqs.alignBytes,
-                        NVCV_MAX_MEM_REQUIREMENTS_BLOCK_SIZE);
-    }
+    // alignBytes is int32_t, so it can never exceed the maximum block size; a runtime check would be
+    // always false (clang -Wtautological-constant-out-of-range-compare). Pin the invariant instead.
+    static_assert(std::numeric_limits<decltype(reqs.alignBytes)>::max() <= NVCV_MAX_MEM_REQUIREMENTS_BLOCK_SIZE,
+                  "alignment type can exceed the maximum memory block size");
 
     // Calculate total device memory needed in blocks
     for (int p = 0; p < fmt.numPlanes(); ++p)

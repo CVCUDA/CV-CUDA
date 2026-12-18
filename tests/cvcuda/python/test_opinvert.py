@@ -189,3 +189,31 @@ def test_op_invert_signed_varshape(dtype, channels):
     for result in (allocated, dst):
         for image, host in zip(result, hosts, strict=True):
             assert_inverted(util.to_cpu_numpy_buffer(image.cuda()), host)
+
+
+@pytest.mark.parametrize("layout", ["NHWC", "HWC", "NCHW", "CHW"])
+@pytest.mark.parametrize("channels", [1, 3, 4])
+@pytest.mark.parametrize("byte_budget", [1024 * 1024, 8 * 1024 * 1024])
+@pytest.mark.parametrize("delta", [-1, 0, 1])
+def test_op_invert_u8_workload_boundaries(layout, channels, byte_budget, delta):
+    """Check packed tails and aliasing around small/medium workload byte sizes."""
+    width = byte_budget // channels + delta
+    shapes = {
+        "NHWC": (1, 1, width, channels),
+        "HWC": (1, width, channels),
+        "NCHW": (1, channels, 1, width),
+        "CHW": (channels, 1, width),
+    }
+    shape = shapes[layout]
+    host = np.arange(np.prod(shape), dtype=np.uint8).reshape(shape)
+    expected = np.subtract(np.uint8(255), host)
+    source = util.to_cvcuda_tensor(host, layout)
+    destination = cvcuda.Tensor(source.shape, source.dtype, source.layout)
+    stream = cvcuda.Stream()
+    assert cvcuda.invert_into(destination, source, stream=stream) is destination
+    stream.sync()
+    np.testing.assert_array_equal(cupy.asarray(destination.cuda()).get(), expected)
+    np.testing.assert_array_equal(cupy.asarray(source.cuda()).get(), host)
+    assert cvcuda.invert_into(source, source, stream=stream) is source
+    stream.sync()
+    np.testing.assert_array_equal(cupy.asarray(source.cuda()).get(), expected)

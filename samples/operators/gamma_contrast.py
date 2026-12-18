@@ -56,7 +56,7 @@ def main() -> None:
     gamma_np = np.array([2.2], dtype=np.float32)
     gamma_tensor = cvcuda.Tensor((1,), dtype=np.float32, layout="N")
     cuda_memcpy_h2d(gamma_np, gamma_tensor.cuda())
-    # docs_tag: end_gamma_contrast_setup
+    # End of the gamma contrast setup sample.
 
     # docs_tag: begin_gamma_contrast
     # Apply gamma contrast: each pixel p is mapped to p^gamma (normalised to [0,1]).
@@ -64,10 +64,10 @@ def main() -> None:
     out_batch: cvcuda.ImageBatchVarShape = cvcuda.gamma_contrast(batch, gamma_tensor)
 
     # Extract the single output image and convert back to an HWC Tensor for writing.
-    out_img: cvcuda.Image = list(out_batch)[0]
+    out_img: cvcuda.Image = next(iter(out_batch))
     output_image: cvcuda.Tensor = cvcuda.as_tensor(out_img.cuda(), "HWC")
     write_image(output_image, args.output)
-    # docs_tag: end_gamma_contrast
+    # End of the gamma contrast sample.
     # docs_tag: end_main
 
 

@@ -33,6 +33,13 @@ try
     int                         tilesX    = benchutils::GetIntParam<int>(state, "tilesX");
     int                         tilesY    = benchutils::GetIntParam<int>(state, "tilesY");
     int                         clip10    = benchutils::GetIntParam<int>(state, "clip10");
+    const auto                  colorMode = benchutils::GetStringParam(state, "colorMode", "LUMA");
+    if (colorMode != "LUMA" && colorMode != "CHANNELS")
+    {
+        state.skip("CLAHE colorMode must be LUMA or CHANNELS");
+        return;
+    }
+    const bool lumaOnly = colorMode == "LUMA";
 
     const bool isPlanar     = layout == "NCHW";
     const bool isFakePlanar = layout == "NCHW_FAKE";
@@ -71,9 +78,9 @@ try
 
         cvcuda::Reformat reformatOp;
         benchutils::warmup_and_exec(state, BENCH_CLAHE_WARMUP_ITERATIONS,
-            [&op, &reformatOp, &src, &interSrc, &interDst, &dst, clipLimit](cudaStream_t s) {
+            [&op, &reformatOp, &src, &interSrc, &interDst, &dst, clipLimit, lumaOnly](cudaStream_t s) {
                 reformatOp(s, src, interSrc);
-                op(s, interSrc, interDst, clipLimit);
+                op(s, interSrc, interDst, clipLimit, lumaOnly);
                 reformatOp(s, interDst, dst);
             });
     }
@@ -88,18 +95,27 @@ try
         benchutils::FillTensor<BT>(src, benchutils::LcgValues<BT>());
 
         benchutils::warmup_and_exec(state, BENCH_CLAHE_WARMUP_ITERATIONS,
-            [&op, &src, &dst, clipLimit](cudaStream_t s) { op(s, src, dst, clipLimit); });
+            [&op, &src, &dst, clipLimit, lumaOnly](cudaStream_t s) { op(s, src, dst, clipLimit, lumaOnly); });
     }
     else
     {
         nvcv::ImageBatchVarShape src(shape.x);
         nvcv::ImageBatchVarShape dst(shape.x);
-        benchutils::FillImageBatch<T>(src, long2{shape.z, shape.y}, long2{0, 0},
-                                      benchutils::LcgValues<T>());
-        benchutils::FillImageBatchLike<T>(dst, src, [](const long4_16a &) { return T{0}; });
+        if (isPlanar && ch > 1)
+        {
+            benchutils::FillPlanarImageBatchLcg<T>(src, long2{shape.z, shape.y}, long2{0, 0});
+            benchutils::FillPlanarImageBatchLike<T>(dst, src);
+        }
+        else
+        {
+            const auto format = ch == 3 ? nvcv::FMT_RGB8 : benchutils::GetFormat<T>();
+            benchutils::FillImageBatch<T>(src, long2{shape.z, shape.y}, long2{0, 0},
+                                          benchutils::LcgValues<T>(), format);
+            benchutils::FillImageBatchLike<T>(dst, src, [](const long4_16a &) { return T{0}; });
+        }
 
         benchutils::warmup_and_exec(state, BENCH_CLAHE_WARMUP_ITERATIONS,
-            [&op, &src, &dst, clipLimit](cudaStream_t s) { op(s, src, dst, clipLimit); });
+            [&op, &src, &dst, clipLimit, lumaOnly](cudaStream_t s) { op(s, src, dst, clipLimit, lumaOnly); });
     }
 
     // clang-format on

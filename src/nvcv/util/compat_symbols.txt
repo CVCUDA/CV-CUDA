@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2022-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -77,3 +77,7 @@ exp@GLIBC_2.2.5
 expf@GLIBC_2.2.5
 pow@GLIBC_2.2.5
 powf@GLIBC_2.2.5
+# glibc 2.27 re-versioned exp2f/logf and 2.29 log; Clang emits calls to these from host code.
+exp2f@GLIBC_2.2.5
+logf@GLIBC_2.2.5
+log@GLIBC_2.2.5

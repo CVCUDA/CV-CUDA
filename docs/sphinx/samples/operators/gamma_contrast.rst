@@ -77,7 +77,7 @@ Gamma Contrast Correction
 .. literalinclude:: ../../../../samples/operators/gamma_contrast.py
    :language: python
    :start-after: docs_tag: begin_gamma_contrast
-   :end-before: docs_tag: end_gamma_contrast
+   :end-before: End of the gamma contrast setup sample.
    :dedent:
 
 Key points:

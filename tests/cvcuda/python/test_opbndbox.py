@@ -24,7 +24,7 @@ import cvcuda_tools as cv_tools
     "inputp, bndboxes",
     [
         (
-            (((3, 224, 224, 4), np.uint8, "NHWC")),
+            ((3, 224, 224, 4), np.uint8, "NHWC"),
             cvcuda.BndBoxesI(
                 boxes=[
                     [
@@ -93,32 +93,32 @@ import cvcuda_tools as cv_tools
     ],
 )
 def test_op_bndbox(inputp, bndboxes):
-    input = cvcuda.Tensor(*inputp)
+    input_data = cvcuda.Tensor(*inputp)
 
-    out = cvcuda.bndbox(input, bndboxes)
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    out = cvcuda.bndbox(input_data, bndboxes)
+    assert out.layout == input_data.layout
+    assert out.shape == input_data.shape
+    assert out.dtype == input_data.dtype
 
-    out = cvcuda.Tensor(input.shape, input.dtype, input.layout)
-    tmp = cvcuda.bndbox_into(out, input, bndboxes)
+    out = cvcuda.Tensor(input_data.shape, input_data.dtype, input_data.layout)
+    tmp = cvcuda.bndbox_into(out, input_data, bndboxes)
     assert tmp is out
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    assert out.layout == input_data.layout
+    assert out.shape == input_data.shape
+    assert out.dtype == input_data.dtype
 
     stream = cvcuda.Stream()
-    out = cvcuda.bndbox(src=input, bboxes=bndboxes, stream=stream)
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    out = cvcuda.bndbox(src=input_data, bboxes=bndboxes, stream=stream)
+    assert out.layout == input_data.layout
+    assert out.shape == input_data.shape
+    assert out.dtype == input_data.dtype
 
-    out = cvcuda.Tensor(input.shape, input.dtype, input.layout)
-    tmp = cvcuda.bndbox_into(dst=out, src=input, bboxes=bndboxes, stream=stream)
+    out = cvcuda.Tensor(input_data.shape, input_data.dtype, input_data.layout)
+    tmp = cvcuda.bndbox_into(dst=out, src=input_data, bboxes=bndboxes, stream=stream)
     assert tmp is out
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    assert out.layout == input_data.layout
+    assert out.shape == input_data.shape
+    assert out.dtype == input_data.dtype
 
 
 def _bndbox_params(dtype, layout, channels):

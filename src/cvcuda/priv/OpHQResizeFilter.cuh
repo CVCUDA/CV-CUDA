@@ -20,6 +20,8 @@
 #include "OpHQResizePolicy.hpp"
 #include "PerDeviceResource.hpp"
 
+#include "OpHQResizeLoad.cuh"
+
 #include <cuda_runtime.h>
 #include <cvcuda/Types.h> // for NVCVInterpolationType, etc.
 #include <nvcv/Exception.hpp>
@@ -152,6 +154,7 @@ struct ResamplingFilter
         return ceilf((numCoeffs - 1) / scale);
     }
 
+    template<bool kPreserveScalarLoads = false>
     __device__ float operator()(float x) const
     {
         if (!(x > -1)) // negative and NaN arguments
@@ -161,8 +164,8 @@ struct ResamplingFilter
         int   x0 = floorf(x);
         int   x1 = x0 + 1;
         float d  = x - x0;
-        float f0 = x0 < 0 ? 0.0f : __ldg(coeffs + x0);
-        float f1 = x1 >= numCoeffs ? 0.0f : __ldg(coeffs + x1);
+        float f0 = x0 < 0 ? 0.0f : detail::LoadScalarLdg<kPreserveScalarLoads>(coeffs + x0);
+        float f1 = x1 >= numCoeffs ? 0.0f : detail::LoadScalarLdg<kPreserveScalarLoads>(coeffs + x1);
         return f0 + d * (f1 - f0);
     }
 };

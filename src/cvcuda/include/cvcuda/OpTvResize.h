@@ -99,7 +99,7 @@ CVCUDA_PUBLIC NVCVStatus cvcudaTvResizeImageBatchGetWorkspaceRequirements(
  * Input:
  *      Data Layout: [HWC, NHWC, CHW, NCHW]
  *      Channels: [1, 2, 3, 4] for HWC/NHWC; any positive C with N*C<=65535 for CHW/NCHW.
- *      1<=N<=65535; unbatched layouts imply N=1. H/W/C must be positive.
+ *      1<=N<=65535; unbatched layouts imply N=1. H/W/C must be positive and <=INT32_MAX.
  *
  *      Data Type      | Allowed
  *      -------------- | -------
@@ -113,15 +113,19 @@ CVCUDA_PUBLIC NVCVStatus cvcudaTvResizeImageBatchGetWorkspaceRequirements(
  *      32bit Float    | Yes
  *      64bit Float    | No
  *
- * Output: same layouts, channels and scalar types as input. Vector element types
+ * Output: same layouts and channels as input. The scalar type may match input or be F32.
+ * Mixed-type output converts source values to F32 during filtering, with no rescaling,
+ * integer rounding or clipping. It follows the floating-point input resize semantics.
+ * Vector element types
  * are not supported. CUDA-accessible positive padded strides are supported with
- * checked 64-bit address arithmetic; negative/overlapping-element strides are invalid.
+ * checked 64-bit address arithmetic, including image/tensor spans above 2 GiB.
+ * Spans and workspace sizes must fit in INT64_MAX; negative/overlapping-element strides are invalid.
  *
  * Input/Output dependency:
  *      Property      | Input == Output
  *      ------------- | ---------------
  *      Data Layout   | Yes
- *      Data Type     | Yes
+ *      Data Type     | No (output may match input or be F32)
  *      Number        | Yes
  *      Channels      | Yes
  *      Width         | No
@@ -129,10 +133,11 @@ CVCUDA_PUBLIC NVCVStatus cvcudaTvResizeImageBatchGetWorkspaceRequirements(
  *
  * NEAREST gathers floor((dst+0.5)*scale), NEAREST_FLOOR gathers floor(dst*scale),
  * with float32 scale=S/D and coordinates, clamped to S-1. Both preserve sampled bits
- * and ignore antialias. LINEAR/CUBIC use half-pixel centers and float32 accumulation.
+ * when scalar types match, and ignore antialias. Mixed-type nearest converts sampled
+ * values to F32. LINEAR/CUBIC use half-pixel centers and float32 accumulation.
  * Plain cubic uses Keys a=-0.75 and clamped taps. Antialias uses per-axis dilation
  * max(1,S/D), clips taps to the image, and normalizes surviving weights; cubic uses
- * a=-0.5 even when enlarging. Singleton axes are supported; identity is bit-exact.
+ * a=-0.5 even when enlarging. Singleton axes are supported; same-type identity is bit-exact.
  * Integers are rounded ties-to-even and saturated, F16 rounds to nearest-even.
  * Interpolation guarantees apply to finite inputs with finite representable results;
  * no nonfinite pixel scan is performed. Unlike external TorchVision casting, U16/S16

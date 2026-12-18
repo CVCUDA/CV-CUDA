@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from unittest.mock import Mock
 import json
 import os
 import subprocess
@@ -401,7 +402,7 @@ def test_probe_does_not_reset_on_smi_error(monkeypatch):
     monkeypatch.setattr(
         cbs,
         "_supported_sm_clocks",
-        lambda: (_ for _ in ()).throw(cbs.NvidiaSmiError("query timeout")),
+        Mock(side_effect=cbs.NvidiaSmiError("query timeout")),
     )
 
     with pytest.raises(cbs.NvidiaSmiError):

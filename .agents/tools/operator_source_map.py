@@ -34,9 +34,12 @@ from types import MappingProxyType
 _REPO = Path(__file__).resolve().parents[2]
 
 
-def all_op_names():
-    """Lowercased operator names derived from the public Op*.h headers."""
-    hdr_dir = _REPO / "src/cvcuda/include/cvcuda"
+def all_op_names(repo=None):
+    """Lowercased operator names derived from the public Op*.h headers.
+
+    ``repo`` overrides the module-global root, so a caller already working against an
+    explicit tree resolves names from that tree rather than silently from this one."""
+    hdr_dir = (repo or _REPO) / "src/cvcuda/include/cvcuda"
     if not hdr_dir.is_dir():
         return set()
     return {h.stem[2:].lower() for h in hdr_dir.glob("Op*.h") if h.stem != "Operator"}
@@ -115,9 +118,11 @@ SHARED_KERNEL_SOURCES = MappingProxyType(
             "OpHQResizeDispatch.hpp",
             "OpHQResizeFilter.cuh",
             "OpHQResizeKernel.cuh",
+            "OpHQResizeLoad.cuh",
             "OpHQResizePlanar.cuh",
         ),
         "stack": ("OpStackKernels.cu", "OpStackKernels.hpp"),
+        "pillowresize": ("PillowResizeParams.cuh", "PillowResizeMode.hpp"),
         "split": ("ChannelCopy.cu", "ChannelCopy.hpp"),
         "merge": ("ChannelCopy.cu", "ChannelCopy.hpp"),
         "averageblur": ("FilterCommon.cuh",),
@@ -141,11 +146,13 @@ _HQRESIZE_KERNEL_FILES = (
     "OpHQResizeDispatch.hpp",
     "OpHQResizeFilter.cuh",
     "OpHQResizeKernel.cuh",
+    "OpHQResizeLoad.cuh",
     "OpHQResizePlanar.cuh",
 )
 
 MULTI_OP_SOURCES = MappingProxyType(
     {
+        "src/cvcuda/priv/PillowResizeParams.cuh": ("pillowresize",),
         "bench/cpp/ops/BenchChannelCopy.hpp": ("split", "merge"),
         "src/cvcuda/priv/ChannelCopy.cu": ("split", "merge"),
         # Bodies that name their operator only obliquely, so no suffix rule reaches them.

@@ -350,6 +350,8 @@ TEST(ImageFormatTests, operator_insertion)
     testOperatorInsertion("NVCV_IMAGE_FORMAT_NV24_BL", NVCV_IMAGE_FORMAT_NV24_BL);
     testOperatorInsertion("NVCV_IMAGE_FORMAT_NV24_ER", NVCV_IMAGE_FORMAT_NV24_ER);
     testOperatorInsertion("NVCV_IMAGE_FORMAT_NV24_ER_BL", NVCV_IMAGE_FORMAT_NV24_ER_BL);
+    testOperatorInsertion("NVCV_IMAGE_FORMAT_LA8", NVCV_IMAGE_FORMAT_LA8);
+    testOperatorInsertion("NVCV_IMAGE_FORMAT_LA8p", NVCV_IMAGE_FORMAT_LA8p);
     testOperatorInsertion("NVCV_IMAGE_FORMAT_RGB8", NVCV_IMAGE_FORMAT_RGB8);
     testOperatorInsertion("NVCV_IMAGE_FORMAT_RGBA8", NVCV_IMAGE_FORMAT_RGBA8);
     testOperatorInsertion("NVCV_IMAGE_FORMAT_BGR8", NVCV_IMAGE_FORMAT_BGR8);

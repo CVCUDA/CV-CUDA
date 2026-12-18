@@ -163,7 +163,7 @@ TEST_P(OpComposite, tensor_correct_output)
     std::vector<std::vector<uint8_t>> backgroundVec(numberOfImages);
     std::vector<std::vector<uint8_t>> fgMaskVec(numberOfImages);
 
-    std::default_random_engine rng;
+    std::default_random_engine rng; // NOSONAR: test data only.
 
     int inVecRowStride     = inWidth * inFormat.planePixelStrideBytes(0);
     int fgMaskVecRowStride = inWidth * nvcv::FMT_U8.planePixelStrideBytes(0);
@@ -263,7 +263,7 @@ TEST_P(OpComposite, varshape_correct_output)
 
     assert(inChannels <= outChannels);
 
-    std::default_random_engine rng;
+    std::default_random_engine rng; // NOSONAR: test data only.
 
     // Create input varshape
 
@@ -1197,7 +1197,7 @@ TEST_P(OpComposite_Negative, varshape_invalid_parameters)
     nvcv::ImageFormat outFormat        = GetParamValue<3>();
     bool              isDiffFormatTest = GetParamValue<4>();
 
-    std::default_random_engine rng;
+    std::default_random_engine rng; // NOSONAR: test data only.
 
     // Create input varshape
 

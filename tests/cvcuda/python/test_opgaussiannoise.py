@@ -59,37 +59,37 @@ import pytest
     ],
 )
 def test_op_gaussiannoise(input_args, per_channel):
-    input = cvcuda.Tensor(*input_args)
+    input_tensor = cvcuda.Tensor(*input_args)
 
-    parameter_shape = (input.shape[0],)
+    parameter_shape = (input_tensor.shape[0],)
     mu = cvcuda.Tensor(parameter_shape, cvcuda.Type.F32, "N")
     sigma = cvcuda.Tensor(parameter_shape, cvcuda.Type.F32, "N")
 
     seed = 12345
-    out = cvcuda.gaussiannoise(input, mu, sigma, per_channel, seed)
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    out = cvcuda.gaussiannoise(input_tensor, mu, sigma, per_channel, seed)
+    assert out.layout == input_tensor.layout
+    assert out.shape == input_tensor.shape
+    assert out.dtype == input_tensor.dtype
 
-    out = cvcuda.Tensor(input.shape, input.dtype, input.layout)
-    tmp = cvcuda.gaussiannoise_into(out, input, mu, sigma, per_channel, seed)
+    out = cvcuda.Tensor(input_tensor.shape, input_tensor.dtype, input_tensor.layout)
+    tmp = cvcuda.gaussiannoise_into(out, input_tensor, mu, sigma, per_channel, seed)
     assert tmp is out
 
     stream = cvcuda.Stream()
     out = cvcuda.gaussiannoise(
-        src=input,
+        src=input_tensor,
         mu=mu,
         sigma=sigma,
         per_channel=per_channel,
         seed=seed,
         stream=stream,
     )
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    assert out.layout == input_tensor.layout
+    assert out.shape == input_tensor.shape
+    assert out.dtype == input_tensor.dtype
 
     tmp = cvcuda.gaussiannoise_into(
-        src=input,
+        src=input_tensor,
         dst=out,
         mu=mu,
         sigma=sigma,
@@ -226,30 +226,30 @@ def test_op_gaussiannoise_varshape(num_images, format, min_size, max_size, per_c
     mu = cvcuda.Tensor(parameter_shape, cvcuda.Type.F32, "N")
     sigma = cvcuda.Tensor(parameter_shape, cvcuda.Type.F32, "N")
 
-    input = cvcuda.ImageBatchVarShape(num_images)
+    input_batch = cvcuda.ImageBatchVarShape(num_images)
     output = cvcuda.ImageBatchVarShape(num_images)
-    for i in range(num_images):
-        w = randint(min_size[0], max_size[0])
-        h = randint(min_size[1], max_size[1])
+    for _ in range(num_images):
+        w = randint(min_size[0], max_size[0])  # NOSONAR(S2245) test data only.
+        h = randint(min_size[1], max_size[1])  # NOSONAR(S2245) test data only.
         img_in = cvcuda.Image([w, h], format)
-        input.pushback(img_in)
+        input_batch.pushback(img_in)
         img_out = cvcuda.Image([w, h], format)
         output.pushback(img_out)
 
     seed = 12345
-    tmp = cvcuda.gaussiannoise(input, mu, sigma, per_channel, seed)
+    tmp = cvcuda.gaussiannoise(input_batch, mu, sigma, per_channel, seed)
     assert tmp.uniqueformat is not None
     assert tmp.uniqueformat == output.uniqueformat
     for res, ref in zip(tmp, output):
         assert res.size == ref.size
         assert res.format == ref.format
 
-    tmp = cvcuda.gaussiannoise_into(output, input, mu, sigma, per_channel, seed)
+    tmp = cvcuda.gaussiannoise_into(output, input_batch, mu, sigma, per_channel, seed)
     assert tmp is output
 
     stream = cvcuda.Stream()
     tmp = cvcuda.gaussiannoise(
-        src=input,
+        src=input_batch,
         mu=mu,
         sigma=sigma,
         per_channel=per_channel,
@@ -263,7 +263,7 @@ def test_op_gaussiannoise_varshape(num_images, format, min_size, max_size, per_c
         assert res.format == ref.format
 
     tmp = cvcuda.gaussiannoise_into(
-        src=input,
+        src=input_batch,
         dst=output,
         mu=mu,
         sigma=sigma,

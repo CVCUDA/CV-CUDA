@@ -51,7 +51,7 @@ def main() -> None:
     # Drop the batch dimension back to HWC so write_image can encode the result.
     output_image: cvcuda.Tensor = converted.reshape(converted.shape[1:], "HWC")
     write_image(output_image, args.output)
-    # docs_tag: end_cvtcolor
+    # End of the cvtcolor sample.
     # docs_tag: end_main
 
 

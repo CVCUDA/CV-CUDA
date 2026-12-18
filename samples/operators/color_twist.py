@@ -65,7 +65,7 @@ def main() -> None:
     # Allocate a (3, 4) F32 tensor on device with layout "HW" and upload the matrix.
     twist_tensor = cvcuda.Tensor((3, 4), cvcuda.Type.F32, "HW")
     cuda_memcpy_h2d(twist_np, twist_tensor.cuda())
-    # docs_tag: end_color_twist_setup
+    # End of the color twist setup sample.
 
     # docs_tag: begin_color_twist
     # color_twist applies the 3×4 affine-per-channel matrix to every pixel.
@@ -75,7 +75,7 @@ def main() -> None:
         twist=twist_tensor,
     )
     write_image(output_image, args.output)
-    # docs_tag: end_color_twist
+    # End of the color twist sample.
     # docs_tag: end_main
 
 

@@ -160,6 +160,28 @@ def operator_doc_at_ref(
     return split_operator_payload(path, raw)
 
 
+def _collect_stored_case_metrics(config_key, case_key, case_payload, rows):
+    if not isinstance(case_payload, dict):
+        return
+    try:
+        _, axes = parse_case_key(case_key)
+    except BaselineError:
+        axes = ()
+    for sku, metric_payload in case_payload.items():
+        if not isinstance(metric_payload, dict):
+            continue
+        for language, field_name in (
+            ("cpp", "gpu_time_us_cpp"),
+            ("python", "gpu_time_us_python"),
+        ):
+            value = metric_payload.get(field_name)
+            if isinstance(value, (int, float)):
+                rows[(config_key, case_key, str(sku), language)] = (
+                    float(value),
+                    axes,
+                )
+
+
 def baseline_metrics(
     doc: OperatorConfigFile,
     config_key_filter: Optional[Set[str]] = None,
@@ -172,25 +194,7 @@ def baseline_metrics(
         if not isinstance(baselines, dict):
             continue
         for case_key, case_payload in baselines.items():
-            if not isinstance(case_payload, dict):
-                continue
-            try:
-                _, axes = parse_case_key(case_key)
-            except BaselineError:
-                axes = ()
-            for sku, metric_payload in case_payload.items():
-                if not isinstance(metric_payload, dict):
-                    continue
-                for language, field_name in (
-                    ("cpp", "gpu_time_us_cpp"),
-                    ("python", "gpu_time_us_python"),
-                ):
-                    value = metric_payload.get(field_name)
-                    if isinstance(value, (int, float)):
-                        rows[(config_key, case_key, str(sku), language)] = (
-                            float(value),
-                            axes,
-                        )
+            _collect_stored_case_metrics(config_key, case_key, case_payload, rows)
     return rows
 
 
@@ -354,71 +358,109 @@ def _first_seed_path(scope: str, paths: Sequence[Path]) -> Path:
     return path.resolve()
 
 
+def _first_seed_validation_options(
+    args, paths, local_first_seed, local_additive_cases=None
+):
+    first_seed = (
+        _first_seed_path(local_first_seed, paths)
+        if local_first_seed is not None
+        else None
+    )
+    if (first_seed is not None or local_additive_cases is not None) and (
+        args.config_dir.resolve() != (_repo_root() / "bench/config").resolve()
+        or args.sku_map is not None
+        or args.config_key is not None
+        or args.allow_regressions
+    ):
+        raise BaselineError(
+            "local preparation requires the canonical full validation policy"
+        )
+    if args.max_regression_pct < 0:
+        raise BaselineError("--max-regression-pct must be >= 0")
+    if args.allow_regressions and not args.reject_regressions_from:
+        raise BaselineError("--allow-regressions requires --reject-regressions-from")
+    missing = [path for path in paths if not path.is_file()]
+    if missing:
+        raise BaselineError(f"operator JSON file(s) not found: {missing}")
+    return first_seed
+
+
+def _validate_selected_baseline_documents(
+    paths,
+    index,
+    first_seed,
+    stems,
+    policies,
+    config_key_filter,
+    local_additive_cases=None,
+):
+    errors: List[str] = []
+    docs_by_path: Dict[Path, OperatorConfigFile] = {}
+    for path in paths:
+        doc = index.docs_by_path.get(path)
+        if doc is None:
+            selected = load_config_index(paths=[path], sku_map_path=index.sku_map_path)
+            doc = selected.docs_by_path[path]
+        docs_by_path[path] = doc
+        prepare = first_seed is not None and path.resolve() == first_seed
+        if prepare and (doc.benchmark != path.stem or not doc.configs):
+            raise BaselineError(
+                "first-seed document must declare its own nonempty operator"
+            )
+        errors.extend(
+            validate_baselines_in_document(
+                doc,
+                index,
+                stems,
+                sku_policies=policies,
+                config_key_filter=config_key_filter,
+                prepare_first_seed=prepare,
+                prepare_config_keys=(local_additive_cases or {}).get(path),
+            )
+        )
+    return errors, docs_by_path
+
+
+def _validate_baseline_config_keys(config_key_filter, index):
+    if config_key_filter is not None:
+        unknown = sorted(config_key_filter - set(index.refs_by_key))
+        if unknown:
+            raise BaselineError(f"unknown config key(s): {unknown}")
+
+
 def main(
-    argv: Optional[Sequence[str]] = None, *, local_first_seed: Optional[str] = None
+    argv: Optional[Sequence[str]] = None,
+    *,
+    local_first_seed: Optional[str] = None,
+    local_additive_cases: Optional[Dict[Path, Set[str]]] = None,
 ) -> int:
     args = _parse_args(argv)
     sku_map_path = args.sku_map or (args.config_dir / "sku_map.json")
     paths = _selected_paths(args)
 
     try:
-        first_seed = (
-            _first_seed_path(local_first_seed, paths)
-            if local_first_seed is not None
-            else None
+        first_seed = _first_seed_validation_options(
+            args, paths, local_first_seed, local_additive_cases
         )
-        if first_seed is not None and (
-            args.config_dir.resolve() != (_repo_root() / "bench/config").resolve()
-            or args.sku_map is not None
-            or args.config_key is not None
-            or args.allow_regressions
-        ):
-            raise BaselineError(
-                "first-seed preparation requires the canonical full validation policy"
-            )
-        if args.max_regression_pct < 0:
-            raise BaselineError("--max-regression-pct must be >= 0")
-        if args.allow_regressions and not args.reject_regressions_from:
-            raise BaselineError(
-                "--allow-regressions requires --reject-regressions-from"
-            )
-        missing = [path for path in paths if not path.is_file()]
-        if missing:
-            raise BaselineError(f"operator JSON file(s) not found: {missing}")
-        index = load_config_index(args.config_dir / "operators")
+        index = load_config_index(
+            args.config_dir / "operators", sku_map_path=sku_map_path
+        )
         sku_map = load_sku_map(sku_map_path, strict=True)
         validate_sku_map_cuda_coverage(sku_map)
         policies = load_sku_policies(sku_map_path, strict=True)
         stems = set(policies)
         config_key_filter = normalize_operator_names(args.config_key)
-        if config_key_filter is not None:
-            unknown = sorted(config_key_filter - set(index.refs_by_key))
-            if unknown:
-                raise BaselineError(f"unknown config key(s): {unknown}")
+        _validate_baseline_config_keys(config_key_filter, index)
 
-        errors: List[str] = []
-        docs_by_path: Dict[Path, OperatorConfigFile] = {}
-        for path in paths:
-            doc = index.docs_by_path.get(path)
-            if doc is None:
-                selected = load_config_index(paths=[path])
-                doc = selected.docs_by_path[path]
-            docs_by_path[path] = doc
-            prepare = first_seed is not None and path.resolve() == first_seed
-            if prepare and (doc.benchmark != path.stem or not doc.configs):
-                raise BaselineError(
-                    "first-seed document must declare its own nonempty operator"
-                )
-            errors.extend(
-                validate_baselines_in_document(
-                    doc,
-                    index,
-                    stems,
-                    sku_policies=policies,
-                    config_key_filter=config_key_filter,
-                    prepare_first_seed=prepare,
-                )
-            )
+        errors, docs_by_path = _validate_selected_baseline_documents(
+            paths,
+            index,
+            first_seed,
+            stems,
+            policies,
+            config_key_filter,
+            local_additive_cases,
+        )
         if not errors and args.reject_regressions_from:
             if args.allow_regressions:
                 verify_git_ref(args.reject_regressions_from)
@@ -455,6 +497,11 @@ def main(
             f"PREPARATION ONLY: {first_seed}; absent baseline cases deferred. "
             "Not baseline completion: reference-SKU measurements and strict validation "
             "are still required. Other selected documents remain strict."
+        )
+    elif local_additive_cases is not None:
+        print(
+            f"PREPARATION ONLY — NOT READY: {scope}; new-key absent cases deferred; "
+            "reference measurements and strict validation still required."
         )
     else:
         print(f"JSON baseline validation passed ({len(paths)} file(s)): {scope}")

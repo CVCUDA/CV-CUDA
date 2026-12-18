@@ -102,8 +102,8 @@ def test_layout_equals_matching_string(label):
     layout = getattr(cvcuda.TensorLayout, label)
     assert layout == label
     assert label == layout
-    assert not (layout != label)
-    assert not (label != layout)
+    assert (layout != label) is False
+    assert (label != layout) is False
 
 
 @t.mark.parametrize("label", ALL_LABELS)
@@ -115,15 +115,15 @@ def test_layout_not_equal_to_other_string(label):
     other = "HWC" if label == "NCHW" else "NCHW"
     assert layout != other
     assert other != layout
-    assert not (layout == other)
-    assert not (other == layout)
+    assert (layout == other) is False
+    assert (other == layout) is False
 
 
 @t.mark.parametrize("other", [123, 3.14, None, ("N", "H", "W", "C"), object()])
 def test_equality_is_total_against_foreign_types(other):
     # Comparing against a non-string, non-layout object must return False (not
     # raise) so TensorLayout is safe to use in heterogeneous containers.
-    assert not (cvcuda.TensorLayout.NHWC == other)
+    assert (cvcuda.TensorLayout.NHWC == other) is False
     assert cvcuda.TensorLayout.NHWC != other
 
 
@@ -132,7 +132,7 @@ def test_equality_against_unrelated_strings(bad):
     # Empty, unknown, and wrong-case strings are all valid TensorLayout inputs
     # (labels are case-sensitive), so they simply compare unequal to NHWC.
     assert cvcuda.TensorLayout.NHWC != bad
-    assert not (cvcuda.TensorLayout.NHWC == bad)
+    assert (cvcuda.TensorLayout.NHWC == bad) is False
 
 
 def test_all_layouts_are_distinct():
@@ -142,7 +142,7 @@ def test_all_layouts_are_distinct():
     assert len(set(layouts)) == len(ALL_LABELS)
     for a, b in itertools.combinations(layouts, 2):
         assert a != b
-        assert not (a == b)
+        assert (a == b) is False
 
 
 def test_none_layout_is_exposed():

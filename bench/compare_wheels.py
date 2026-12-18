@@ -51,6 +51,7 @@ from config.load_config import (
     parse_operator_arg,
     parse_tier_arg,
 )
+from config.workload_axes import resolve_workload
 from _internal.quality import DEFAULT_BENCHMARK_QUALITY, exceeds_limit
 from _internal.warmup import parse_warmup_cap
 
@@ -62,8 +63,15 @@ INTERNAL_FILES = (
     "baselines.py",
     "quality.py",
     "warmup.py",
+    "raw_capture.py",
 )
-CONFIG_FILES = ("bench_params.json", "sku_map.json", "load_config.py", "axis_order.py")
+CONFIG_FILES = (
+    "bench_params.json",
+    "sku_map.json",
+    "load_config.py",
+    "axis_order.py",
+    "workload_axes.py",
+)
 GPU_NOISE_COLUMN = "GPU Noise (%)"
 STATUS_COLUMN = "Status"
 STABLE_FINGERPRINT_COLUMNS = (DEVICE_NAME_COLUMN, POWER_CAP_COLUMN, VBIOS_COLUMN)
@@ -373,7 +381,7 @@ def stage_benchmark_harness(source_dir: Path, destination: Path) -> None:
     manifest_path = source_config / "bench_params.json"
     try:
         manifest = load_bench_manifest(str(manifest_path))
-    except (OSError, ValueError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError) as exc:
         raise WheelComparisonError(
             f"invalid benchmark manifest {manifest_path}: {exc}"
         ) from exc
@@ -501,6 +509,7 @@ def build_runner_command(
         str(args.max_noise_pct),
     ]
     for flag, value in (
+        ("--baseline-sku", getattr(args, "baseline_sku", None)),
         ("--operator", args.operator),
         ("--config-key", args.config_key),
         ("--warmup-cap", args.warmup_cap),
@@ -534,7 +543,58 @@ def _optional_text(value: Any) -> Optional[str]:
     return str(value).strip() or None
 
 
-def load_measurements(path: Path, index: ConfigIndex) -> pd.DataFrame:
+def _load_measurement_row(
+    position, row, index, columns, path, records, errors, sku=None
+):
+    try:
+        config_key = str(row[CONFIG_KEY_COLUMN]).strip()
+        ref = index.require(config_key)
+        benchmark = str(row["Benchmark"]).strip()
+        if benchmark != ref.benchmark:
+            raise BaselineError(
+                f"benchmark {benchmark!r} does not match config operator {ref.benchmark!r}"
+            )
+        if str(row["Language"]).strip() != "python":
+            raise BaselineError(f"expected Language='python', got {row['Language']!r}")
+        resolve_workload(
+            ref.entry, sku, require_sku=True, sku_map_path=ref.sku_map_path
+        )
+        case_key = case_key_from_row(row, ref, sku=sku)
+        _, axes = parse_case_key(case_key)
+        gpu_us, noise_pct = float(row[GPU_TIME_COLUMN]), float(row[GPU_NOISE_COLUMN])
+        if not math.isfinite(gpu_us) or gpu_us <= 0:
+            raise BaselineError(f"GPU time must be finite and positive, got {gpu_us}")
+        if not math.isfinite(noise_pct) or noise_pct < 0:
+            raise BaselineError(
+                f"GPU noise must be finite and nonnegative, got {noise_pct}"
+            )
+        status = _optional_text(row[STATUS_COLUMN])
+        if not status:
+            raise BaselineError("Status must not be empty")
+        fingerprint = tuple(
+            _optional_text(row[column]) if column in columns else None
+            for column in STABLE_FINGERPRINT_COLUMNS
+        )
+        records.append(
+            {
+                "benchmark": benchmark,
+                "config_key": config_key,
+                "case_key": case_key,
+                "axes": format_axes(axes),
+                "gpu_us": gpu_us,
+                "noise_pct": noise_pct,
+                "status": status,
+                "device_name": fingerprint[0],
+                "power_cap": fingerprint[1],
+                "vbios": fingerprint[2],
+                "clock_mhz": _optional_text(row[LOCKED_CLOCK_COLUMN]),
+            }
+        )
+    except Exception as exc:
+        errors.append(f"{path}:{position}: {exc}")
+
+
+def load_measurements(path: Path, index: ConfigIndex, *, sku=None) -> pd.DataFrame:
     try:
         dataframe = pd.read_csv(path)
     except Exception as exc:
@@ -549,55 +609,9 @@ def load_measurements(path: Path, index: ConfigIndex) -> pd.DataFrame:
 
     records, errors = [], []
     for position, (_, row) in enumerate(dataframe.iterrows(), start=2):
-        try:
-            config_key = str(row[CONFIG_KEY_COLUMN]).strip()
-            ref = index.require(config_key)
-            benchmark = str(row["Benchmark"]).strip()
-            if benchmark != ref.benchmark:
-                raise BaselineError(
-                    f"benchmark {benchmark!r} does not match config operator {ref.benchmark!r}"
-                )
-            if str(row["Language"]).strip() != "python":
-                raise BaselineError(
-                    f"expected Language='python', got {row['Language']!r}"
-                )
-            case_key = case_key_from_row(row, ref)
-            _, axes = parse_case_key(case_key)
-            gpu_us, noise_pct = float(row[GPU_TIME_COLUMN]), float(
-                row[GPU_NOISE_COLUMN]
-            )
-            if not math.isfinite(gpu_us) or gpu_us <= 0:
-                raise BaselineError(
-                    f"GPU time must be finite and positive, got {gpu_us}"
-                )
-            if not math.isfinite(noise_pct) or noise_pct < 0:
-                raise BaselineError(
-                    f"GPU noise must be finite and nonnegative, got {noise_pct}"
-                )
-            status = _optional_text(row[STATUS_COLUMN])
-            if not status:
-                raise BaselineError("Status must not be empty")
-            fingerprint = tuple(
-                _optional_text(row[column]) if column in dataframe.columns else None
-                for column in STABLE_FINGERPRINT_COLUMNS
-            )
-            records.append(
-                {
-                    "benchmark": benchmark,
-                    "config_key": config_key,
-                    "case_key": case_key,
-                    "axes": format_axes(axes),
-                    "gpu_us": gpu_us,
-                    "noise_pct": noise_pct,
-                    "status": status,
-                    "device_name": fingerprint[0],
-                    "power_cap": fingerprint[1],
-                    "vbios": fingerprint[2],
-                    "clock_mhz": _optional_text(row[LOCKED_CLOCK_COLUMN]),
-                }
-            )
-        except Exception as exc:
-            errors.append(f"{path}:{position}: {exc}")
+        _load_measurement_row(
+            position, row, index, dataframe.columns, path, records, errors, sku
+        )
     if errors:
         raise WheelComparisonError("invalid benchmark rows:\n  " + "\n  ".join(errors))
 
@@ -643,17 +657,22 @@ def selected_config_keys(index: ConfigIndex, args: argparse.Namespace) -> set[st
     return selected
 
 
-def expected_case_keys(index: ConfigIndex, config_keys: set[str]) -> set[str]:
-    return set(expected_case_operators(index, config_keys))
+def expected_case_keys(
+    index: ConfigIndex, config_keys: set[str], *, sku=None
+) -> set[str]:
+    return set(expected_case_operators(index, config_keys, sku=sku))
 
 
 def expected_case_operators(
-    index: ConfigIndex, config_keys: set[str]
+    index: ConfigIndex, config_keys: set[str], *, sku=None
 ) -> dict[str, str]:
     cases = {}
     for config_key in config_keys:
         ref = index.require(config_key)
-        for case_key in expected_case_keys_for_entry(config_key, ref.entry):
+        entry = resolve_workload(
+            ref.entry, sku, require_sku=True, sku_map_path=ref.sku_map_path
+        )
+        for case_key in expected_case_keys_for_entry(config_key, entry):
             cases[case_key] = ref.benchmark
     return cases
 
@@ -665,8 +684,60 @@ def _metadata(
         return None, ()
     first = frame.iloc[0]
     fingerprint = (first["device_name"], first["power_cap"], first["vbios"])
-    clocks = tuple(sorted(value for value in frame["clock_mhz"].dropna().unique()))
+    clocks = tuple(sorted(frame["clock_mhz"].dropna().unique()))
     return fingerprint, clocks
+
+
+def _classify_measurement_pair(record, base, current, threshold):
+    if base is None:
+        record["comparison_status"] = "only_in_candidate"
+    elif current is None:
+        record["comparison_status"] = "missing_in_candidate"
+    else:
+        fraction = current.gpu_us / base.gpu_us - 1.0
+        record["candidate_delta_pct"] = fraction * 100.0
+        record["candidate_speedup"] = base.gpu_us / current.gpu_us
+        if base.status != "PASS" or current.status != "PASS":
+            record["comparison_status"] = "excluded"
+        elif exceeds_limit(fraction, threshold):
+            record["comparison_status"] = "regression"
+        elif exceeds_limit(-fraction, threshold):
+            record["comparison_status"] = "improvement"
+        else:
+            record["comparison_status"] = "neutral"
+
+
+def _append_comparison_record(
+    case_key, baseline_rows, candidate_rows, expected_case_operators, threshold, records
+):
+    base, current = baseline_rows.get(case_key), candidate_rows.get(case_key)
+    source = base or current
+    if source is None:
+        config_key, axes = parse_case_key(case_key)
+        records.append(
+            {
+                "Benchmark": expected_case_operators[case_key],
+                "config_key": config_key,
+                "case_key": case_key,
+                "axes": format_axes(axes),
+                "comparison_status": "missing_from_both",
+            }
+        )
+        return
+    record = {
+        "Benchmark": source.benchmark,
+        "config_key": source.config_key,
+        "case_key": case_key,
+        "axes": source.axes,
+        "baseline_gpu_us": base.gpu_us if base else None,
+        "candidate_gpu_us": current.gpu_us if current else None,
+        "baseline_noise_pct": base.noise_pct if base else None,
+        "candidate_noise_pct": current.noise_pct if current else None,
+        "baseline_status": base.status if base else None,
+        "candidate_status": current.status if current else None,
+    }
+    _classify_measurement_pair(record, base, current, threshold)
+    records.append(record)
 
 
 def compare_measurements(
@@ -693,49 +764,14 @@ def compare_measurements(
     expected_cases = set(expected_case_operators)
     records = []
     for case_key in sorted(set(baseline_rows) | set(candidate_rows) | expected_cases):
-        base, current = baseline_rows.get(case_key), candidate_rows.get(case_key)
-        source = base or current
-        if source is None:
-            config_key, axes = parse_case_key(case_key)
-            records.append(
-                {
-                    "Benchmark": expected_case_operators[case_key],
-                    "config_key": config_key,
-                    "case_key": case_key,
-                    "axes": format_axes(axes),
-                    "comparison_status": "missing_from_both",
-                }
-            )
-            continue
-        record = {
-            "Benchmark": source.benchmark,
-            "config_key": source.config_key,
-            "case_key": case_key,
-            "axes": source.axes,
-            "baseline_gpu_us": base.gpu_us if base else None,
-            "candidate_gpu_us": current.gpu_us if current else None,
-            "baseline_noise_pct": base.noise_pct if base else None,
-            "candidate_noise_pct": current.noise_pct if current else None,
-            "baseline_status": base.status if base else None,
-            "candidate_status": current.status if current else None,
-        }
-        if base is None:
-            record["comparison_status"] = "only_in_candidate"
-        elif current is None:
-            record["comparison_status"] = "missing_in_candidate"
-        else:
-            fraction = current.gpu_us / base.gpu_us - 1.0
-            record["candidate_delta_pct"] = fraction * 100.0
-            record["candidate_speedup"] = base.gpu_us / current.gpu_us
-            if base.status != "PASS" or current.status != "PASS":
-                record["comparison_status"] = "excluded"
-            elif exceeds_limit(fraction, threshold):
-                record["comparison_status"] = "regression"
-            elif exceeds_limit(-fraction, threshold):
-                record["comparison_status"] = "improvement"
-            else:
-                record["comparison_status"] = "neutral"
-        records.append(record)
+        _append_comparison_record(
+            case_key,
+            baseline_rows,
+            candidate_rows,
+            expected_case_operators,
+            threshold,
+            records,
+        )
 
     baseline_keys, candidate_keys = set(baseline_rows), set(candidate_rows)
     table = pd.DataFrame.from_records(records, columns=COMPARISON_COLUMNS)
@@ -1025,6 +1061,10 @@ Exit status:
         help="Run exact config key(s), comma-separated; bypasses --tier.",
     )
     parser.add_argument(
+        "--baseline-sku",
+        help="Canonical workload SKU; required for entries with per-SKU shapes.",
+    )
+    parser.add_argument(
         "--tier",
         default="basic",
         help="Tiers: basic, advanced, or basic,advanced (default: basic).",
@@ -1119,9 +1159,15 @@ def run(args: argparse.Namespace) -> int:
     try:
         harness_dir = workdir / "harness-bin"
         stage_benchmark_harness(BENCH_DIR, harness_dir)
-        index = load_config_index(harness_dir / "config" / "operators")
+        index = load_config_index(
+            harness_dir / "config" / "operators",
+            sku_map_path=harness_dir / "config" / "sku_map.json",
+        )
+        workload_sku = getattr(args, "baseline_sku", None)
         declared_cases = expected_case_operators(
-            index, selected_config_keys(index, args)
+            index,
+            selected_config_keys(index, args),
+            sku=workload_sku,
         )
 
         wheels = {"baseline": baseline_wheel, "candidate": candidate_wheel}
@@ -1154,7 +1200,7 @@ def run(args: argparse.Namespace) -> int:
                 artifact_dirs[side] / "run.log",
             )
             measurements = (
-                load_measurements(output_csv, index)
+                load_measurements(output_csv, index, sku=workload_sku)
                 if output_csv.is_file()
                 else pd.DataFrame(columns=NORMALIZED_COLUMNS)
             )
@@ -1192,13 +1238,7 @@ def run(args: argparse.Namespace) -> int:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         return run(parse_args(argv))
-    except (
-        WheelComparisonError,
-        BaselineError,
-        ValueError,
-        json.JSONDecodeError,
-        OSError,
-    ) as exc:
+    except (WheelComparisonError, BaselineError, ValueError, OSError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 

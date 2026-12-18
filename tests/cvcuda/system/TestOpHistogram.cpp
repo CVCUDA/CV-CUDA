@@ -99,7 +99,7 @@ TEST_P(OpHistogram, Histogram)
     nvcv::Tensor histogram = nvcv::util::CreateTensor(1, 256, batches, nvcv::ImageFormat(NVCV_IMAGE_FORMAT_S32));
 
     std::vector<uint32_t>         goldHistogram;
-    std::default_random_engine    randEng(0);
+    std::default_random_engine    randEng(0); // NOSONAR: test data only.
     std::uniform_int_distribution rand(0u, 255u);
 
     for (int i = 0; i < batches; ++i) // NOSONAR
@@ -143,7 +143,7 @@ TEST_P(OpHistogram, Histogram_mask)
     nvcv::Tensor histogram = nvcv::util::CreateTensor(1, 256, batches, nvcv::ImageFormat(NVCV_IMAGE_FORMAT_S32));
 
     std::vector<uint32_t>         goldHistogram;
-    std::default_random_engine    randEng(0);
+    std::default_random_engine    randEng(0); // NOSONAR: test data only.
     std::uniform_int_distribution rand(0u, 255u);
     std::uniform_int_distribution randMask(0u, 1u); // any value other than 0 is considered as 1 but want some 0s too
 

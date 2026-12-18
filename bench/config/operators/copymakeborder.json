@@ -5358,43 +5358,43 @@
                 "copymakeborder_fake_planar_rgb_u8_reflect101_1080p_advanced[InOutDataType=uchar3][shape=64x1080x1920][border=REFLECT101][layout=NCHW_FAKE][inputKind=Tensor]": {
                     "A100_PCIE_40GB_250W_1005MHz": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 3358.276321411079,
-                        "gpu_time_us_python": 3362.36821206405,
-                        "gpu_noise_us_cpp": 3.104,
-                        "gpu_noise_us_python": 5.052,
-                        "gpu_bwutil_cpp": 0.7432392993152576,
-                        "gpu_bwutil_python": 0.7423349943544251,
-                        "gpu_gap_stddev_us": 1.6504408558064516
+                        "gpu_time_us_cpp": 2841.5653462276996,
+                        "gpu_time_us_python": 2845.41786096309,
+                        "gpu_noise_us_cpp": 2.759,
+                        "gpu_noise_us_python": 3.596,
+                        "gpu_bwutil_cpp": 0.8783891377541903,
+                        "gpu_bwutil_python": 0.8771999301892552,
+                        "gpu_gap_stddev_us": 0.741670190569122
                     },
                     "H100_PCIe_350W_1005MHz": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 2809.64780800643,
-                        "gpu_time_us_python": 2815.5303893463697,
-                        "gpu_noise_us_cpp": 3.0149999999999997,
-                        "gpu_noise_us_python": 2.9850000000000003,
-                        "gpu_bwutil_cpp": 0.6775687094803269,
-                        "gpu_bwutil_python": 0.6761531111869054,
-                        "gpu_gap_stddev_us": 1.3876367290215579
+                        "gpu_time_us_cpp": 2285.08855126117,
+                        "gpu_time_us_python": 2291.81111850964,
+                        "gpu_noise_us_cpp": 5.561,
+                        "gpu_noise_us_python": 5.448,
+                        "gpu_bwutil_cpp": 0.8331096791079778,
+                        "gpu_bwutil_python": 0.8306663898861062,
+                        "gpu_gap_stddev_us": 1.4805061787069371
                     },
                     "A100_PCIE_40GB_250W_1005MHz_CUDA12": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 3357.9991547266095,
-                        "gpu_time_us_python": 3362.3081309000204,
-                        "gpu_noise_us_cpp": 3.322,
-                        "gpu_noise_us_python": 4.358,
-                        "gpu_bwutil_cpp": 0.7433011955414728,
-                        "gpu_bwutil_python": 0.742348713963527,
-                        "gpu_gap_stddev_us": 0.8813784178411705
+                        "gpu_time_us_cpp": 2841.5683269835,
+                        "gpu_time_us_python": 2845.6703714348496,
+                        "gpu_noise_us_cpp": 3.282,
+                        "gpu_noise_us_python": 3.937,
+                        "gpu_bwutil_cpp": 0.8783882277051289,
+                        "gpu_bwutil_python": 0.8771221252998327,
+                        "gpu_gap_stddev_us": 1.1949935466710155
                     },
                     "H100_PCIe_350W_1005MHz_CUDA12": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 2818.02462834985,
-                        "gpu_time_us_python": 2824.7683618845003,
-                        "gpu_noise_us_cpp": 1.675,
-                        "gpu_noise_us_python": 2.3970000000000002,
-                        "gpu_bwutil_cpp": 0.6755548877252109,
-                        "gpu_bwutil_python": 0.6739420671205385,
-                        "gpu_gap_stddev_us": 0.8481553775708974
+                        "gpu_time_us_cpp": 2284.4901823997,
+                        "gpu_time_us_python": 2290.0849142940997,
+                        "gpu_noise_us_cpp": 4.67,
+                        "gpu_noise_us_python": 4.77,
+                        "gpu_bwutil_cpp": 0.8333278791289332,
+                        "gpu_bwutil_python": 0.8312922739109275,
+                        "gpu_gap_stddev_us": 1.7235006183938568
                     }
                 }
             }

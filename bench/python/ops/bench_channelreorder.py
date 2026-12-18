@@ -68,16 +68,9 @@ def _create_misaligned_batch(shape, img_format, device_id, fill_input):
     return batch, owners
 
 
-def channelreorder(state):
-    """ChannelReorder operator benchmark matching C++ BenchChannelReorder.cpp"""
-
-    N, H, W = parse_shape(state.get_string("shape"))
-    dtype_str = state.get_string("InOutDataType")
-    dtype = get_dtype(dtype_str)
-    input_kind = get_input_kind(state.get_string("inputKind"))
-    layout = state.get_string("layout")
-    order_pattern = state.get_string("orderPattern")
-
+def _channel_reorder_layout_options(
+    state, layout, input_kind, order_pattern, dtype_str
+):
     if layout not in ("NHWC", "NCHW", "NCHW_FAKE"):
         state.skip(
             "ChannelReorder benchmark supports only NHWC, NCHW, and NCHW_FAKE layouts"
@@ -98,6 +91,36 @@ def channelreorder(state):
     ):
         state.skip("rotate_misaligned requires NHWC VarShape RGB8 or RGBA8")
         return None
+    return is_planar, is_fake_planar, misaligned
+
+
+def _channel_reorder_host_order(state, order_pattern, num_channels):
+    if order_pattern in ("rotate", "rotate_misaligned"):
+        host_order = [(config + 1) % num_channels for config in range(num_channels)]
+    elif order_pattern == "zero_fill":
+        host_order = [-1 if config == 1 else config for config in range(num_channels)]
+    else:
+        state.skip(f"Invalid orderPattern: {order_pattern}")
+        return None
+    return host_order
+
+
+def channelreorder(state):
+    """ChannelReorder operator benchmark matching C++ BenchChannelReorder.cpp"""
+
+    N, H, W = parse_shape(state.get_string("shape"))
+    dtype_str = state.get_string("InOutDataType")
+    dtype = get_dtype(dtype_str)
+    input_kind = get_input_kind(state.get_string("inputKind"))
+    layout = state.get_string("layout")
+    order_pattern = state.get_string("orderPattern")
+
+    layout_flags = _channel_reorder_layout_options(
+        state, layout, input_kind, order_pattern, dtype_str
+    )
+    if layout_flags is None:
+        return None
+    is_planar, is_fake_planar, misaligned = layout_flags
 
     device_id = state.get_device()
 
@@ -108,12 +131,8 @@ def channelreorder(state):
     state.add_global_memory_reads(3 * bytes_ if is_fake_planar else bytes_)
     state.add_global_memory_writes(3 * bytes_ if is_fake_planar else bytes_)
 
-    if order_pattern in ("rotate", "rotate_misaligned"):
-        host_order = [(c + 1) % num_channels for c in range(num_channels)]
-    elif order_pattern == "zero_fill":
-        host_order = [-1 if c == 1 else c for c in range(num_channels)]
-    else:
-        state.skip(f"Invalid orderPattern: {order_pattern}")
+    host_order = _channel_reorder_host_order(state, order_pattern, num_channels)
+    if host_order is None:
         return None
 
     get_stream = create_stream_cache()

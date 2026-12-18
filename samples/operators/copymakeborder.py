@@ -52,7 +52,7 @@ def main() -> None:
         border_value=[255, 140, 0],
     )
     write_image(output_image, args.output)
-    # docs_tag: end_copymakeborder
+    # End of the copymakeborder sample.
     # docs_tag: end_main
 
 

@@ -162,6 +162,7 @@ class CvcudaAutofunctionDirective(SphinxDirective):
 _FUNC_TO_GROUP: dict[str, str] = {
     "adaptivethreshold": "ADAPTIVETHRESHOLD",
     "advcvtcolor": "__ADV__CVT__COLOR",
+    "alpha_composite": "__ALPHA__COMPOSITE",
     "averageblur": "AVERAGEBLUR",
     "bilateral_filter": "BILATERAL__FILTER",
     "bndbox": "__BND__BOX",
@@ -179,6 +180,7 @@ _FUNC_TO_GROUP: dict[str, str] = {
     "crop_flip_normalize_reformat": "CROP__FLIP__NORMALIZE__REFORMAT",
     "customcrop": "CUSTOM__CROP",
     "cvtcolor": "CVTCOLOR",
+    "elastic": "__ELASTIC",
     "erase": "ERASE",
     "findhomography": "FIND__HOMOGRAPHY",
     "flip": "FLIP",

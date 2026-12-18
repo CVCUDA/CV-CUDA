@@ -24,6 +24,465 @@ import cvcuda_util as util
 
 RNG = np.random.default_rng(0)
 
+_BT601_CODES = tuple(
+    getattr(cvcuda.ColorConversion, name + "_BT601_LIMITED")
+    for name in (
+        "RGB2YCbCr",
+        "BGR2YCbCr",
+        "YCbCr2RGB",
+        "YCbCr2BGR",
+        "GRAY2YCbCr",
+        "YCbCr2GRAY",
+    )
+)
+
+
+def _bt601_reference(values, direction):
+    source = values.astype(np.float32)
+
+    def fused(weight, component, accumulator):
+        return (
+            np.float64(np.float32(weight)) * component.astype(np.float64)
+            + accumulator.astype(np.float64)
+        ).astype(np.float32)
+
+    def quantize(value):
+        return np.clip(np.rint(value), 0, 255).astype(np.uint8)
+
+    if direction < 2:
+        if direction == 1:
+            source = source[..., ::-1]
+        coefficients = (
+            (0.25678823529, 0.50412941176, 0.09790588235, 16),
+            (-0.14822289945, -0.29099278682, 0.43921568627, 128),
+            (0.43921568627, -0.36778831435, -0.07142737192, 128),
+        )
+        components = []
+        for red, green, blue, bias in coefficients:
+            dot = source[..., 1] * np.float32(green)
+            dot = fused(red, source[..., 0], dot)
+            dot = fused(blue, source[..., 2], dot)
+            components.append(quantize(dot + np.float32(bias)))
+        return np.stack(components, axis=-1)
+    if direction == 4:
+        luma = quantize(
+            fused(219 / 255, source[..., 0], np.full(source.shape[:-1], 16, np.float32))
+        )
+        return np.stack(
+            (luma, np.full_like(luma, 128), np.full_like(luma, 128)), axis=-1
+        )
+    luma = (source[..., 0] - np.float32(16)) * np.float32(255 / 219)
+    if direction == 5:
+        return quantize(luma)[..., None]
+    cb = source[..., 1] - np.float32(128)
+    cr = source[..., 2] - np.float32(128)
+    rgb = np.stack(
+        (
+            quantize(fused(1.5960267848, cr, luma)),
+            quantize(fused(-0.81296764538, cr, fused(-0.39176228842, cb, luma))),
+            quantize(fused(2.0172321417, cb, luma)),
+        ),
+        axis=-1,
+    )
+    return rgb if direction == 2 else rgb[..., ::-1]
+
+
+def test_op_cvtcolor_bt601_enum_compatibility():
+    assert [int(code) for code in _BT601_CODES] == list(range(154, 160))
+
+
+@pytest.mark.parametrize("direction", range(6))
+@pytest.mark.parametrize("layout", ("HWC", "NHWC", "CHW", "NCHW"))
+def test_op_cvtcolor_bt601_tensor(direction, layout):
+    channels = 1 if direction == 4 else 3
+    values = np.random.default_rng(19).integers(0, 256, (17, 19, channels), np.uint8)
+    if channels == 1:
+        values.reshape(-1)[:256] = np.arange(256, dtype=np.uint8)
+    else:
+        values[0, :5] = (
+            (0, 0, 0),
+            (255, 255, 255),
+            (0, 32, 36),
+            (22, 35, 91),
+            (16, 128, 128),
+        )
+        if direction == 5:
+            values[..., 0] = np.arange(17 * 19, dtype=np.uint8).reshape(17, 19)
+    expected = _bt601_reference(values, direction)
+    if layout in ("CHW", "NCHW"):
+        values = values.transpose(2, 0, 1)
+        expected = expected.transpose(2, 0, 1)
+    if layout.startswith("N"):
+        values = np.stack((values, values))
+        expected = np.stack((expected, expected))
+    source = util.to_cvcuda_tensor(values, layout)
+    allocated = cvcuda.cvtcolor(source, _BT601_CODES[direction])
+    assert allocated.layout == source.layout
+    assert allocated.dtype == cvcuda.Type.U8
+    np.testing.assert_array_equal(util.to_cpu_numpy_buffer(allocated.cuda()), expected)
+    destination = cvcuda.Tensor(expected.shape, cvcuda.Type.U8, layout)
+    assert (
+        cvcuda.cvtcolor_into(destination, source, _BT601_CODES[direction])
+        is destination
+    )
+    np.testing.assert_array_equal(
+        util.to_cpu_numpy_buffer(destination.cuda()), expected
+    )
+
+
+def _bt601_image_format(direction, output, planar):
+    rgb = (cvcuda.Format.RGB8, cvcuda.Format.RGB8p)
+    bgr = (cvcuda.Format.BGR8, cvcuda.Format.BGR8p)
+    yuv = (cvcuda.Format.YUV8, cvcuda.Format.YUV8p)
+    gray = (cvcuda.Format.Y8_ER, cvcuda.Format.Y8_ER)
+    formats = (
+        (rgb, yuv),
+        (bgr, yuv),
+        (yuv, rgb),
+        (yuv, bgr),
+        (gray, yuv),
+        (yuv, gray),
+    )
+    return formats[direction][output][planar]
+
+
+def _bt601_download_image(image):
+    width, height = image.size
+    if image.format.planes > 1:
+        return (
+            util.to_cpu_numpy_buffer(image.cuda())
+            .reshape(image.format.channels, height, width)
+            .transpose(1, 2, 0)
+        )
+    return util.to_cpu_numpy_buffer(image.cuda()).reshape(
+        height, width, image.format.channels
+    )
+
+
+@pytest.mark.parametrize("direction", range(6))
+@pytest.mark.parametrize("planar", (False, True))
+def test_op_cvtcolor_bt601_varshape(direction, planar):
+    source = cvcuda.ImageBatchVarShape(3)
+    destination = cvcuda.ImageBatchVarShape(3)
+    expected = []
+    for width, height in ((1, 1), (17, 19), (1, 256)):
+        channels = 1 if direction == 4 else 3
+        values = np.random.default_rng(31).integers(
+            0, 256, (height, width, channels), np.uint8
+        )
+        if channels == 1 and width * height >= 256:
+            values.reshape(-1)[:256] = np.arange(256, dtype=np.uint8)
+        input_format = _bt601_image_format(direction, False, planar)
+        buffers = (
+            [util.to_cuda_buffer(values[..., channel]) for channel in range(3)]
+            if input_format.planes > 1
+            else util.to_cuda_buffer(values)
+        )
+        source.pushback(cvcuda.as_image(buffers, input_format))
+        destination.pushback(
+            cvcuda.Image((width, height), _bt601_image_format(direction, True, planar))
+        )
+        expected.append(_bt601_reference(values, direction))
+    allocated = cvcuda.cvtcolor(source, _BT601_CODES[direction])
+    allocated_planar = planar and direction != 4
+    assert allocated.uniqueformat == _bt601_image_format(
+        direction, True, allocated_planar
+    )
+    assert (
+        cvcuda.cvtcolor_into(destination, source, _BT601_CODES[direction])
+        is destination
+    )
+    for allocated_image, destination_image, gold in zip(
+        allocated, destination, expected
+    ):
+        np.testing.assert_array_equal(_bt601_download_image(allocated_image), gold)
+        np.testing.assert_array_equal(_bt601_download_image(destination_image), gold)
+
+
+@pytest.mark.parametrize("direction", range(6))
+def test_op_cvtcolor_bt601_reject_dtype(direction):
+    channels = 1 if direction == 4 else 3
+    source = cvcuda.Tensor((1, 17, 19, channels), cvcuda.Type.F32, "NHWC")
+    with pytest.raises(RuntimeError):
+        cvcuda.cvtcolor(source, _BT601_CODES[direction])
+
+
+def test_op_cvtcolor_bt601_padded_tensor_and_overlap():
+    import cupy as cp
+
+    values = cp.arange(3 * 17 * 23, dtype=cp.uint8).reshape(3, 17, 23)
+    source_buffer = values[:, :, :19]
+    source = cvcuda.as_tensor(source_buffer, "CHW")
+    expected = _bt601_reference(
+        cp.asnumpy(source_buffer).transpose(1, 2, 0), 0
+    ).transpose(2, 0, 1)
+    output_buffer = cp.full((3, 34, 23), 177, cp.uint8)
+    destination = cvcuda.as_tensor(output_buffer[:, ::2, :19], "CHW")
+    cvcuda.cvtcolor_into(destination, source, _BT601_CODES[0])
+    np.testing.assert_array_equal(cp.asnumpy(output_buffer[:, ::2, :19]), expected)
+    assert bool(cp.all(output_buffer[:, 1::2] == 177))
+    assert bool(cp.all(output_buffer[:, ::2, 19:] == 177))
+    overlap = cvcuda.as_tensor(values[:, :, 1:20], "CHW")
+    with pytest.raises(RuntimeError, match="overlap"):
+        cvcuda.cvtcolor_into(overlap, source, _BT601_CODES[0])
+
+
+@pytest.mark.parametrize("direction", range(6))
+def test_op_cvtcolor_bt601_varshape_overlap(direction):
+    import cupy as cp
+
+    width, height = 19, 17
+    channels = 1 if direction == 4 else 3
+    output_channels = 1 if direction == 5 else 3
+    buffer = cp.zeros((height, width * 3), cp.uint8)
+    source_view = buffer[:, : width * channels].reshape(height, width, channels)
+    output_view = buffer[:, : width * output_channels].reshape(
+        height, width, output_channels
+    )
+    source = cvcuda.ImageBatchVarShape(1)
+    destination = cvcuda.ImageBatchVarShape(1)
+    source.pushback(
+        cvcuda.as_image(source_view, _bt601_image_format(direction, False, False))
+    )
+    destination.pushback(
+        cvcuda.as_image(output_view, _bt601_image_format(direction, True, False))
+    )
+    with pytest.raises(RuntimeError, match="overlap"):
+        cvcuda.cvtcolor_into(destination, source, _BT601_CODES[direction])
+
+
+def test_cvtcolor_alpha_enum_compatibility():
+    for name, expected in {
+        "RGBA2mRGBA": 125,
+        "mRGBA2RGBA": 126,
+        "BGRA2mBGRA": 125,
+        "mBGRA2BGRA": 126,
+        "BGRA2GRAY_TV": 151,
+        "LA2mLA": 152,
+        "mLA2LA": 153,
+    }.items():
+        assert int(getattr(cvcuda.ColorConversion, name)) == expected
+    assert cvcuda.ColorConversion.BGRA2mBGRA == cvcuda.ColorConversion.RGBA2mRGBA
+    assert cvcuda.ColorConversion.mBGRA2BGRA == cvcuda.ColorConversion.mRGBA2RGBA
+
+
+@pytest.mark.parametrize("layout", ["HWC", "NHWC", "CHW", "NCHW"])
+@pytest.mark.parametrize("premultiply", [False, True])
+@pytest.mark.parametrize("channels", [2, 4])
+def test_cvtcolor_alpha_pillow(layout, premultiply, channels):
+    import cupy
+
+    Image = pytest.importorskip("PIL.Image")
+
+    values = (
+        np.arange(256, dtype=np.uint16)
+        if layout == "HWC"
+        else np.array([0, 1, 2, 63, 64, 127, 128, 129, 254, 255], dtype=np.uint16)
+    )
+    color, alpha = np.meshgrid(values, values)
+    host = np.stack((color, 255 - color, (color + 71) % 256, alpha), -1).astype(
+        np.uint8
+    )
+    if channels == 2:
+        host = host[..., [0, 3]]
+    mode = "LA" if channels == 2 else "RGBA"
+    associated_mode = "La" if channels == 2 else "RGBa"
+    input_mode, output_mode = (
+        (mode, associated_mode) if premultiply else (associated_mode, mode)
+    )
+    expected = np.asarray(Image.fromarray(host, input_mode).convert(output_mode))
+    if "N" in layout:
+        host = np.stack((host, host[:, ::-1]), 0)
+        expected = np.stack((expected, expected[:, ::-1]), 0)
+    if layout in ("CHW", "NCHW"):
+        axes = (2, 0, 1) if layout == "CHW" else (0, 3, 1, 2)
+        host, expected = host.transpose(axes), expected.transpose(axes)
+    source = cvcuda.as_tensor(cupy.asarray(np.ascontiguousarray(host)), layout)
+    code = getattr(
+        cvcuda.ColorConversion, f"{mode}2m{mode}" if premultiply else f"m{mode}2{mode}"
+    )
+    stream = cvcuda.Stream()
+    result = cvcuda.cvtcolor(source, code, stream=stream)
+    destination = cvcuda.Tensor(host.shape, np.uint8, layout)
+    assert cvcuda.cvtcolor_into(destination, source, code, stream=stream) is destination
+    stream.sync()
+    for output in (result, destination):
+        np.testing.assert_array_equal(
+            cupy.asnumpy(cupy.asarray(output.cuda())), expected
+        )
+
+
+def _alpha_pillow_modes(channels, premultiply):
+    mode = "LA" if channels == 2 else "RGBA"
+    associated_mode = "La" if channels == 2 else "RGBa"
+    if premultiply:
+        return mode, mode, associated_mode
+    return mode, associated_mode, mode
+
+
+def _alpha_varshape_host(rng, size, channels, input_mode, output_mode, bgra):
+    Image = pytest.importorskip("PIL.Image")
+
+    height, width = size
+    host = rng.integers(0, 256, (height, width, channels), dtype=np.uint8)
+    host[0, 0, -1] = 0
+    reference = np.asarray(Image.fromarray(host, input_mode).convert(output_mode))
+    if bgra:
+        host = host[..., [2, 1, 0, 3]]
+        reference = reference[..., [2, 1, 0, 3]]
+    return host, reference
+
+
+@pytest.mark.parametrize("channels,bgra", [(2, False), (4, False), (4, True)])
+@pytest.mark.parametrize("premultiply", [False, True])
+@pytest.mark.parametrize("planar", [False, True])
+def test_cvtcolor_alpha_varshape_pillow(channels, premultiply, planar, bgra):
+    from channel_copy_test_utils import ImageBuffer, read_image
+
+    rng = np.random.default_rng(17)
+    mode, input_mode, output_mode = _alpha_pillow_modes(channels, premultiply)
+    name = mode
+    if bgra and channels != 2:
+        name = "BGRA"
+    code = getattr(
+        cvcuda.ColorConversion, f"{name}2m{name}" if premultiply else f"m{name}2{name}"
+    )
+    source = cvcuda.ImageBatchVarShape(3)
+    destination = cvcuda.ImageBatchVarShape(3)
+    owners, expected = [], []
+    image_format = None
+    if bgra:
+        image_format = cvcuda.Format.BGRA8p if planar else cvcuda.Format.BGRA8
+    for height, width in [(1, 1), (5, 17), (9, 33)]:
+        host, reference = _alpha_varshape_host(
+            rng, (height, width), channels, input_mode, output_mode, bgra
+        )
+        src = ImageBuffer(host, planar=planar, salt=height, image_format=image_format)
+        dst = ImageBuffer(
+            reference,
+            planar=planar,
+            salt=width,
+            initialize=False,
+            image_format=src.image.format,
+        )
+        owners.append((src, dst))
+        source.pushback(src.image)
+        destination.pushback(dst.image)
+        expected.append(reference)
+    stream = cvcuda.Stream()
+    result = cvcuda.cvtcolor(source, code, stream=stream)
+    assert cvcuda.cvtcolor_into(destination, source, code, stream=stream) is destination
+    stream.sync()
+    for src_image, allocated_image, into_image in zip(source, result, destination):
+        assert allocated_image.format.planes == src_image.format.planes
+        assert allocated_image.format.channels == channels
+        assert (allocated_image.format == src_image.format) == premultiply
+        assert into_image.format == src_image.format
+    for batch in (result, destination):
+        for image, reference in zip(batch, expected):
+            np.testing.assert_array_equal(read_image(image), reference)
+    for (src, dst), reference in zip(owners, expected):
+        src.check()
+        dst.put(reference)
+        dst.check()
+
+
+@pytest.mark.parametrize(
+    "code_name,channels",
+    [("RGBA2mRGBA", 4), ("mRGBA2RGBA", 4), ("LA2mLA", 2), ("mLA2LA", 2)],
+)
+def test_cvtcolor_alpha_rejects_invalid_tensors(code_name, channels):
+    code = getattr(cvcuda.ColorConversion, code_name)
+    source = cvcuda.Tensor((2, 3, channels), np.uint8, "HWC")
+    for destination in [
+        source,
+        cvcuda.Tensor((3, 3, channels), np.uint8, "HWC"),
+        cvcuda.Tensor((2, 3, channels), np.float32, "HWC"),
+        cvcuda.Tensor((2, 3, 3), np.uint8, "HWC"),
+        cvcuda.Tensor((channels, 2, 3), np.uint8, "CHW"),
+    ]:
+        with pytest.raises((RuntimeError, ValueError)):
+            cvcuda.cvtcolor_into(destination, source, code)
+
+
+@pytest.mark.parametrize("layout", ["HWC", "NHWC", "CHW", "NCHW"])
+@pytest.mark.parametrize("premultiply", [False, True])
+@pytest.mark.parametrize("channels", [2, 4])
+def test_cvtcolor_alpha_padded_tensor(layout, premultiply, channels):
+    import cupy
+
+    Image = pytest.importorskip("PIL.Image")
+
+    shape = tuple({"N": 2, "H": 3, "W": 17, "C": channels}[axis] for axis in layout)
+    host = np.random.default_rng(29).integers(0, 256, shape, dtype=np.uint8)
+
+    def padded_view(padding, offset, sentinel):
+        strides = []
+        span = 1
+        for axis, extent in zip(reversed(layout), reversed(shape)):
+            strides.insert(0, span)
+            span *= extent
+            if axis != "C" or layout in ("CHW", "NCHW"):
+                span += padding
+        storage = cupy.full(span + offset + 19, sentinel, dtype=np.uint8)
+        return storage, cupy.ndarray(
+            shape, np.uint8, memptr=storage.data + offset, strides=tuple(strides)
+        )
+
+    source_storage, source_view = padded_view(7, 13, 0xA5)
+    destination_storage, destination_view = padded_view(11, 17, 0x5A)
+    source_view[...] = cupy.asarray(host)
+    before = cupy.asnumpy(source_storage)
+    expected_storage = cupy.asnumpy(destination_storage)
+    mode, input_mode, output_mode = _alpha_pillow_modes(channels, premultiply)
+    axes = tuple(layout.index(axis) for axis in ("NHWC" if "N" in layout else "HWC"))
+    canonical = host.transpose(axes)
+    canonical_batch = canonical if "N" in layout else canonical[np.newaxis]
+    reference = np.stack(
+        [
+            np.asarray(Image.fromarray(image, input_mode).convert(output_mode))
+            for image in canonical_batch
+        ]
+    )
+    if "N" not in layout:
+        reference = reference[0]
+    reference = reference.transpose(tuple(np.argsort(axes)))
+    expected_view = np.ndarray(
+        shape,
+        np.uint8,
+        buffer=expected_storage,
+        offset=17,
+        strides=destination_view.strides,
+    )
+    expected_view[:] = reference
+    source = cvcuda.as_tensor(source_view, layout)
+    destination = cvcuda.as_tensor(destination_view, layout)
+    code = getattr(
+        cvcuda.ColorConversion, f"{mode}2m{mode}" if premultiply else f"m{mode}2{mode}"
+    )
+    assert cvcuda.cvtcolor_into(destination, source, code) is destination
+    np.testing.assert_array_equal(cupy.asnumpy(destination_storage), expected_storage)
+    np.testing.assert_array_equal(cupy.asnumpy(source_storage), before)
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    [np.int8, np.uint16, np.int16, np.int32, np.float16, np.float32, np.float64],
+)
+@pytest.mark.parametrize(
+    "code_name,channels",
+    [("RGBA2mRGBA", 4), ("mRGBA2RGBA", 4), ("LA2mLA", 2), ("mLA2LA", 2)],
+)
+def test_cvtcolor_alpha_rejects_input_dtype(dtype, code_name, channels):
+    source = cvcuda.Tensor((2, 3, channels), dtype, "HWC")
+    destination = cvcuda.Tensor((2, 3, channels), np.uint8, "HWC")
+    code = getattr(cvcuda.ColorConversion, code_name)
+    with pytest.raises((RuntimeError, ValueError)):
+        cvcuda.cvtcolor(source, code)
+    with pytest.raises((RuntimeError, ValueError)):
+        cvcuda.cvtcolor_into(destination, source, code)
+
+
 _LAB_CODES = (
     cvcuda.ColorConversion.BGR2Lab,
     cvcuda.ColorConversion.RGB2Lab,
@@ -237,16 +696,16 @@ def _create_test_image_batch(num_images, img_format, size, max_pixel):
     ],
 )
 def test_op_cvtcolor(input_args, code, output_args):
-    input = cvcuda.Tensor(*input_args)
+    input_tensor = cvcuda.Tensor(*input_args)
     output = cvcuda.Tensor(*output_args)
 
-    out = cvcuda.cvtcolor(input, code)
+    out = cvcuda.cvtcolor(input_tensor, code)
     assert out.shape == output.shape
     assert out.dtype == output.dtype
 
     stream = cvcuda.Stream()
     tmp = cvcuda.cvtcolor_into(
-        src=input,
+        src=input_tensor,
         dst=output,
         code=code,
         stream=stream,

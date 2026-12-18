@@ -88,7 +88,6 @@ def main() -> None:
     )
     # docs_tag: end_normalize
 
-    # docs_tag: begin_normalize_postprocess
     # The normalized output is in roughly [-2, 2].  To produce a viewable image
     # we map that range linearly back to [0, 255] uint8 on the host, then upload
     # the result to a new GPU tensor so write_image can save it.
@@ -104,7 +103,6 @@ def main() -> None:
 
     upload_tensor(np.ascontiguousarray(vis_host), input_image)
     write_image(input_image, args.output)
-    # docs_tag: end_normalize_postprocess
     # docs_tag: end_main
 
 

@@ -78,7 +78,7 @@ Color Space Conversion
 .. literalinclude:: ../../../../samples/operators/cvtcolor.py
    :language: python
    :start-after: docs_tag: begin_cvtcolor
-   :end-before: docs_tag: end_cvtcolor
+   :end-before: End of the cvtcolor sample.
    :dedent:
 
 Key points:

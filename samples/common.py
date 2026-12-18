@@ -41,6 +41,9 @@ import numpy as np
 from nvidia import nvimgcodec
 
 
+HOST_ARRAY_MUST_BE_CONTIGUOUS_TEXT = "Host array must be contiguous"
+
+
 def get_cache_dir() -> Path:
     """
     Get the cache directory for storing models, outputs, and temporary files.
@@ -111,7 +114,7 @@ def cuda_memcpy_h2d(
         device_array: Device array to copy to, __cuda_array_interface__ or object with interface.
     """
     if not host_array.flags.c_contiguous:
-        raise ValueError("Host array must be contiguous")
+        raise ValueError(HOST_ARRAY_MUST_BE_CONTIGUOUS_TEXT)
 
     device_ptr = _get_device_ptr(device_array)
     _cuda_memcpy(
@@ -134,7 +137,7 @@ def cuda_memcpy_d2h(
         host_array: Host array to copy to.
     """
     if not host_array.flags.c_contiguous:
-        raise ValueError("Host array must be contiguous")
+        raise ValueError(HOST_ARRAY_MUST_BE_CONTIGUOUS_TEXT)
 
     device_ptr = _get_device_ptr(device_array)
     _cuda_memcpy(
@@ -248,7 +251,7 @@ def upload_tensor(host_array: np.ndarray, tensor: cvcuda.Tensor) -> None:
         tensor: CVCUDA tensor (any layout with a single padded stride level).
     """
     if not host_array.flags.c_contiguous:
-        raise ValueError("Host array must be contiguous")
+        raise ValueError(HOST_ARRAY_MUST_BE_CONTIGUOUS_TEXT)
 
     # The copy is a raw byte memcpy, so element sizes must agree; a mismatch
     # would silently shear the data.  We deliberately do NOT compare full
@@ -811,8 +814,6 @@ class TRT:
                 else:
                     dtype = cvcuda.Type.F32
 
-                # contiguous_tensor = cvcuda.Tensor((np.prod(shape),), dtype=dtype)
-                # self._output_tensors.append(contiguous_tensor.reshape(tuple(shape)))
                 self._output_tensors.append(cvcuda.Tensor(tuple(shape), dtype))
             else:
                 self._input_names.append(tensor_name)
@@ -875,27 +876,3 @@ def parse_image_args(
         help="Height of the output image.",
     )
     return parser.parse_args()
-
-
-def debug_helper(
-    tag: str,
-    tensor: cvcuda.Tensor | np.ndarray,
-) -> None:
-    """
-    Prints a bunch of useful info about a tensor.
-
-    Args:
-        tag: Tag to print.
-        tensor: CVCUDA tensor to debug.
-    """
-    is_cvcuda = isinstance(tensor, cvcuda.Tensor)
-    print(f"{tag} - {'CVCUDA' if is_cvcuda else 'NumPy'}")
-    print(f"\tshape: {tensor.shape}")
-    print(f"\tdtype: {tensor.dtype}")
-    print(f"\tndim: {tensor.ndim}")
-    if is_cvcuda:
-        print(f"\tlayout: {tensor.layout}")
-        cuda = tensor.cuda().__cuda_array_interface__
-        print(f"\tstrides: {cuda['strides']}")
-    else:
-        print(f"\tstrides: {tensor.strides}")

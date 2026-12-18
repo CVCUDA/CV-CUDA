@@ -61,11 +61,70 @@ def _ramp(height, width, channels, sample, dtype):
     return values.astype(dtype).reshape(height, width, channels)
 
 
+def _tvresize_tensor_buffers(shape, output_shape, dtype_info, layout_info, dst_dtype):
+    count, height, width = shape
+    out_h, out_w = output_shape
+    _, dtype, channels = dtype_info
+    _, planar, fake = layout_info
+    inter_src = inter_dst = None
+    actual_layout = "NCHW" if planar else "NHWC"
+    src_shape = (
+        (count, channels, height, width) if planar else (count, height, width, channels)
+    )
+    dst_shape = (
+        (count, channels, out_h, out_w) if planar else (count, out_h, out_w, channels)
+    )
+    src = cvcuda.Tensor(src_shape, dtype, actual_layout)
+    dst = cvcuda.Tensor(dst_shape, dst_dtype, actual_layout)
+    view = cp.asarray(src.cuda())
+    for sample_index in range(count):
+        values = _ramp(height, width, channels, sample_index, view.dtype)
+        view[sample_index] = values.transpose(2, 0, 1) if planar else values
+    if fake:
+        inter_src = cvcuda.Tensor((count, height, width, channels), dtype, "NHWC")
+        inter_dst = cvcuda.Tensor((count, out_h, out_w, channels), dst_dtype, "NHWC")
+    return src, dst, inter_src, inter_dst
+
+
+def _tvresize_buffers(
+    state, src_sizes, dst_sizes, shape, output_shape, dtype_info, layout_info, dst_dtype
+):
+    count, _, _ = shape
+    _, _ = output_shape
+    dtype_str, _, channels = dtype_info
+    kind, _, _ = layout_info
+    inter_src = inter_dst = None
+    with cp.cuda.Device(state.get_device()):
+        if kind == "VarShape":
+            src = cvcuda.ImageBatchVarShape(count)
+            dst = cvcuda.ImageBatchVarShape(count)
+            fmt = get_format_from_dtype(dtype_str, channels)
+            for sample_index, ((hit, image_width), (dh, dw)) in enumerate(
+                zip(src_sizes, dst_sizes)
+            ):
+                image = cvcuda.Image((image_width, hit), fmt)
+                view = cp.asarray(image.cuda())
+                view[...] = _ramp(
+                    hit, image_width, channels, sample_index, view.dtype
+                ).reshape(view.shape)
+                src.pushback(image)
+                dst.pushback(cvcuda.Image((dw, dh), fmt))
+        else:
+            src, dst, inter_src, inter_dst = _tvresize_tensor_buffers(
+                shape, output_shape, dtype_info, layout_info, dst_dtype
+            )
+        # Inputs must be ready before nvbench measures its own stream.
+        cp.cuda.get_current_stream().synchronize()
+    return src, dst, inter_src, inter_dst
+
+
 def tvresize(state):
     count, height, width = parse_shape(state.get_string("shape"))
     out_h, out_w = parse_shape(state.get_string("outputShape"))
     dtype_str = state.get_string("InOutDataType")
     dtype = get_dtype(dtype_str)
+    out_type = state.get_string_or_default("outDataType", "same")
+    dst_dtype = dtype if out_type == "same" else get_dtype("float32")
     channels = int(state.get_int64("numChannels"))
     layout = state.get_string("layout")
     kind = state.get_string("inputKind")
@@ -84,6 +143,8 @@ def tvresize(state):
         )
         or (kind == "Tensor" and batch_case != "uniform")
         or (fake and channels > 4)
+        or out_type not in ("same", "float32")
+        or (kind == "VarShape" and out_type != "same")
     ):
         state.skip("Unsupported TvResize benchmark axis combination")
         return None
@@ -92,49 +153,21 @@ def tvresize(state):
     dst_sizes = _sizes(count, out_h, out_w, batch_case, output=True)
     lane_bytes = get_dtype_size(dtype)
     src_bytes = sum(h * w for h, w in src_sizes) * channels * lane_bytes
-    dst_bytes = sum(h * w for h, w in dst_sizes) * channels * lane_bytes
+    dst_bytes = sum(h * w for h, w in dst_sizes) * channels * get_dtype_size(dst_dtype)
     state.add_global_memory_reads(2 * src_bytes + dst_bytes if fake else src_bytes)
     state.add_global_memory_writes(src_bytes + 2 * dst_bytes if fake else dst_bytes)
     get_stream = create_stream_cache()
 
-    with cp.cuda.Device(state.get_device()):
-        if kind == "VarShape":
-            src = cvcuda.ImageBatchVarShape(count)
-            dst = cvcuda.ImageBatchVarShape(count)
-            fmt = get_format_from_dtype(dtype_str, channels)
-            for n, ((h, w), (dh, dw)) in enumerate(zip(src_sizes, dst_sizes)):
-                image = cvcuda.Image((w, h), fmt)
-                view = cp.asarray(image.cuda())
-                view[...] = _ramp(h, w, channels, n, view.dtype).reshape(view.shape)
-                src.pushback(image)
-                dst.pushback(cvcuda.Image((dw, dh), fmt))
-        else:
-            actual_layout = "NCHW" if planar else "NHWC"
-            src_shape = (
-                (count, channels, height, width)
-                if planar
-                else (count, height, width, channels)
-            )
-            dst_shape = (
-                (count, channels, out_h, out_w)
-                if planar
-                else (count, out_h, out_w, channels)
-            )
-            src = cvcuda.Tensor(src_shape, dtype, actual_layout)
-            dst = cvcuda.Tensor(dst_shape, dtype, actual_layout)
-            view = cp.asarray(src.cuda())
-            for n in range(count):
-                values = _ramp(height, width, channels, n, view.dtype)
-                view[n] = values.transpose(2, 0, 1) if planar else values
-            if fake:
-                inter_src = cvcuda.Tensor(
-                    (count, height, width, channels), dtype, "NHWC"
-                )
-                inter_dst = cvcuda.Tensor(
-                    (count, out_h, out_w, channels), dtype, "NHWC"
-                )
-        # Inputs must be ready before nvbench measures its own stream.
-        cp.cuda.get_current_stream().synchronize()
+    src, dst, inter_src, inter_dst = _tvresize_buffers(
+        state,
+        src_sizes,
+        dst_sizes,
+        (count, height, width),
+        (out_h, out_w),
+        (dtype_str, dtype, channels),
+        (kind, planar, fake),
+        dst_dtype,
+    )
 
     if fake:
 

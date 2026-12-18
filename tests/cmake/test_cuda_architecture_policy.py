@@ -90,12 +90,13 @@ class CUDAArchitecturePolicyTests(unittest.TestCase):
         )
         if expect_success:
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            return dict(
+            policy_pairs = (
                 line.split("=", maxsplit=1)
                 for line in (self.build_dir / "policy-result.txt")
                 .read_text(encoding="utf-8")
                 .splitlines()
             )
+            return dict(policy_pairs)
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         return result
 
@@ -364,12 +365,13 @@ class CUDAArchitecturePolicyTests(unittest.TestCase):
                     )
                     return result
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                return dict(
+                helper_pairs = (
                     line.split("=", maxsplit=1)
                     for line in (Path(build_dir) / "helper-result.txt")
                     .read_text(encoding="utf-8")
                     .splitlines()
                 )
+                return dict(helper_pairs)
 
         result = configure_helper("ON", "ON")
         self.assertEqual(result["count"], "2")

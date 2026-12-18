@@ -42,6 +42,34 @@ from python_bench_utils import (  # noqa: E402
 )
 
 
+def _resize_crop_output_options(
+    state, layout, input_kind, shape, dtype_str, out_data_type
+):
+    _, height, width = shape
+    is_fake_planar = layout == "NCHW_FAKE"
+    if out_data_type != "same" and get_dtype(dtype_str) != cvcuda.Type.U8:
+        state.skip("outDataType conversion requires a uint8 source dtype")
+        return None
+    out_dtype_str = dtype_str if out_data_type == "same" else out_data_type
+
+    if layout not in ("NHWC", "NCHW", "NCHW_FAKE"):
+        state.skip(
+            "ResizeCropConvertReformat benchmark supports only NHWC, NCHW, and NCHW_FAKE layouts"
+        )
+        return None
+
+    if is_fake_planar and input_kind == "VarShape":
+        state.skip(
+            "Fake-planar (NCHW_FAKE) ResizeCropConvertReformat benchmark is tensor-only"
+        )
+        return None
+
+    if height <= 1 or width <= 1:
+        state.skip("Height and width must be > 1 for resize/crop operations")
+        return None
+    return out_dtype_str
+
+
 def resizecropconvertreformat(state):
     """ResizeCropConvertReformat fused operator benchmark matching C++ BenchResizeCropConvertReformat.cpp"""
 
@@ -60,25 +88,10 @@ def resizecropconvertreformat(state):
 
     # The operator converts on output only (u8 input to u8/f32/f16); "same" keeps the
     # historical in==out behavior of the shared InOutDataType axis.
-    if out_data_type != "same" and get_dtype(dtype_str) != cvcuda.Type.U8:
-        state.skip("outDataType conversion requires a uint8 source dtype")
-        return None
-    out_dtype_str = dtype_str if out_data_type == "same" else out_data_type
-
-    if layout not in ("NHWC", "NCHW", "NCHW_FAKE"):
-        state.skip(
-            "ResizeCropConvertReformat benchmark supports only NHWC, NCHW, and NCHW_FAKE layouts"
-        )
-        return None
-
-    if is_fake_planar and input_kind == "VarShape":
-        state.skip(
-            "Fake-planar (NCHW_FAKE) ResizeCropConvertReformat benchmark is tensor-only"
-        )
-        return None
-
-    if H <= 1 or W <= 1:
-        state.skip("Height and width must be > 1 for resize/crop operations")
+    out_dtype_str = _resize_crop_output_options(
+        state, layout, input_kind, shape, dtype_str, out_data_type
+    )
+    if out_dtype_str is None:
         return None
 
     resize_h, resize_w = H // 2, W // 2

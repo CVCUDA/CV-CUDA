@@ -137,13 +137,10 @@ say so in the commit body and capture local evidence (sanitizer output,
 The fix commit goes on top of the test commit on the same branch / same PR.
 
 - **Validate user input at the C API boundary**, not inside a CUDA kernel.
-  The codebase has two distinct validation idioms; use whichever matches
-  the layer you are editing:
-  - **C API / operator layer** (`src/cvcuda/Op*.cpp`,
-    `src/cvcuda/priv/Op*.cpp`): `throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT, "...")`.
-    Exceptions are caught and translated to status codes by `ProtectCall`.
-  - **Legacy CUDA kernel layer** (`src/cvcuda/priv/legacy/*.cu`):
-    `LOG_ERROR("...")` followed by `return ErrorCode::INVALID_PARAMETER`.
+  There is one validation idiom, across every layer (`src/cvcuda/Op*.cpp`,
+  `src/cvcuda/priv/Op*.cpp`, `src/cvcuda/priv/Op*.cu`):
+  `throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT, "...")`.
+  Exceptions are caught and translated to status codes by `ProtectCall`.
   Do **not** use `NVCV_ASSERT` for input validation — `NVCV_ASSERT` aborts
   the process and bypasses `ProtectCall` exception safety. Asserts are for
   internal invariants only.

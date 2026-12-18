@@ -62,7 +62,7 @@ inline bool IsPlanar(DataFormatCode format)
 }
 
 // Rejects every (kind, bpc) pair without a DataTypeCode (32/64-bit unsigned, 64-bit signed,
-// 8-bit float, complex, unspecified); callers classify before checking their own dtype list,
+// 8-bit float, complex, bfloat16, unspecified); callers classify before checking their own dtype list,
 // so these rejections take precedence.
 inline DataTypeCode ClassifyDataType(int32_t bpc, nvcv::DataKind kind)
 {
@@ -94,6 +94,7 @@ inline DataTypeCode ClassifyDataType(int32_t bpc, nvcv::DataKind kind)
         throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT, "Invalid bpc(%d) for unsigned cuda op type ", bpc);
 
     case nvcv::DataKind::COMPLEX:
+    case nvcv::DataKind::BFLOAT:
     case nvcv::DataKind::UNSPECIFIED:
         break;
     }

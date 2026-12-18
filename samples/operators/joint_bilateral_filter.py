@@ -50,7 +50,7 @@ def main() -> None:
     guidance_3ch: cvcuda.Tensor = cvcuda.cvtcolor(
         guidance_image, cvcuda.ColorConversion.GRAY2RGB
     )
-    # docs_tag: end_joint_bilateral_filter_setup
+    # End of the joint bilateral filter setup sample.
 
     # docs_tag: begin_joint_bilateral_filter
     # diameter=9  – neighbourhood pixel diameter (must be odd and positive)
@@ -69,7 +69,7 @@ def main() -> None:
         filtered_nhwc.shape[1:], "HWC"
     )
     write_image(filtered_image, args.output)
-    # docs_tag: end_joint_bilateral_filter
+    # End of the joint bilateral filter sample.
     # docs_tag: end_main
 
 

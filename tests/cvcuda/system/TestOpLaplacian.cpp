@@ -63,7 +63,8 @@ static int ScaledSize(int size, double scale)
     return std::max(1, static_cast<int>(size * scale));
 }
 
-static void FillFiniteScalarFloatBytes(std::vector<uint8_t> &bytes, std::default_random_engine &rng)
+static void FillFiniteScalarFloatBytes(std::vector<uint8_t>       &bytes,
+                                       std::default_random_engine &rng) // NOSONAR: test data only.
 {
     std::uniform_real_distribution<float> values(-1.f, 1.f);
     for (size_t offset = 0; offset + sizeof(float) <= bytes.size(); offset += sizeof(float))
@@ -254,7 +255,7 @@ static void CheckTensorGoldCase(const GoldParams &params)
 
     std::vector<uint8_t> inVec(inBufSize);
 
-    std::default_random_engine    randEng(0);
+    std::default_random_engine    randEng(0); // NOSONAR: test data only.
     std::uniform_int_distribution rand(0u, 255u);
 
     if (test::IsF16Format(format))
@@ -297,7 +298,7 @@ static void CheckVarShapeGoldCase(const GoldParams &params)
     const auto &[width, height, batches, imageFormat, ksize, scale, borderMode] = params;
     nvcv::ImageFormat             format{imageFormat};
     // Create input varshape
-    std::default_random_engine    rng;
+    std::default_random_engine    rng; // NOSONAR: test data only.
     std::uniform_int_distribution udistWidth(ScaledSize(width, 0.8), ScaledSize(width, 1.1));
     std::uniform_int_distribution udistHeight(ScaledSize(height, 0.8), ScaledSize(height, 1.1));
 
@@ -760,7 +761,7 @@ struct AlignmentCase
 
 void FillAlignmentBytes(std::vector<uint8_t> &host, int seed, AlignmentValues kind)
 {
-    std::default_random_engine rng(seed);
+    std::default_random_engine rng(seed); // NOSONAR: test data only.
     if (kind == AlignmentValues::Half)
     {
         test::FillRandomHalfBytes(host, rng, 0.f, 1.f);

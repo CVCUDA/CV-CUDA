@@ -21,8 +21,13 @@ evidence to ``validate_summary`` when they need numerical validation.
 
 from __future__ import annotations
 
+import base64
+import binascii
+import hashlib
 import json
+import lzma
 import re
+import zlib
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Mapping, Sequence
@@ -64,6 +69,9 @@ START_TOKEN = "cvcuda-optimize-summary:v3"
 END_MARKER = "<!-- /cvcuda-optimize-summary:v3 -->"
 MAX_DESCRIPTION_BYTES = 2_000_000
 MAX_BLOCK_BYTES = 400_000
+MAX_METADATA_BYTES = 300_000
+MAX_EVIDENCE_BYTES = 16_000_000
+MAX_LZMA_MEMORY_BYTES = 64 * 1024 * 1024
 MAX_OPERATORS = 64
 NA_STATS = "n/a — no matched equivalent configurations"
 AMBIGUOUS_STATS = "n/a — ambiguous layout signatures"
@@ -473,6 +481,21 @@ def generate_summary(
     metadata_json = json.dumps(
         metadata_payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True
     )
+    if len(metadata_json.encode("utf-8")) > MAX_METADATA_BYTES:
+        for encoding in ("zlib-base64", "xz-base64"):
+            metadata_payload["evidence"] = _encode_evidence(
+                metadata.evidence, encoding=encoding
+            )
+            metadata_json = json.dumps(
+                metadata_payload,
+                ensure_ascii=False,
+                separators=(",", ":"),
+                sort_keys=True,
+            )
+            if len(metadata_json.encode("utf-8")) <= MAX_METADATA_BYTES:
+                break
+    if len(metadata_json.encode("utf-8")) > MAX_METADATA_BYTES:
+        raise SummaryError("metadata exceeds the parser size limit")
     status = (
         "Final reference-hardware evidence"
         if metadata.state == "final"
@@ -674,7 +697,7 @@ def _live_marker_lines(lines: Sequence[str]) -> list[int]:
 
 
 def _parse_metadata(blob: str) -> SummaryMetadata:
-    if len(blob.encode("utf-8")) > 300_000:
+    if len(blob.encode("utf-8")) > MAX_METADATA_BYTES:
         raise SummaryError("metadata exceeds the parser size limit")
     try:
         data = json.loads(blob, object_pairs_hook=_unique_json_object)
@@ -701,10 +724,80 @@ def _parse_metadata(blob: str) -> SummaryMetadata:
         candidate_commit=data["candidate_commit"],
         impact_metric=data.get("impact_metric", "cpp_time"),
         baseline_retention=data.get("baseline_retention"),
-        evidence=data["evidence"],
+        evidence=_decode_evidence(data["evidence"]),
     )
     _validate_metadata(metadata)
     return metadata
+
+
+def _encode_evidence(
+    evidence: Mapping[str, Any], *, encoding: str = "zlib-base64"
+) -> dict[str, Any]:
+    raw = json.dumps(
+        evidence, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+    ).encode("utf-8")
+    if len(raw) > MAX_EVIDENCE_BYTES:
+        raise SummaryError("expanded evidence exceeds the parser size limit")
+    compressed = (
+        zlib.compress(raw)
+        if encoding == "zlib-base64"
+        else lzma.compress(raw, format=lzma.FORMAT_XZ, preset=6)
+    )
+    return {
+        "encoding": encoding,
+        "uncompressed_bytes": len(raw),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "data": base64.b64encode(compressed).decode("ascii"),
+    }
+
+
+def _decode_evidence(value: Any) -> Any:
+    if not isinstance(value, dict) or "encoding" not in value:
+        return value
+    if set(value) != {"encoding", "uncompressed_bytes", "sha256", "data"} or value[
+        "encoding"
+    ] not in ("zlib-base64", "xz-base64"):
+        raise SummaryError("compressed evidence has an invalid envelope")
+    size = value["uncompressed_bytes"]
+    if (
+        not isinstance(size, int)
+        or isinstance(size, bool)
+        or not 0 < size <= MAX_EVIDENCE_BYTES
+    ):
+        raise SummaryError("expanded evidence exceeds the parser size limit")
+    if (
+        not isinstance(value["data"], str)
+        or not isinstance(value["sha256"], str)
+        or not re.fullmatch(r"[0-9a-f]{64}", value["sha256"])
+    ):
+        raise SummaryError("compressed evidence has invalid data or checksum")
+    try:
+        compressed = base64.b64decode(value["data"], validate=True)
+        decoder = (
+            zlib.decompressobj()
+            if value["encoding"] == "zlib-base64"
+            else lzma.LZMADecompressor(
+                format=lzma.FORMAT_XZ, memlimit=MAX_LZMA_MEMORY_BYTES
+            )
+        )
+        raw = decoder.decompress(compressed, size + 1)
+    except (binascii.Error, ValueError, zlib.error, lzma.LZMAError) as exc:
+        raise SummaryError("compressed evidence cannot be decoded") from exc
+    if (
+        len(raw) != size
+        or not decoder.eof
+        or decoder.unused_data
+        or getattr(decoder, "unconsumed_tail", b"")
+    ):
+        raise SummaryError(
+            "compressed evidence length or stream termination is invalid"
+        )
+    if hashlib.sha256(raw).hexdigest() != value["sha256"]:
+        raise SummaryError("compressed evidence checksum does not match")
+    try:
+        return json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_json_object)
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+        raise SummaryError("expanded evidence is not valid JSON") from exc
 
 
 def _unique_json_object(pairs: Sequence[tuple[str, Any]]) -> dict[str, Any]:

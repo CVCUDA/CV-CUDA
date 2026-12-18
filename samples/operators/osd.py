@@ -119,7 +119,7 @@ def main() -> None:
             ]
         ]
     )
-    # docs_tag: end_osd_setup
+    # End of the osd setup sample.
 
     # docs_tag: begin_osd
     # Run the OSD operator; it composites every element onto the image in-place
@@ -129,7 +129,7 @@ def main() -> None:
     # Squeeze the batch dimension back to HWC so write_image accepts it.
     output_image: cvcuda.Tensor = output_nhwc.reshape((h, w, c), "HWC")
     write_image(output_image, args.output)
-    # docs_tag: end_osd
+    # End of the osd sample.
     # docs_tag: end_main
 
 

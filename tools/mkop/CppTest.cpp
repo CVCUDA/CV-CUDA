@@ -79,7 +79,7 @@ TEST_P(Op__OPNAME__, __OPNAME___sanity)
 
     std::vector<uint8_t> goldVec(outBufSize);
 
-    std::default_random_engine    randEng(0);
+    std::default_random_engine    randEng(0); // NOSONAR: test template data, not security-sensitive.
     std::uniform_int_distribution rand(0u, 255u);
 
     // TODO populate gold vector with expected results

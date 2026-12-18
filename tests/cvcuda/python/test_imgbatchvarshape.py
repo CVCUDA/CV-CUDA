@@ -25,12 +25,14 @@ import cupy
 
 
 def test_imgbatchvarshape_are_cached():
+    rng = np.random.default_rng(0)
+
     created_ids = set()
 
     # Create first VarShape
     pt_imgs = []
     for n in range(2):
-        pt_img = cupy.asarray(np.random.rand(1 + n, 2 + n).astype(np.float32))
+        pt_img = cupy.asarray(rng.random((1 + n, 2 + n)).astype(np.float32))
         pt_imgs.append(pt_img)
 
     batch = cvcuda.as_images(pt_imgs)
@@ -44,7 +46,7 @@ def test_imgbatchvarshape_are_cached():
     for i in range(50):
         pt_imgs = []
         for _ in range(2):
-            pt_img = cupy.asarray(np.random.rand(1 + i, 2 + i).astype(np.float32))
+            pt_img = cupy.asarray(rng.random((1 + i, 2 + i)).astype(np.float32))
             pt_imgs.append(pt_img)
 
         batch = cvcuda.as_images(pt_imgs)
@@ -64,7 +66,7 @@ def test_imgbatchvarshape_creation_works():
 
     # range must be empty
     cnt = 0
-    for i in batch:
+    for _ in batch:
         cnt += 1
     assert cnt == 0
 
@@ -216,7 +218,7 @@ def test_wrap_buffer_list(base_shape, dt, format):
     assert batch.maxsize == (max_width, max_height)
     assert batch.uniqueformat == format
 
-    images = [image for image in batch]
+    images = list(batch)
     for i in range(len(shapes)):
         sh = shapes[i]
         assert images[i].width == sh[1]
@@ -230,8 +232,10 @@ def test_imgbatchvarshape_wrapper_nodeletion():
     """
 
     # run twice, first run is without cache re-usage, second is with cache re-usage
+    rng = np.random.default_rng(0)
+
     for i in range(2):
-        np_img = np.random.rand(1 + i, 2 + i).astype(np.float32)
+        np_img = rng.random((1 + i, 2 + i)).astype(np.float32)
         pt_img = cupy.asarray(np_img)
 
         batch = cvcuda.as_images([pt_img])

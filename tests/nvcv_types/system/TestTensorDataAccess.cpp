@@ -56,8 +56,7 @@ public:
     MyTensorDataStrided(const MyTensorDataStrided &)     = default;
     MyTensorDataStrided(MyTensorDataStrided &&) noexcept = default;
 
-    MyTensorDataStrided &operator=(const MyTensorDataStrided &)     = default;
-    MyTensorDataStrided &operator=(MyTensorDataStrided &&) noexcept = default;
+    MyTensorDataStrided &operator=(const MyTensorDataStrided &) = default;
 
     bool operator==(const MyTensorDataStrided &that) const
     {

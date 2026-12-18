@@ -28,6 +28,40 @@
 
 namespace priv = cvcuda::priv;
 
+CVCUDA_DEFINE_API(0, 20, NVCVStatus, cvcudaCLAHESubmitEx,
+                  (NVCVOperatorHandle handle, cudaStream_t stream, NVCVTensorHandle in, NVCVTensorHandle out,
+                   float clipLimit, int32_t lumaOnly))
+{
+    CVCUDA_NVTX_RANGE("cvcudaCLAHESubmitEx");
+    return nvcv::ProtectCall(
+        [&handle, &stream, &in, &out, &clipLimit, &lumaOnly]
+        {
+            if (lumaOnly != 0 && lumaOnly != 1)
+                throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT, "lumaOnly must be 0 or 1");
+            nvcv::TensorWrapHandle input(in);
+            nvcv::TensorWrapHandle output(out);
+            priv::ToDynamicRef<priv::CLAHE>(handle)(stream, input.resource(), output.resource(), clipLimit,
+                                                    lumaOnly != 0);
+        });
+}
+
+CVCUDA_DEFINE_API(0, 20, NVCVStatus, cvcudaCLAHEVarShapeSubmitEx,
+                  (NVCVOperatorHandle handle, cudaStream_t stream, NVCVImageBatchHandle in, NVCVImageBatchHandle out,
+                   float clipLimit, int32_t lumaOnly))
+{
+    CVCUDA_NVTX_RANGE("cvcudaCLAHEVarShapeSubmitEx");
+    return nvcv::ProtectCall(
+        [&handle, &stream, &in, &out, &clipLimit, &lumaOnly]
+        {
+            if (lumaOnly != 0 && lumaOnly != 1)
+                throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT, "lumaOnly must be 0 or 1");
+            nvcv::ImageBatchVarShapeWrapHandle input(in);
+            nvcv::ImageBatchVarShapeWrapHandle output(out);
+            priv::ToDynamicRef<priv::CLAHE>(handle)(stream, input.resource(), output.resource(), clipLimit,
+                                                    lumaOnly != 0);
+        });
+}
+
 CVCUDA_DEFINE_API(0, 8, NVCVStatus, cvcudaCLAHECreate,
                   (NVCVOperatorHandle * handle, int32_t maxBatchSize, int32_t tilesX, int32_t tilesY))
 {

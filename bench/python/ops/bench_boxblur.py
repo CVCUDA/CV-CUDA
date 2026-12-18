@@ -29,6 +29,32 @@ from python_bench_utils import (  # noqa: E402
 )
 
 
+def _make_blur_box(
+    box_index, box_pattern, num_boxes, image_size, box_size, kernel_size
+):
+    width, height = image_size
+    box_width, box_height = box_size
+    origin_x = 43
+    origin_y = 21
+    if box_pattern == "grid":
+        grid_cols = 1
+        while grid_cols * grid_cols < num_boxes:
+            grid_cols += 1
+        grid_rows = (num_boxes + grid_cols - 1) // grid_cols
+        column = box_index % grid_cols
+        row = box_index // grid_cols
+        max_x = max(0, width - box_width)
+        max_y = max(0, height - box_height)
+        origin_x = max_x // 2 if grid_cols <= 1 else column * max_x // (grid_cols - 1)
+        origin_y = max_y // 2 if grid_rows <= 1 else row * max_y // (grid_rows - 1)
+    elif box_pattern != "fixed":
+        raise ValueError(f"Unexpected boxPattern = {box_pattern}")
+
+    return cvcuda.BlurBoxI(
+        box=(origin_x, origin_y, box_width, box_height), kernelSize=kernel_size
+    )
+
+
 def boxblur(state):
     """BoxBlur operator benchmark matching C++ BenchBoxBlur.cpp"""
 
@@ -69,28 +95,20 @@ def boxblur(state):
     box_width = max(3, min(box_width, W))
     box_height = max(3, min(box_height, H))
 
-    def make_blur_box(box_idx):
-        x = 43
-        y = 21
-        if box_pattern == "grid":
-            grid_cols = 1
-            while grid_cols * grid_cols < num_boxes:
-                grid_cols += 1
-            grid_rows = (num_boxes + grid_cols - 1) // grid_cols
-            col = box_idx % grid_cols
-            row = box_idx // grid_cols
-            max_x = max(0, W - box_width)
-            max_y = max(0, H - box_height)
-            x = max_x // 2 if grid_cols <= 1 else col * max_x // (grid_cols - 1)
-            y = max_y // 2 if grid_rows <= 1 else row * max_y // (grid_rows - 1)
-        elif box_pattern != "fixed":
-            raise ValueError(f"Unexpected boxPattern = {box_pattern}")
-
-        return cvcuda.BlurBoxI(
-            box=(x, y, box_width, box_height), kernelSize=kernel_size
-        )
-
-    boxes_batch = [[make_blur_box(i) for i in range(num_boxes)] for _ in range(N)]
+    boxes_batch = [
+        [
+            _make_blur_box(
+                box_index,
+                box_pattern,
+                num_boxes,
+                (W, H),
+                (box_width, box_height),
+                kernel_size,
+            )
+            for box_index in range(num_boxes)
+        ]
+        for _ in range(N)
+    ]
     blur_boxes = cvcuda.BlurBoxesI(boxes_batch)
 
     get_stream = create_stream_cache()

@@ -368,7 +368,7 @@ TEST_P(OpBilateralFilter, varshape_correct_output)
     for (nvcv::ImageFormat fmt : fmts) // NOSONAR
     {
         // Create input varshape
-        std::default_random_engine    rng;
+        std::default_random_engine    rng; // NOSONAR: test data only.
         std::uniform_int_distribution udistWidth(static_cast<int>(static_cast<double>(width) * 0.8),
                                                  static_cast<int>(static_cast<double>(width) * 1.1));
         std::uniform_int_distribution udistHeight(static_cast<int>(static_cast<double>(height) * 0.8),
@@ -1459,7 +1459,7 @@ TEST_P(OpBilateralFilterVarshape_Negative, varshape)
     float sigmaSpace = 3;
 
     // Create input varshape
-    std::default_random_engine    rng;
+    std::default_random_engine    rng; // NOSONAR: test data only.
     std::uniform_int_distribution udistWidth(static_cast<int>(static_cast<double>(width) * 0.8),
                                              static_cast<int>(static_cast<double>(width) * 1.1));
     std::uniform_int_distribution udistHeight(static_cast<int>(static_cast<double>(height) * 0.8),
@@ -1552,7 +1552,7 @@ TEST(OpBilateralFilterVarshape_Negative, varshape_hasDifferentFormat)
         int   numberOfImages = 5;
 
         // Create input varshape
-        std::default_random_engine    rng;
+        std::default_random_engine    rng; // NOSONAR: test data only.
         std::uniform_int_distribution udistWidth(static_cast<int>(static_cast<double>(width) * 0.8),
                                                  static_cast<int>(static_cast<double>(width) * 1.1));
         std::uniform_int_distribution udistHeight(static_cast<int>(static_cast<double>(height) * 0.8),

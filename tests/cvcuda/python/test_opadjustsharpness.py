@@ -37,22 +37,22 @@ RNG = np.random.default_rng(0)
     ],
 )
 def test_op_adjust_sharpness(tensor_params, sharpness_factor):
-    input = cvcuda.Tensor(*tensor_params)
+    input_data = cvcuda.Tensor(*tensor_params)
 
-    out = cvcuda.adjust_sharpness(input, sharpness_factor)
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    out = cvcuda.adjust_sharpness(input_data, sharpness_factor)
+    assert out.layout == input_data.layout
+    assert out.shape == input_data.shape
+    assert out.dtype == input_data.dtype
 
     stream = cvcuda.Stream()
-    out = cvcuda.Tensor(input.shape, input.dtype, input.layout)
+    out = cvcuda.Tensor(input_data.shape, input_data.dtype, input_data.layout)
     tmp = cvcuda.adjust_sharpness_into(
-        src=input, dst=out, sharpness_factor=sharpness_factor, stream=stream
+        src=input_data, dst=out, sharpness_factor=sharpness_factor, stream=stream
     )
     assert tmp is out
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    assert out.layout == input_data.layout
+    assert out.shape == input_data.shape
+    assert out.dtype == input_data.dtype
 
 
 @pytest.mark.parametrize(
@@ -68,37 +68,37 @@ def test_op_adjust_sharpness(tensor_params, sharpness_factor):
 def test_op_adjust_sharpness_varshape(
     num_images, img_format, img_size, max_pixel, sharpness_factor
 ):
-    input = util.create_image_batch(
+    input_data = util.create_image_batch(
         num_images, img_format, size=img_size, max_random=max_pixel, rng=RNG
     )
 
-    out = cvcuda.adjust_sharpness(input, sharpness_factor)
-    assert len(out) == len(input)
-    assert out.capacity == input.capacity
-    assert out.uniqueformat == input.uniqueformat
-    assert out.maxsize == input.maxsize
+    out = cvcuda.adjust_sharpness(input_data, sharpness_factor)
+    assert len(out) == len(input_data)
+    assert out.capacity == input_data.capacity
+    assert out.uniqueformat == input_data.uniqueformat
+    assert out.maxsize == input_data.maxsize
 
     stream = cvcuda.Stream()
-    out = util.clone_image_batch(input)
+    out = util.clone_image_batch(input_data)
     tmp = cvcuda.adjust_sharpness_into(
-        src=input, dst=out, sharpness_factor=sharpness_factor, stream=stream
+        src=input_data, dst=out, sharpness_factor=sharpness_factor, stream=stream
     )
     assert tmp is out
-    assert len(out) == len(input)
-    assert out.capacity == input.capacity
+    assert len(out) == len(input_data)
+    assert out.capacity == input_data.capacity
 
 
 def test_op_adjust_sharpness_negative_dtype():
     # float64 is outside the supported dtype set (u8/u16/f16/f32) and must be rejected.
-    input = cvcuda.Tensor((1, 16, 16, 3), np.float64, "NHWC")
-    with pytest.raises(Exception):
-        cvcuda.adjust_sharpness(input, 2.0)
+    input_data = cvcuda.Tensor((1, 16, 16, 3), np.float64, "NHWC")
+    with pytest.raises(RuntimeError, match="Invalid data type: AdjustSharpness"):
+        cvcuda.adjust_sharpness(input_data, 2.0)
 
 
 def test_op_adjust_sharpness_negative_factor():
-    input = cvcuda.Tensor((1, 16, 16, 3), np.uint8, "NHWC")
-    with pytest.raises(Exception):
-        cvcuda.adjust_sharpness(input, -0.1)
+    input_data = cvcuda.Tensor((1, 16, 16, 3), np.uint8, "NHWC")
+    with pytest.raises(RuntimeError, match="Sharpness factor must be non-negative"):
+        cvcuda.adjust_sharpness(input_data, -0.1)
 
 
 def _adjust_sharpness_params(dtype, layout, channels):

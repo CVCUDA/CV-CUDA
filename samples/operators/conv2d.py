@@ -80,9 +80,9 @@ def main() -> None:
     anchor_np: np.ndarray = np.array([[-1, -1]], dtype=np.int32)
     anchor_tensor: cvcuda.Tensor = cvcuda.Tensor((1, 2), dtype=np.int32, layout="NC")
     upload_tensor(anchor_np, anchor_tensor)
-    # docs_tag: end_conv2d_setup
+    # End of the conv2d setup sample.
 
-    # docs_tag: begin_conv2d
+    # Begin the conv2d operator call sample.
     # Convolve on float data; REFLECT101 border prevents dark edge halos.
     out_batch: cvcuda.ImageBatchVarShape = cvcuda.conv2d(
         src_batch,
@@ -101,7 +101,7 @@ def main() -> None:
     # allocated one; upload_tensor would also handle a padded row pitch.
     upload_tensor(out_clamped, input_image)
     write_image(input_image, args.output)
-    # docs_tag: end_conv2d
+    # End of the conv2d sample.
     # docs_tag: end_main
 
 

@@ -40,14 +40,17 @@
 
 namespace cvcuda {
 
+/** @ingroup NVCV_CPP_ALGORITHM_CVTCOLOR */
 class CvtColor final : public IOperator
 {
 public:
     explicit CvtColor();
 
+    /** @see cvcudaCvtColorSubmit for the Tensor submission contract. */
     void operator()(cudaStream_t stream, const nvcv::Tensor &in, const nvcv::Tensor &out,
                     NVCVColorConversionCode code) const;
 
+    /** @see cvcudaCvtColorVarShapeSubmit for the VarShape submission contract. */
     void operator()(cudaStream_t stream, const nvcv::ImageBatch &in, const nvcv::ImageBatch &out,
                     NVCVColorConversionCode code) const;
 

@@ -406,7 +406,7 @@ static void runOp(cudaStream_t &stream, const cvcuda::BoxBlur &op, int inN, int 
     auto outBufSize = static_cast<int>(outSampleStride * outAccess->numSamples());
 
     std::vector<uint8_t>          inVec(inBufSize);
-    std::default_random_engine    randEng(0);
+    std::default_random_engine    randEng(0); // NOSONAR: test data only.
     std::uniform_int_distribution rand(0u, 255u);
     std::ranges::generate(inVec, [&rand, &randEng]() { return rand(randEng); });
 

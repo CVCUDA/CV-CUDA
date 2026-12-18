@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+from unittest.mock import Mock
 import json
 import os
 import sys
@@ -29,10 +30,12 @@ import pytest
 import run_bench
 from _internal.baselines import (
     BaselineError,
+    ConfigRef,
     MissingClockConfigurationError,
     MissingClockProfileError,
     baseline_payload_from_dataframe,
     baseline_updates_from_payload,
+    case_key_from_row,
     expected_case_keys_for_entry,
     fake_planar_pairing_issues,
     load_config_index,
@@ -261,7 +264,7 @@ def test_strict_clock_protocol_exception_fails_only_the_benchmark(
     monkeypatch.setattr(
         run_bench.os,
         "remove",
-        lambda _path: (_ for _ in ()).throw(PermissionError("read-only scratch")),
+        Mock(side_effect=PermissionError("read-only scratch")),
     )
 
     assert runner.run_benchmark("bench_test", [], "test_config") == (None, False)
@@ -270,12 +273,14 @@ def test_strict_clock_protocol_exception_fails_only_the_benchmark(
 def test_strict_clock_timeout_fails_only_the_benchmark(monkeypatch, tmp_path):
     runner = _clock_test_runner(tmp_path)
     monkeypatch.setattr(run_bench, "_clock_lock_required_mhz", 1005)
+
+    def timeout_command(*args, **kwargs):
+        raise run_bench.subprocess.TimeoutExpired(args[0], kwargs["timeout"])
+
     monkeypatch.setattr(
         run_bench.subprocess,
         "run",
-        lambda *args, **kwargs: (_ for _ in ()).throw(
-            run_bench.subprocess.TimeoutExpired(args[0], kwargs["timeout"])
-        ),
+        timeout_command,
     )
 
     assert runner.run_benchmark("bench_test", [], "test_config") == (None, False)
@@ -988,6 +993,28 @@ def test_cvtcolor_lab_configs_cover_dtypes_containers_and_native_layouts(
     assert _entry_row_count(entry) == 32
 
 
+def test_cvtcolor_bt601_limited_basic_covers_all_directions_and_layouts():
+    entry = load_bench_config()["cvtcolor_bt601_limited_basic"]
+
+    assert entry["benchmark"] == "cvtcolor"
+    assert entry["tier"] == "basic"
+    assert entry["dtypes"] == ["uint8"]
+    assert entry["string_axes"] == {
+        "shape": ["32x1080x1920"],
+        "code": [
+            "RGB2YCbCr_BT601_LIMITED",
+            "BGR2YCbCr_BT601_LIMITED",
+            "YCbCr2RGB_BT601_LIMITED",
+            "YCbCr2BGR_BT601_LIMITED",
+            "GRAY2YCbCr_BT601_LIMITED",
+            "YCbCr2GRAY_BT601_LIMITED",
+        ],
+        "inputKind": ["Tensor", "VarShape"],
+        "layout": ["NHWC", "NCHW"],
+    }
+    assert _entry_row_count(entry) == 24
+
+
 _RESIZE_ANISOTROPIC_TARGETS = {
     "CONTRACT": "TARGET_480x864",
     "EXPAND": "TARGET_2160x3840",
@@ -1146,9 +1173,10 @@ def test_repository_config_separates_basic_and_advanced_tiers():
     # GammaContrast float3 is symmetric across native layouts for Tensor;
     # VarShape float3 remains advanced-only.
     assert config["gammacontrast_float3_lcg_basic"]["string_axes"] == {
-        "shape": ["32x1080x1920"],
+        "shape": ["4x2160x4800"],
         "layout": ["NHWC", "NCHW"],
         "inputKind": ["Tensor"],
+        "gammaMode": ["PerChannel"],
     }
     assert config["gammacontrast_planar_nchw_float3_varshape_lcg_advanced"][
         "string_axes"
@@ -1362,6 +1390,32 @@ def test_channel_copy_configuration_counts(operator):
     }
 
 
+def _assert_resize_layout_batch_parity(target_configs, operator):
+    layout_batches = {}
+    for key, entry in target_configs.items():
+        for case_key in expected_case_keys_for_entry(key, entry):
+            _, case_axes = parse_case_key(case_key)
+            axes = dict(case_axes)
+            layout = axes["layout"]
+            if layout not in {"NHWC", "NCHW", "NCHW_FAKE"}:
+                continue
+            shape = axes["shape"].split("x")
+            identity = tuple(
+                sorted(
+                    (name, value)
+                    for name, value in case_axes
+                    if name not in {"layout", "shape"}
+                )
+            ) + (("spatialShape", "x".join(shape[1:])),)
+            layout_batches.setdefault(identity, {})[layout] = int(shape[0])
+
+    for identity, batches in layout_batches.items():
+        if "NHWC" in batches and {"NCHW", "NCHW_FAKE"} & batches.keys():
+            assert (
+                len(set(batches.values())) == 1
+            ), f"{operator} layout batch mismatch for {dict(identity)}: {batches}"
+
+
 @pytest.mark.parametrize(
     "operator,basic_rows,advanced_rows",
     [
@@ -1377,6 +1431,7 @@ def test_resize_family_anisotropic_coverage_mirrors_isotropic_matrix(
         key: entry
         for key, entry in load_bench_config().items()
         if entry.get("benchmark") == operator
+        and "mode" not in entry.get("string_axes", {})
     }
     tier_rows = {
         tier: sum(
@@ -1436,29 +1491,7 @@ def test_resize_family_anisotropic_coverage_mirrors_isotropic_matrix(
     }
     assert fake_planar_pairing_issues(target_configs) == ()
 
-    layout_batches = {}
-    for key, entry in target_configs.items():
-        for case_key in expected_case_keys_for_entry(key, entry):
-            _, case_axes = parse_case_key(case_key)
-            axes = dict(case_axes)
-            layout = axes["layout"]
-            if layout not in {"NHWC", "NCHW", "NCHW_FAKE"}:
-                continue
-            shape = axes["shape"].split("x")
-            identity = tuple(
-                sorted(
-                    (name, value)
-                    for name, value in case_axes
-                    if name not in {"layout", "shape"}
-                )
-            ) + (("spatialShape", "x".join(shape[1:])),)
-            layout_batches.setdefault(identity, {})[layout] = int(shape[0])
-
-    for identity, batches in layout_batches.items():
-        if "NHWC" in batches and {"NCHW", "NCHW_FAKE"} & batches.keys():
-            assert (
-                len(set(batches.values())) == 1
-            ), f"{operator} layout batch mismatch for {dict(identity)}: {batches}"
+    _assert_resize_layout_batch_parity(target_configs, operator)
 
 
 @pytest.mark.parametrize(
@@ -1497,6 +1530,184 @@ def test_priority_operator_fake_planar_rows_have_native_twins(operator):
     assert fake_planar_pairing_issues(config) == ()
 
 
+def test_clahe_rgb_configs_cover_both_modes_and_native_containers():
+    config = load_bench_config()
+    expected_counts = {
+        "clahe_rgb_basic": 4,
+        "clahe_rgb_channels_advanced": 4,
+        "clahe_rgb_fake_planar_advanced": 2,
+        "clahe_rgb_channels_fake_planar_advanced": 1,
+    }
+    for key, count in expected_counts.items():
+        entry = config[key]
+        assert entry["dtypes"] == ["uchar3"]
+        assert len(expected_case_keys_for_entry(key, entry)) == count
+    for key in ("clahe_rgb_basic", "clahe_rgb_channels_advanced"):
+        assert set(config[key]["string_axes"]["layout"]) == {"NHWC", "NCHW"}
+        assert set(config[key]["string_axes"]["inputKind"]) == {"Tensor", "VarShape"}
+    assert config["clahe_rgb_basic"]["string_axes"]["colorMode"] == ["LUMA"]
+    assert config["clahe_rgb_channels_advanced"]["string_axes"]["colorMode"] == [
+        "CHANNELS"
+    ]
+    assert (
+        fake_planar_pairing_issues({key: config[key] for key in expected_counts}) == ()
+    )
+    legacy_axes = generate_axis_args("clahe_basic", config)
+    assert "colorMode=LUMA" in legacy_axes
+
+
+@pytest.mark.parametrize(
+    "config_key",
+    ["clahe_basic", "clahe_clip20_advanced", "clahe_fake_planar_advanced"],
+)
+@pytest.mark.parametrize(
+    "language,measured_dtype", [("cpp", "U8"), ("python", "uint8")]
+)
+def test_clahe_legacy_luma_results_keep_canonical_case_identity(
+    monkeypatch, tmp_path, config_key, language, measured_dtype
+):
+    monkeypatch.setattr(run_bench, "_clock_lock_required_mhz", None)
+    for query in (
+        "query_power_cap_w",
+        "query_locked_sm_clock_mhz",
+        "query_vbios_version",
+    ):
+        monkeypatch.setattr(run_bench, query, lambda: None)
+    config = load_bench_config()
+    entry = config[config_key]
+    axes = {
+        axis: values
+        for group in ("string_axes", "int64_axes", "float64_axes")
+        for axis, values in entry.get(group, {}).items()
+    }
+    rows = [
+        {
+            "Benchmark": "clahe",
+            "Skipped": "No",
+            "BWUtil": 0.5,
+            "GPU Time (sec)": 0.001,
+            "Device Name": "test GPU",
+            "InOutDataType": measured_dtype,
+            "colorMode": "LUMA",
+            **dict(zip(axes, values)),
+        }
+        for values in product(*axes.values())
+    ]
+    output = tmp_path / "clahe.nvbench"
+    pd.DataFrame(rows).to_csv(output, index=False)
+    runner = DummyRunner(tmp_path, {config_key: entry}, None, language)
+
+    assert runner.collect_results(output.name, config_key)
+    result = runner.results[0]
+    assert "colorMode" not in result.columns
+    assert len(result) == len(rows)
+    ref = load_config_index().require(config_key)
+    case_keys = [case_key_from_row(row, ref) for _, row in result.iterrows()]
+    assert case_keys == expected_case_keys_for_entry(config_key, entry)
+    assert set(case_keys) == set(ref.entry["baselines"])
+
+
+@pytest.mark.parametrize(
+    "color_modes,mode_dtype",
+    [
+        (["CHANNELS"], "object"),
+        (["LUMA", "CHANNELS"], "object"),
+        (["luma"], "object"),
+        ([" LUMA"], "object"),
+        (["LUMA "], "object"),
+        (["INVALID"], "object"),
+        ([None], "object"),
+        (["LUMA", None], "object"),
+        (["LUMA", float("nan")], "object"),
+        (["LUMA", pd.NA], "string"),
+        (["LUMA", 0], "object"),
+    ],
+)
+def test_clahe_legacy_color_mode_keeps_unexpected_values(color_modes, mode_dtype):
+    ref = load_config_index().require("clahe_basic")
+    frame = pd.DataFrame(
+        {
+            "InOutDataType": "uint8",
+            "colorMode": pd.Series(color_modes, dtype=mode_dtype),
+        }
+    )
+
+    result = run_bench._legacy_benchmark_axis_defaults("clahe", ref.entry, frame)
+
+    pd.testing.assert_frame_equal(result, frame)
+    for _, row in result.iterrows():
+        if pd.notna(row["colorMode"]):
+            with pytest.raises(BaselineError, match="unknown non-metadata.*colorMode"):
+                case_key_from_row(row, ref)
+
+
+@pytest.mark.parametrize(
+    "declared_dtypes,measured_dtypes",
+    [
+        (["uint8"], ["uchar3"]),
+        (["uint8"], ["uint8", "uchar3"]),
+        (["uint8"], ["uint8", None]),
+        (["uint8"], ["uint8", "U16"]),
+        (["uchar3"], ["uchar3"]),
+        (["uchar3"], ["uint8"]),
+        (["uint8", "uchar3"], ["uint8"]),
+        (["uint16"], ["uint16"]),
+        (["float32"], ["float32"]),
+        ([], ["uint8"]),
+        (None, ["uint8"]),
+        (["uint8"], None),
+    ],
+)
+def test_clahe_legacy_color_mode_requires_grayscale_dtypes(
+    declared_dtypes, measured_dtypes
+):
+    entry = {"benchmark": "clahe"}
+    if declared_dtypes is not None:
+        entry["dtypes"] = declared_dtypes
+    rows = [
+        {"colorMode": "LUMA", "InOutDataType": dtype}
+        for dtype in measured_dtypes or [None]
+    ]
+    frame = pd.DataFrame(rows)
+    if measured_dtypes is None:
+        frame = frame.drop(columns=["InOutDataType"])
+
+    result = run_bench._legacy_benchmark_axis_defaults("clahe", entry, frame)
+
+    pd.testing.assert_frame_equal(result, frame)
+    ref = load_config_index().require("clahe_basic")
+    with pytest.raises(BaselineError, match="unknown non-metadata.*colorMode"):
+        case_key_from_row(result.iloc[0], ref)
+
+
+@pytest.mark.parametrize("dtype", ["uint8", "uchar3"])
+@pytest.mark.parametrize("color_mode", ["LUMA", "CHANNELS"])
+def test_clahe_declared_color_mode_remains_case_axis(tmp_path, dtype, color_mode):
+    entry = {
+        "benchmark": "clahe",
+        "dtypes": [dtype],
+        "string_axes": {"colorMode": [color_mode]},
+    }
+    frame = pd.DataFrame([{"InOutDataType": dtype, "colorMode": color_mode}])
+
+    result = run_bench._legacy_benchmark_axis_defaults("clahe", entry, frame)
+
+    pd.testing.assert_frame_equal(result, frame)
+    ref = ConfigRef("clahe_explicit", "clahe", tmp_path / "clahe.json", entry)
+    assert case_key_from_row(result.iloc[0], ref) == (
+        f"clahe_explicit[InOutDataType={dtype}][colorMode={color_mode}]"
+    )
+
+
+def test_clahe_legacy_results_without_color_mode_are_unchanged():
+    entry = {"benchmark": "clahe", "dtypes": ["uint8"]}
+    frame = pd.DataFrame([{"InOutDataType": "uint8"}])
+
+    result = run_bench._legacy_benchmark_axis_defaults("clahe", entry, frame)
+
+    pd.testing.assert_frame_equal(result, frame)
+
+
 def test_reformat_single_call_calibration_case_keys_are_stable():
     config = load_bench_config()
 
@@ -1504,17 +1715,17 @@ def test_reformat_single_call_calibration_case_keys_are_stable():
         "reformat_uint8_pitched_fallback_advanced": (
             "reformat_uint8_pitched_fallback_advanced"
             "[InOutDataType=uint8][shape=3072x480x640]"
-            "[inputKind=Tensor][rowAlignment=256]"
+            "[inputKind=Tensor][direction=NCHW_TO_NHWC][rowAlignment=256]"
         ),
         "reformat_uint8_pitched_large_image_advanced": (
             "reformat_uint8_pitched_large_image_advanced"
             "[InOutDataType=uint8][shape=160x1080x1920]"
-            "[inputKind=Tensor][rowAlignment=256]"
+            "[inputKind=Tensor][direction=NCHW_TO_NHWC][rowAlignment=256]"
         ),
         "reformat_uint8_pitched_large_image_b448_advanced": (
             "reformat_uint8_pitched_large_image_b448_advanced"
             "[InOutDataType=uint8][shape=448x1080x1920]"
-            "[inputKind=Tensor][rowAlignment=256]"
+            "[inputKind=Tensor][direction=NCHW_TO_NHWC][rowAlignment=256]"
         ),
     }
 
@@ -1526,6 +1737,33 @@ def test_reformat_single_call_calibration_case_keys_are_stable():
     assert "reformat_uint8_pitched_fullhd_advanced" not in config
 
 
+def test_bndbox_1080p_calibration_preserves_planar_baselines():
+    config = load_bench_config()
+    planar_key = "bndbox_10boxes_1080p_advanced"
+    interleaved_key = "bndbox_10boxes_1080p_interleaved_advanced"
+    planar = config[planar_key]
+    interleaved = config[interleaved_key]
+
+    assert planar["string_axes"]["shape"] == ["32x1080x1920"]
+    assert planar["string_axes"]["layout"] == ["NCHW"]
+    assert interleaved["string_axes"]["shape"] == ["160x1080x1920"]
+    assert interleaved["string_axes"]["layout"] == ["NHWC"]
+    assert planar["dtypes"] == interleaved["dtypes"] == ["uchar3", "uchar4"]
+
+    planar_cases = expected_case_keys_for_entry(planar_key, planar)
+    planar_baselines = load_config_index().require(planar_key).entry["baselines"]
+    interleaved_baselines = (
+        load_config_index().require(interleaved_key).entry["baselines"]
+    )
+    assert set(planar_baselines) == set(planar_cases)
+    assert len(planar_cases) == 2
+    for case in planar_cases:
+        assert len(planar_baselines[case]) == 4
+    interleaved_cases = expected_case_keys_for_entry(interleaved_key, interleaved)
+    assert len(interleaved_cases) == 2
+    assert set(interleaved_baselines).issubset(interleaved_cases)
+
+
 def test_brightnesscontrast_benchmark_signatures_are_canonical_and_unique():
     config = {
         key: entry
@@ -1533,7 +1771,7 @@ def test_brightnesscontrast_benchmark_signatures_are_canonical_and_unique():
         if entry.get("benchmark") == "brightnesscontrast"
     }
     assert {
-        "brightnesscontrast_rgb_f32_1080p_advanced",
+        "brightnesscontrast_rgb_f32_4k_calibrated_float3_varshape_advanced",
         "brightnesscontrast_planar_rgb_f32_nchw_1080p_advanced",
     } <= config.keys()
 
@@ -1554,6 +1792,48 @@ def test_parse_args_rejects_unknown_config_key(monkeypatch):
         sys,
         "argv",
         ["run_bench.py", "--config-key", "definitely_not_a_config_key"],
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        run_bench.parse_args()
+
+    assert exc.value.code == 2
+
+
+@pytest.mark.parametrize(
+    "selectors",
+    [
+        ["--tier", "typo"],
+        ["--operator", "stale_operator"],
+        ["--benchmarks", "stale_operator"],
+        ["--operator", "stale_operator", "--tier", " , "],
+        ["--operator", "stale_operator", "--benchmarks", "other_stale_operator"],
+    ],
+)
+def test_config_key_ignores_invalid_operator_and_tier_selectors(monkeypatch, selectors):
+    config_key = "resize_contract_area_tensor_uchar3_basic"
+    monkeypatch.setattr(
+        sys, "argv", ["run_bench.py", "--config-key", config_key, *selectors]
+    )
+
+    args = run_bench.parse_args()
+
+    assert args.config_keys == [config_key]
+    assert args.operators is None
+    assert args.tiers is None
+
+
+def test_config_key_keeps_noise_scope_validation(monkeypatch):
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_bench.py",
+            "--config-key",
+            "resize_contract_area_tensor_uchar3_basic",
+            "--noise-scope",
+            "stale_operator",
+        ],
     )
 
     with pytest.raises(SystemExit) as exc:
@@ -2142,7 +2422,7 @@ def test_gpu_info_classifies_missing_binary_as_unavailable(monkeypatch):
     monkeypatch.setattr(
         run_bench.subprocess,
         "run",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(FileNotFoundError()),
+        Mock(side_effect=FileNotFoundError()),
     )
 
     assert run_bench._query_gpu_name() is None
@@ -2241,7 +2521,7 @@ def test_clock_control_shutdown_resets_state_and_allows_sampler_restart(
 
     class FakeThread:
         def __init__(self, **_kwargs):
-            pass
+            """The CPU-only device/thread stub does not acquire external resources."""
 
         def start(self):
             starts.append(stop_event.is_set())
@@ -2494,6 +2774,7 @@ def test_main_applies_clock_policy(
     )
     resolve_calls = []
     init_calls = []
+    (tmp_path / "sku_map.json").write_text(json.dumps({"entries": []}))
     monkeypatch.setattr(run_bench, "parse_args", lambda: args)
     monkeypatch.setattr(
         run_bench,
@@ -2516,7 +2797,7 @@ def test_main_applies_clock_policy(
     monkeypatch.setattr(
         run_bench,
         "_run_paired_benchmarks",
-        lambda _args: (_ for _ in ()).throw(StopAfterClockSetup()),
+        Mock(side_effect=StopAfterClockSetup()),
     )
     monkeypatch.setenv("CVCUDA_BENCH_EXPECT_SM_CLOCK_MHZ", "stale")
 
@@ -2541,6 +2822,7 @@ def test_main_reports_output_directory_error_as_execution_failure(
     output_parent.write_text("occupied")
     args = SimpleNamespace(
         config_file=None,
+        cuda_major=None,
         output=str(output_parent / "bench_output.csv"),
         run_context="local",
     )
@@ -2560,6 +2842,7 @@ def test_main_reports_output_directory_error_as_execution_failure(
 def test_main_does_not_hide_unexpected_clock_setup_error(monkeypatch, tmp_path):
     args = SimpleNamespace(
         config_file=None,
+        cuda_major=None,
         output=str(tmp_path / "bench_output.csv"),
         run_context="local",
     )
@@ -2567,7 +2850,7 @@ def test_main_does_not_hide_unexpected_clock_setup_error(monkeypatch, tmp_path):
     monkeypatch.setattr(
         run_bench,
         "init_clock_control",
-        lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("unexpected defect")),
+        Mock(side_effect=RuntimeError("unexpected defect")),
     )
 
     with pytest.raises(RuntimeError, match="unexpected defect"):
@@ -2594,9 +2877,7 @@ def test_main_classifies_missing_mapped_profile_as_node_ineligible(
     monkeypatch.setattr(
         run_bench,
         "_resolve_required_sm_clock",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(
-            MissingClockProfileError("no mapped profile")
-        ),
+        Mock(side_effect=MissingClockProfileError("no mapped profile")),
     )
 
     with pytest.raises(SystemExit) as exc:
@@ -2625,9 +2906,7 @@ def test_main_classifies_missing_cuda_clock_as_configuration_error(
     monkeypatch.setattr(
         run_bench,
         "_resolve_required_sm_clock",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(
-            MissingClockConfigurationError("CUDA 13 profile missing")
-        ),
+        Mock(side_effect=MissingClockConfigurationError("CUDA 13 profile missing")),
     )
 
     with pytest.raises(SystemExit) as exc:
@@ -2916,12 +3195,221 @@ def test_discover_operator_pairs_with_config_keys_supports_mixed_operators(tmp_p
     ]
 
 
+TVRESIZE_FP_C4_CUBIC_AA_TENSOR_PREFIXES = (
+    "tvresize_rgba_filtered_tensor_cubic_aa1_half4_",
+    "tvresize_rgba_filtered_tensor_cubic_aa1_float4_",
+)
+
+
+def _tvresize_independent_layouts(entry):
+    calibration = entry.get("metadata", {}).get("workload_calibration", {})
+    return "independently calibrated" in calibration.get("comparison_note", "")
+
+
+def _tvresize_assert_calibrated_native_entry(entry):
+    axes = entry["string_axes"]
+    calibration = entry["metadata"]["workload_calibration"]
+    assert calibration["target_gpu_ms"] == [1.0, 1.5]
+    assert calibration["sm_clock_mhz"] == 1005
+    assert calibration["reference_baseline"] is False
+    observations = calibration["verification_by_layout_gpu_ms"]
+    assert set(observations) == set(axes["layout"])
+    assert axes["layout"] and set(axes["layout"]) <= {"NHWC", "NCHW"}
+    for values in observations.values():
+        assert len(values) >= 2 and all(1.0 <= value <= 1.5 for value in values)
+    if _tvresize_independent_layouts(entry):
+        assert "not a matched-batch layout comparison" in calibration["comparison_note"]
+
+
+def test_tvresize_filter_extensions_cover_calibrated_native_families():
+    configs = {
+        key: entry
+        for key, entry in load_bench_config().items()
+        if entry.get("benchmark") == "tvresize"
+        and key.startswith("tvresize_u8_")
+        and "_extension_" in key
+    }
+    expected = (
+        {
+            ("uint8", 1, kind, layout, mode, aa)
+            for kind, layouts in (("Tensor", ("NHWC", "NCHW")), ("VarShape", ("NHWC",)))
+            for layout, mode, aa in product(layouts, ("LINEAR", "CUBIC"), (0, 1))
+        }
+        | {
+            ("uchar4", 4, kind, layout, mode, aa)
+            for kind, layouts in (("Tensor", ("NHWC", "NCHW")), ("VarShape", ("NHWC",)))
+            for layout, (mode, aa) in product(
+                layouts, (("LINEAR", 0), ("CUBIC", 0), ("CUBIC", 1))
+            )
+        }
+        | {("uint8", 5, "Tensor", "NCHW", "LINEAR", 1)}
+    )
+    actual = []
+    for key, entry in configs.items():
+        assert entry["tier"] == "advanced"
+        assert len(entry["dtypes"]) == 1
+        axes = entry["string_axes"]
+        assert axes["batchCase"] == ["uniform"]
+        assert axes["outputShape"] == ["720x1280"]
+        assert len(axes["shape"]) == 1
+        count, height, width = map(int, axes["shape"][0].split("x"))
+        assert count > 0 and (height, width) == (1080, 1920)
+        _tvresize_assert_calibrated_native_entry(entry)
+        for case in expected_case_keys_for_entry(key, entry):
+            values = dict(parse_case_key(case)[1])
+            actual.append(
+                (
+                    values["InOutDataType"],
+                    int(values["numChannels"]),
+                    values["inputKind"],
+                    values["layout"],
+                    values["interpolation"],
+                    int(values["antialias"]),
+                )
+            )
+    assert len(actual) == len(set(actual)) == 22
+    assert set(actual) == expected
+
+
+def test_tvresize_typed_filter_extensions_cover_native_families():
+    configs = {
+        key: entry
+        for key, entry in load_bench_config().items()
+        if entry.get("benchmark") == "tvresize"
+        and (
+            key.startswith(
+                ("tvresize_u16_", "tvresize_i16_", "tvresize_f16_", "tvresize_f32_")
+            )
+            or key.startswith(TVRESIZE_FP_C4_CUBIC_AA_TENSOR_PREFIXES)
+        )
+    }
+    native = (("Tensor", ("NHWC", "NCHW")), ("VarShape", ("NHWC",)))
+    expected = (
+        {
+            (dtype, channels, kind, layout, mode, aa)
+            for dtype, channels in (
+                ("ushort3", 3),
+                ("ushort4", 4),
+                ("short3", 3),
+                ("short4", 4),
+            )
+            for kind, layouts in native
+            for layout, mode, aa in product(layouts, ("LINEAR", "CUBIC"), (0, 1))
+        }
+        | {
+            (dtype, 1, kind, layout, mode, aa)
+            for dtype in ("float16", "float32")
+            for kind, layouts in native
+            for layout, mode, aa in product(layouts, ("LINEAR", "CUBIC"), (0, 1))
+        }
+        | {
+            (dtype, 4, kind, layout, mode, aa)
+            for dtype in ("half4", "float4")
+            for kind, layouts in native
+            for layout, (mode, aa) in product(
+                layouts, (("LINEAR", 0), ("CUBIC", 0), ("CUBIC", 1))
+            )
+        }
+    )
+    actual = []
+    for key, entry in configs.items():
+        assert entry["tier"] == "advanced"
+        assert len(entry["dtypes"]) == 1
+        assert entry["warmup_iterations"] == 10
+        axes = entry["string_axes"]
+        assert axes["batchCase"] == ["uniform"]
+        assert axes["outputShape"] == ["720x1280"]
+        assert len(axes["shape"]) == 1
+        count, height, width = map(int, axes["shape"][0].split("x"))
+        assert count > 0 and (height, width) == (1080, 1920)
+        _tvresize_assert_calibrated_native_entry(entry)
+        for case in expected_case_keys_for_entry(key, entry):
+            values = dict(parse_case_key(case)[1])
+            actual.append(
+                (
+                    values["InOutDataType"],
+                    int(values["numChannels"]),
+                    values["inputKind"],
+                    values["layout"],
+                    values["interpolation"],
+                    int(values["antialias"]),
+                )
+            )
+    assert len(actual) == len(set(actual)) == 90
+    assert set(actual) == expected
+
+
+def test_tvresize_filtered_native_cartesian_matrix_is_complete():
+    aliases = {
+        "uchar": "U8",
+        "uint8": "U8",
+        "ushort": "U16",
+        "uint16": "U16",
+        "short": "I16",
+        "int16": "I16",
+        "half": "F16",
+        "float16": "F16",
+        "float": "F32",
+        "float32": "F32",
+    }
+    native = (("Tensor", "NHWC"), ("Tensor", "NCHW"), ("VarShape", "NHWC"))
+    expected = {
+        (dtype, channels, kind, layout, mode, aa)
+        for dtype, channels, (kind, layout), mode, aa in product(
+            ("U8", "U16", "I16", "F16", "F32"),
+            (1, 3, 4),
+            native,
+            ("LINEAR", "CUBIC"),
+            (0, 1),
+        )
+    }
+    actual = set()
+    for key, entry in load_bench_config().items():
+        if entry.get("benchmark") != "tvresize":
+            continue
+        for case in expected_case_keys_for_entry(key, entry):
+            values = dict(parse_case_key(case)[1])
+            dtype = values["InOutDataType"]
+            if dtype in aliases:
+                base, elements = aliases[dtype], 1
+            else:
+                assert dtype[-1] in "1234" and dtype[:-1] in aliases
+                base, elements = aliases[dtype[:-1]], int(dtype[-1])
+            channels = int(values["numChannels"])
+            kind, layout = values["inputKind"], values["layout"]
+            if kind == "VarShape":
+                assert channels == elements
+            if (
+                values["batchCase"] == "uniform"
+                and channels in (1, 3, 4)
+                and (kind, layout) in native
+                and values["interpolation"] in ("LINEAR", "CUBIC")
+            ):
+                actual.add(
+                    (
+                        base,
+                        channels,
+                        kind,
+                        layout,
+                        values["interpolation"],
+                        int(values["antialias"]),
+                    )
+                )
+    assert len(actual) == 180
+    assert actual == expected
+
+
 def test_tvresize_calibrated_anchors_preserve_diagnostics_and_layout_pairs():
     configs = {
         key: entry
         for key, entry in load_bench_config().items()
         if entry.get("benchmark") == "tvresize"
+        and "_extension_" not in key
+        and not key.startswith(TVRESIZE_FP_C4_CUBIC_AA_TENSOR_PREFIXES)
+        and not key.startswith("tvresize_fp32_ratio_")
+        and not key.startswith("tvresize_float_output_")
     }
+    assert len(configs) == 94
     anchors = {key: entry for key, entry in configs.items() if "_calibrated_" in key}
     assert len(anchors) == 8
     assert {entry["dtypes"][0] for entry in anchors.values()} == {
@@ -3012,6 +3500,7 @@ def test_tvresize_recalibration_preserves_dtype_and_layout_workloads():
         key: entry
         for key, entry in load_bench_config().items()
         if entry.get("benchmark") == "tvresize"
+        and not key.startswith("tvresize_float_output_")
     }
     batches_by_workload = {}
     lane_bytes = {
@@ -3021,6 +3510,10 @@ def test_tvresize_recalibration_preserves_dtype_and_layout_workloads():
         "float": 4,
         "uint16": 2,
         "int16": 2,
+        "ushort": 2,
+        "short": 2,
+        "float16": 2,
+        "float32": 4,
     }
     for key, entry in configs.items():
         assert len(entry["dtypes"]) == 1
@@ -3039,6 +3532,12 @@ def test_tvresize_recalibration_preserves_dtype_and_layout_workloads():
         ):
             workload = (
                 "_calibrated_" in key,
+                # Independently sized native layouts do not assert matched-batch parity.
+                (
+                    tuple(axes["layout"])
+                    if _tvresize_independent_layouts(entry)
+                    else None
+                ),
                 dtype,
                 height,
                 width,
@@ -3074,6 +3573,8 @@ def test_invert_default_axis_does_not_expand_old_configs():
         {"scaleMode": ["scale", "stddev"]},
         {"storage": ["Offset2Pitch2"]},
         {"paramKind": ["RowBaseColumnScale"]},
+        {"globalMode": ["identity"]},
+        {"execution": ["BlockedCold"]},
     ],
 )
 def test_normalize_optional_axes_preserve_implicit_defaults(explicit):
@@ -3083,6 +3584,8 @@ def test_normalize_optional_axes_preserve_implicit_defaults(explicit):
         ("paramKind", "PerSample"),
         ("scaleMode", "stddev"),
         ("storage", "Native"),
+        ("globalMode", "affine"),
+        ("execution", "Sync"),
     ):
         actual = [arg for arg in args if arg.startswith(f"{axis}=")]
         values = explicit.get(axis, [default])
@@ -3097,6 +3600,8 @@ def test_normalize_optional_axes_preserve_implicit_defaults(explicit):
         {"storage": ["Offset2Pitch2"]},
         {"paramKind": ["RowBaseColumnScale"]},
         {"scaleMode": ["scale"]},
+        {"globalMode": ["identity"]},
+        {"execution": ["BlockedCold"]},
     ],
 )
 def test_normalize_results_keep_only_declared_optional_axes(tmp_path, explicit):
@@ -3110,6 +3615,8 @@ def test_normalize_results_keep_only_declared_optional_axes(tmp_path, explicit):
         "paramKind": "PerSample",
         "scaleMode": "stddev",
         "storage": "Native",
+        "globalMode": "affine",
+        "execution": "Sync",
     }
     row.update({axis: values[0] for axis, values in explicit.items()})
     pd.DataFrame([row]).to_csv(output, index=False)
@@ -3127,5 +3634,356 @@ def test_normalize_results_keep_only_declared_optional_axes(tmp_path, explicit):
     )
     assert runner.collect_results(output.name, "normalize_case")
     result = runner.results[0]
-    for axis in ("paramKind", "scaleMode", "storage"):
+    for axis in ("paramKind", "scaleMode", "storage", "globalMode", "execution"):
         assert (axis in result.columns) == (axis in explicit)
+
+
+@pytest.mark.parametrize("emit_implicit_axes", [False, True])
+def test_normalize_full_surface_serializes_both_languages(
+    monkeypatch, tmp_path, emit_implicit_axes
+):
+    monkeypatch.setattr(run_bench, "_clock_lock_required_mhz", None)
+    for query in (
+        "query_power_cap_w",
+        "query_locked_sm_clock_mhz",
+        "query_vbios_version",
+    ):
+        monkeypatch.setattr(run_bench, query, lambda: None)
+    monkeypatch.setattr(run_bench, "_run_metadata", lambda *_: {})
+    config = {
+        key: entry
+        for key, entry in load_bench_config().items()
+        if entry.get("benchmark") == "normalize"
+        and entry.get("tier") in {"basic", "advanced"}
+    }
+    expected = {
+        case
+        for key, entry in config.items()
+        for case in expected_case_keys_for_entry(key, entry)
+    }
+    assert len(expected) == 72
+    defaults = {
+        "paramKind": "PerSample",
+        "scaleMode": "stddev",
+        "storage": "Native",
+        "globalMode": "affine",
+        "execution": "Sync",
+    }
+    results = []
+    for language in ("cpp", "python"):
+        runner = DummyRunner(tmp_path, config, None, language)
+        for key, entry in config.items():
+            rows = []
+            for case in expected_case_keys_for_entry(key, entry):
+                _, axes = parse_case_key(case)
+                rows.append(
+                    {
+                        "Benchmark": "normalize",
+                        "Skipped": "No",
+                        "BWUtil": 0.5,
+                        "GPU Time (sec)": 0.001,
+                        "Noise.1": 0.001,
+                        "Device Name": "test GPU",
+                        **(defaults if emit_implicit_axes else {}),
+                        **dict(axes),
+                    }
+                )
+            output = tmp_path / f"{key}_{language}.nvbench"
+            pd.DataFrame(rows).to_csv(output, index=False)
+            assert runner.collect_results(output.name, key)
+        results.extend(runner.results)
+
+    # Concatenation introduces missing optional-axis cells for configs that
+    # omit them; these must not change another config's canonical identity.
+    quality = DEFAULT_BENCHMARK_QUALITY
+    combined = run_bench.ResultsProcessor(
+        quality.max_noise_pct, quality.max_perf_diff_pct, quality.max_perf_diff_us
+    ).process(results)
+    assert len(combined) == 144
+    output = tmp_path / "normalize.json"
+    args = SimpleNamespace(
+        config_file=None,
+        output=str(output),
+        cuda_major=12,
+        baseline_sku="A100_PCIE_40GB_250W_1005MHz_CUDA12",
+    )
+    run_bench._write_output(args, combined)
+    document = json.loads(output.read_text())
+    assert set(document["baselines"]) == expected
+    new_key = "normalize_planar_rgb_f32_vlm_advanced"
+    old_cases = {case for case in expected if not case.startswith(new_key + "[")}
+    assert len(old_cases) == 69
+    assert all("[execution=" not in case for case in old_cases)
+    new_cases = expected - old_cases
+    assert len(new_cases) == 3
+    assert all("[execution=BlockedCold]" in case for case in new_cases)
+    index = load_config_index()
+    for case in expected:
+        key, _ = parse_case_key(case)
+        if "globalMode" not in config[key]["string_axes"]:
+            assert case in index.require(key).entry["baselines"]
+        metrics = document["baselines"][case][args.baseline_sku]
+        assert metrics["n_runs"] == 1
+        for language in ("cpp", "python"):
+            assert metrics[f"gpu_time_us_{language}"] == 1000.0
+
+
+@pytest.mark.parametrize(
+    "modes",
+    [
+        ["identity"],
+        ["affine", "identity"],
+        ["AFFINE"],
+        [" affine"],
+        ["affine "],
+        ["INVALID"],
+        ["affine", None],
+        ["affine", pd.NA],
+        ["affine", 0],
+    ],
+)
+def test_normalize_legacy_global_mode_preserves_unexpected_values(modes):
+    ref = load_config_index().require("normalize_scalar_advanced")
+    frame = pd.DataFrame({"globalMode": modes})
+
+    result = run_bench._legacy_benchmark_axis_defaults("normalize", ref.entry, frame)
+
+    pd.testing.assert_frame_equal(result, frame)
+    for _, row in result.iterrows():
+        if pd.notna(row["globalMode"]):
+            with pytest.raises(BaselineError, match="unknown non-metadata.*globalMode"):
+                case_key_from_row(row, ref)
+
+
+@pytest.mark.parametrize(
+    "modes",
+    [
+        ["BlockedCold"],
+        ["Sync", "BlockedCold"],
+        ["sync"],
+        [" Sync"],
+        ["Sync "],
+        ["INVALID"],
+        ["Sync", None],
+        ["Sync", pd.NA],
+        ["Sync", 0],
+    ],
+)
+def test_normalize_legacy_execution_preserves_unexpected_values(modes):
+    ref = load_config_index().require("normalize_scalar_advanced")
+    frame = pd.DataFrame({"execution": modes})
+
+    result = run_bench._legacy_benchmark_axis_defaults("normalize", ref.entry, frame)
+
+    pd.testing.assert_frame_equal(result, frame)
+    for _, row in result.iterrows():
+        if pd.notna(row["execution"]):
+            with pytest.raises(BaselineError, match="unknown non-metadata.*execution"):
+                case_key_from_row(row, ref)
+
+
+@pytest.mark.parametrize(
+    "explicit",
+    [
+        {},
+        {
+            "mode": ["RGB"],
+            "box": ["FRACTIONAL"],
+            "reducingGap": ["2"],
+            "storage": ["Padded"],
+            "sizeVariation": ["2"],
+        },
+    ],
+)
+def test_pillowresize_optional_axes_preserve_identity(tmp_path, explicit):
+    defaults = {
+        "mode": "LEGACY",
+        "box": "FULL",
+        "reducingGap": "NONE",
+        "storage": "Native",
+        "sizeVariation": "0",
+    }
+    entry = {"benchmark": "pillowresize", "tier": "advanced", "string_axes": explicit}
+    args = generate_axis_args("pillowresize_case", {"pillowresize_case": entry})
+    row = {
+        "Benchmark": "pillowresize",
+        "Skipped": "No",
+        "BWUtil": 0.5,
+        "GPU Time (sec)": 0.001,
+        "Device Name": "test GPU",
+    }
+    for axis, default in defaults.items():
+        value = explicit.get(axis, [default])[0]
+        assert [arg for arg in args if arg.startswith(f"{axis}=")] == [
+            f"{axis}={value}"
+        ]
+        row[axis] = value
+    output = tmp_path / "pillowresize.nvbench"
+    pd.DataFrame([row]).to_csv(output, index=False)
+    runner = DummyRunner(tmp_path, {"pillowresize_case": entry}, None, "cpp")
+    assert runner.collect_results(output.name, "pillowresize_case")
+    for axis in defaults:
+        assert (axis in runner.results[0].columns) == (axis in explicit)
+
+
+def test_gaussian_configs_preserve_full_tier_and_case_key_counts():
+    config = load_bench_config()
+    configs = {
+        key: config[key] for key in get_configs_for_benchmark("gaussian", config)
+    }
+    assert {
+        "gaussian": sum(
+            len(expected_case_keys_for_entry(key, entry))
+            for key, entry in configs.items()
+        )
+    } == {"gaussian": 74}
+    assert {
+        tier: sum(
+            len(expected_case_keys_for_entry(key, entry))
+            for key, entry in configs.items()
+            if entry["tier"] == tier
+        )
+        for tier in ("basic", "advanced")
+    } == {"basic": 8, "advanced": 66}
+    assert {
+        tier: sum(entry["tier"] == tier for entry in configs.values())
+        for tier in ("basic", "advanced")
+    } == {"basic": 5, "advanced": 45}
+
+
+def test_debayer_configs_cover_support_matrix_and_fake_planar_pairs():
+    config = load_bench_config()
+    configs = {key: config[key] for key in get_configs_for_benchmark("debayer", config)}
+    assert {
+        "debayer": sum(
+            len(expected_case_keys_for_entry(key, entry))
+            for key, entry in configs.items()
+        )
+    } == {"debayer": 58}
+    assert {
+        tier: sum(
+            len(expected_case_keys_for_entry(key, entry))
+            for key, entry in configs.items()
+            if entry["tier"] == tier
+        )
+        for tier in ("basic", "advanced")
+    } == {"basic": 8, "advanced": 50}
+    assert {dtype for entry in configs.values() for dtype in entry["dtypes"]} == {
+        "uint8",
+        "uint16",
+    }
+    native_shapes = {}
+    for entry in configs.values():
+        axes = entry["string_axes"]
+        if axes["layout"] == ["NCHW_FAKE"]:
+            assert entry["tier"] == "advanced"
+            assert axes["inputKind"] == ["Tensor"]
+        else:
+            assert set(axes["layout"]) == {"NHWC", "NCHW"}
+            assert set(axes["inputKind"]) == {"Tensor", "VarShape"}
+            native_shapes[entry["dtypes"][0]] = axes["shape"]
+        assert set(axes["pattern"]) == (
+            {"BGGR"}
+            if entry["tier"] == "basic"
+            else {"BGGR", "GBRG", "GRBG", "RGGB", "MIXED"}
+        )
+    for entry in configs.values():
+        assert entry["string_axes"]["shape"] == native_shapes[entry["dtypes"][0]]
+    assert fake_planar_pairing_issues(configs) == ()
+
+
+def test_pillowresize_parameter_configs_cover_distinct_numerical_families():
+    configs = {
+        key: entry
+        for key, entry in load_bench_config().items()
+        if entry.get("benchmark") == "pillowresize" and "mode" in entry["string_axes"]
+    }
+    assert {
+        tier: sum(
+            _entry_row_count(entry)
+            for entry in configs.values()
+            if entry["tier"] == tier
+        )
+        for tier in ("basic", "advanced")
+    } == {"basic": 18, "advanced": 82}
+    axes = [entry["string_axes"] for entry in configs.values()]
+    assert {axis["mode"][0] for axis in axes} == {
+        "1",
+        "L",
+        "LA",
+        "La",
+        "P",
+        "RGB",
+        "RGBA",
+        "RGBa",
+        "YCbCr",
+        "LAB",
+        "I",
+        "F",
+        "I16",
+        "I16L",
+        "I16B",
+        "I16N",
+    }, (
+        "Benchmarks retain 16 distinct numerical-family representatives; "
+        "the frozen Pillow corpus retains full 20-mode API coverage."
+    )
+    for mode in ("L", "I", "F", "I16"):
+        assert {
+            axis["interpolation"][0] for axis in axes if axis["mode"] == [mode]
+        } >= {"NEAREST", "BOX", "LINEAR", "HAMMING", "LANCZOS"} | (
+            {"CUBIC"} if mode != "L" else {"DEFAULT"}
+        )
+    assert fake_planar_pairing_issues(configs) == ()
+    for axis in axes:
+        batch, height, width = map(int, axis["shape"][0].split("x"))
+        assert (height, width) in {(720, 1280), (1080, 1920), (2160, 3840)}
+        assert batch > 0
+        if axis["sizeVariation"] != ["0"]:
+            assert axis["inputKind"] == ["VarShape"] and batch > 2
+            assert axis["box"][0] in {"FULL", "PER_IMAGE"}
+
+
+def test_tvresize_fp32_downscale_ratio_regressions():
+    configs = {
+        key: entry
+        for key, entry in load_bench_config().items()
+        if key.startswith("tvresize_fp32_ratio_")
+    }
+    assert len(configs) == 5
+    assert (
+        sum(len(expected_case_keys_for_entry(k, e)) for k, e in configs.items()) == 22
+    )
+    assert fake_planar_pairing_issues(configs) == ()
+    nemotron = configs["tvresize_fp32_ratio_nemotron_basic"]
+    assert nemotron["tier"] == "basic"
+    assert nemotron["dtypes"] == ["float3"]
+    assert nemotron["string_axes"]["shape"] == ["32x1080x1920"]
+    assert nemotron["string_axes"]["outputShape"] == ["384x672"]
+    assert nemotron["string_axes"]["layout"] == ["NHWC", "NCHW"]
+    for key, entry in configs.items():
+        assert entry["string_axes"]["interpolation"] == ["CUBIC"]
+        assert entry["string_axes"]["inputKind"] == ["Tensor"]
+        assert entry["string_axes"]["batchCase"] == ["uniform"]
+        assert entry["int64_axes"]["antialias"] == [1]
+        assert entry["warmup_iterations"] == 10
+        if entry["tier"] == "advanced":
+            assert entry["string_axes"]["layout"] == ["NCHW", "NCHW_FAKE"]
+    rgba = configs["tvresize_fp32_ratio_rgba_advanced"]
+    assert rgba["dtypes"] == ["float4"]
+    assert rgba["int64_axes"]["numChannels"] == [4]
+    twofold = configs["tvresize_fp32_ratio_twofold_boundary_advanced"]["string_axes"]
+    assert twofold["outputShape"] == [
+        "544x964",
+        "540x960",
+        "536x956",
+        "384x960",
+        "540x672",
+    ]
+    fused = configs["tvresize_fp32_ratio_fused_boundary_advanced"]["string_axes"]
+    assert fused["shape"] == ["32x1080x1792"]
+    assert fused["outputShape"] == ["384x516", "384x512", "384x508"]
+    assert 1792 / 516 < 3.5 and 1792 / 512 == 3.5 and 1792 / 508 > 3.5
+    assert configs["tvresize_fp32_ratio_scalar_fallback_advanced"]["string_axes"][
+        "outputShape"
+    ] == ["384x671"]

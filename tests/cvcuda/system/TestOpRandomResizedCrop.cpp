@@ -43,9 +43,9 @@ static int ScaledSize(int size, double scale)
     return static_cast<int>(static_cast<double>(size) * scale);
 }
 
-static void GetCropParams(std::mt19937 &generator, double minScale, double maxScale, double minRatio, double maxRatio,
-                          int input_rows, int input_cols, int *top_indices, int *left_indices, int *crop_rows,
-                          int *crop_cols)
+static void GetCropParams(std::mt19937 &generator, double minScale, double maxScale, // NOSONAR: test data only.
+                          double minRatio, double maxRatio, int input_rows, int input_cols, int *top_indices,
+                          int *left_indices, int *crop_rows, int *crop_cols)
 {
     int          rows          = input_rows;
     int          cols          = input_cols;
@@ -146,7 +146,7 @@ static void RunTensorCorrectOutput(int srcWidth, int srcHeight, int dstWidth, in
     std::vector<std::vector<uint8_t>> srcVec(numberOfImages);
     int                               srcVecRowStride = srcWidth * fmt.planePixelStrideBytes(0);
 
-    std::default_random_engine randEng;
+    std::default_random_engine randEng; // NOSONAR: test data only.
 
     for (int i = 0; i < numberOfImages; ++i)
     {
@@ -189,7 +189,7 @@ static void RunTensorCorrectOutput(int srcWidth, int srcHeight, int dstWidth, in
 
     int dstVecRowStride = dstWidth * fmt.planePixelStrideBytes(0);
 
-    std::mt19937 generator(seed);
+    std::mt19937 generator(seed); // NOSONAR: test data only.
 
     for (int i = 0; i < numberOfImages; ++i)
     {
@@ -279,7 +279,7 @@ static void RunVarShapeCorrectOutput(int srcWidthBase, int srcHeightBase, int ds
     double maxRatio = 4.0 / 3;
 
     // Create input and output
-    std::default_random_engine    randEng;
+    std::default_random_engine    randEng; // NOSONAR: test data only.
     std::uniform_int_distribution rndSrcWidth(ScaledSize(srcWidthBase, 0.8), ScaledSize(srcWidthBase, 1.1));
     std::uniform_int_distribution rndSrcHeight(ScaledSize(srcHeightBase, 0.8), ScaledSize(srcHeightBase, 1.1));
 
@@ -345,7 +345,7 @@ static void RunVarShapeCorrectOutput(int srcWidthBase, int srcHeightBase, int ds
     EXPECT_EQ(cudaSuccess, cudaStreamSynchronize(stream));
     EXPECT_EQ(cudaSuccess, cudaStreamDestroy(stream));
 
-    std::mt19937 generator(seed);
+    std::mt19937 generator(seed); // NOSONAR: test data only.
 
     // Check test data against gold
     for (int i = 0; i < numberOfImages; ++i)
@@ -629,7 +629,7 @@ void RunVarShapeStrictHostReference(nvcv::ImageFormat fmt, int count, NVCVInterp
     batchDst.pushBack(dst.begin(), dst.end());
     cvcuda::RandomResizedCrop op(minScale, maxScale, minRatio, maxRatio, count, seed);
     // Reproduce the operator's seeded crop sequence, not security-sensitive randomness.
-    std::mt19937              generator(seed);
+    std::mt19937              generator(seed); // NOSONAR: test data only.
 
     // A late invalid image must be rejected before any preceding image consumes RNG state.
     nvcv::Image              invalidImage({1, 7}, fmt);
@@ -874,7 +874,7 @@ TEST_P(OpRandomResizedCropVarshape_Negative, infer_negative_parameter)
     double maxRatio = 4.0 / 3.0;
 
     // Create input and output
-    std::default_random_engine    randEng;
+    std::default_random_engine    randEng; // NOSONAR: test data only.
     std::uniform_int_distribution rndSrcWidth(ScaledSize(srcWidthBase, 0.8), ScaledSize(srcWidthBase, 1.1));
     std::uniform_int_distribution rndSrcHeight(ScaledSize(srcHeightBase, 0.8), ScaledSize(srcHeightBase, 1.1));
 

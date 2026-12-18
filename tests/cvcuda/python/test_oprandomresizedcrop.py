@@ -68,51 +68,60 @@ RNG = np.random.default_rng(0)
     ],
 )
 def test_op_random_resized_crop(input_args, out_shape, interp):
-    input = cvcuda.Tensor(*input_args)
+    input_tensor = cvcuda.Tensor(*input_args)
 
     if interp is None:
-        out = cvcuda.random_resized_crop(input, out_shape)
+        out = cvcuda.random_resized_crop(input_tensor, out_shape)
     else:
         out = cvcuda.random_resized_crop(
-            input, out_shape, min_scale, max_scale, min_ratio, max_ratio, interp, seed
+            input_tensor,
+            out_shape,
+            min_scale,
+            max_scale,
+            min_ratio,
+            max_ratio,
+            interp,
+            seed,
         )
-    assert out.layout == input.layout
+    assert out.layout == input_tensor.layout
     assert out.shape == out_shape
-    assert out.dtype == input.dtype
+    assert out.dtype == input_tensor.dtype
 
-    out = cvcuda.Tensor(out_shape, input.dtype, input.layout)
+    out = cvcuda.Tensor(out_shape, input_tensor.dtype, input_tensor.layout)
     if interp is None:
-        tmp = cvcuda.random_resized_crop_into(out, input)
+        tmp = cvcuda.random_resized_crop_into(out, input_tensor)
     else:
         tmp = cvcuda.random_resized_crop_into(
-            out, input, min_scale, max_scale, min_ratio, max_ratio, interp, seed
+            out, input_tensor, min_scale, max_scale, min_ratio, max_ratio, interp, seed
         )
     assert tmp is out
-    assert out.layout == input.layout
+    assert out.layout == input_tensor.layout
     assert out.shape == out_shape
-    assert out.dtype == input.dtype
+    assert out.dtype == input_tensor.dtype
 
     stream = cvcuda.Stream()
     if interp is None:
-        out = cvcuda.random_resized_crop(src=input, shape=out_shape, stream=stream)
+        out = cvcuda.random_resized_crop(
+            src=input_tensor, shape=out_shape, stream=stream
+        )
     else:
         out = cvcuda.random_resized_crop(
-            src=input, shape=out_shape, interp=interp, stream=stream
+            src=input_tensor, shape=out_shape, interp=interp, stream=stream
         )
-    assert out.layout == input.layout
+    assert out.layout == input_tensor.layout
     assert out.shape == out_shape
-    assert out.dtype == input.dtype
+    assert out.dtype == input_tensor.dtype
 
     if interp is None:
-        tmp = cvcuda.random_resized_crop_into(src=input, dst=out, stream=stream)
+        tmp = cvcuda.random_resized_crop_into(src=input_tensor, dst=out, stream=stream)
     else:
         tmp = cvcuda.random_resized_crop_into(
-            src=input, dst=out, interp=interp, stream=stream
+            src=input_tensor, dst=out, interp=interp, stream=stream
         )
     assert tmp is out
-    assert out.layout == input.layout
+    assert out.layout == input_tensor.layout
     assert out.shape == out_shape
-    assert out.dtype == input.dtype
+    assert out.dtype == input_tensor.dtype
 
 
 @pytest.mark.parametrize(
@@ -126,7 +135,7 @@ def test_op_random_resized_crop(input_args, out_shape, interp):
 )
 def test_op_random_resized_crop_varshape(max_input_size, max_output_size, interp):
 
-    input = util.create_image_batch(
+    input_tensor = util.create_image_batch(
         10, cvcuda.Format.RGBA8, max_size=max_input_size, max_random=256, rng=RNG
     )
 
@@ -139,10 +148,10 @@ def test_op_random_resized_crop_varshape(max_input_size, max_output_size, interp
         sizes.append([image.width, image.height])
 
     if interp is None:
-        out = cvcuda.random_resized_crop(input, sizes)
+        out = cvcuda.random_resized_crop(input_tensor, sizes)
     else:
         out = cvcuda.random_resized_crop(
-            src=input,
+            src=input_tensor,
             sizes=sizes,
             min_scale=min_scale,
             max_scale=max_scale,
@@ -152,17 +161,19 @@ def test_op_random_resized_crop_varshape(max_input_size, max_output_size, interp
             seed=seed,
         )
 
-    assert len(out) == len(input)
-    assert out.capacity == input.capacity
-    assert out.uniqueformat == input.uniqueformat
+    assert len(out) == len(input_tensor)
+    assert out.capacity == input_tensor.capacity
+    assert out.uniqueformat == input_tensor.uniqueformat
     assert out.maxsize <= max_output_size
 
     stream = cvcuda.Stream()
     if interp is None:
-        tmp = cvcuda.random_resized_crop_into(src=input, dst=base_output, stream=stream)
+        tmp = cvcuda.random_resized_crop_into(
+            src=input_tensor, dst=base_output, stream=stream
+        )
     else:
         tmp = cvcuda.random_resized_crop_into(
-            src=input,
+            src=input_tensor,
             dst=base_output,
             min_scale=min_scale,
             max_scale=max_scale,
@@ -173,9 +184,9 @@ def test_op_random_resized_crop_varshape(max_input_size, max_output_size, interp
             stream=stream,
         )
     assert tmp is base_output
-    assert len(base_output) == len(input)
-    assert out.capacity == input.capacity
-    assert out.uniqueformat == input.uniqueformat
+    assert len(base_output) == len(input_tensor)
+    assert out.capacity == input_tensor.capacity
+    assert out.uniqueformat == input_tensor.uniqueformat
     assert out.maxsize <= max_output_size
 
 

@@ -54,25 +54,25 @@ RNG = np.random.default_rng(0)
     ],
 )
 def test_op_flip(tensor_params, flip_code):
-    input = cvcuda.Tensor(*tensor_params)
+    input_data = cvcuda.Tensor(*tensor_params)
 
-    out = cvcuda.flip(input, flip_code)
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    out = cvcuda.flip(input_data, flip_code)
+    assert out.layout == input_data.layout
+    assert out.shape == input_data.shape
+    assert out.dtype == input_data.dtype
 
     stream = cvcuda.Stream()
-    out = cvcuda.Tensor(input.shape, input.dtype, input.layout)
+    out = cvcuda.Tensor(input_data.shape, input_data.dtype, input_data.layout)
     tmp = cvcuda.flip_into(
-        src=input,
+        src=input_data,
         dst=out,
         flipCode=flip_code,
         stream=stream,
     )
     assert tmp is out
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    assert out.layout == input_data.layout
+    assert out.shape == input_data.shape
+    assert out.dtype == input_data.dtype
 
 
 @pytest.mark.parametrize(
@@ -124,33 +124,33 @@ def test_op_flip(tensor_params, flip_code):
 )
 def test_op_flipvarshape(num_images, img_format, img_size, max_pixel, flip_code):
 
-    input = util.create_image_batch(
+    input_data = util.create_image_batch(
         num_images, img_format, size=img_size, max_random=max_pixel, rng=RNG
     )
 
-    flipCode = util.create_tensor(
+    flip_codes = util.create_tensor(
         (num_images, 1), np.int32, "NC", max_random=flip_code, rng=RNG
     )
 
-    out = cvcuda.flip(input, flipCode)
-    assert len(out) == len(input)
-    assert out.capacity == input.capacity
-    assert out.uniqueformat == input.uniqueformat
-    assert out.maxsize == input.maxsize
+    out = cvcuda.flip(input_data, flip_codes)
+    assert len(out) == len(input_data)
+    assert out.capacity == input_data.capacity
+    assert out.uniqueformat == input_data.uniqueformat
+    assert out.maxsize == input_data.maxsize
 
     stream = cvcuda.Stream()
-    out = util.clone_image_batch(input)
+    out = util.clone_image_batch(input_data)
     tmp = cvcuda.flip_into(
-        src=input,
+        src=input_data,
         dst=out,
-        flipCode=flipCode,
+        flipCode=flip_codes,
         stream=stream,
     )
     assert tmp is out
-    assert len(out) == len(input)
-    assert out.capacity == input.capacity
-    assert out.uniqueformat == input.uniqueformat
-    assert out.maxsize == input.maxsize
+    assert len(out) == len(input_data)
+    assert out.capacity == input_data.capacity
+    assert out.uniqueformat == input_data.uniqueformat
+    assert out.maxsize == input_data.maxsize
 
 
 def _flip_params(dtype, layout, channels):

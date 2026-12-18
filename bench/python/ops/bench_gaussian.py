@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import cvcuda  # noqa: E402
 from python_bench_utils import (  # noqa: E402
+    get_layout,
     get_input_kind,
     parse_shape,
     get_dtype,
@@ -45,10 +46,7 @@ def gaussian(state):
     sigma = state.get_float64("sigma")
     border = get_border_type(state.get_string("border"))
     input_kind = get_input_kind(state.get_string("inputKind"))
-    try:
-        layout = state.get_string("layout")
-    except (KeyError, RuntimeError):
-        layout = "NHWC"
+    layout = get_layout(state)
     device_id = state.get_device()
     nc = get_num_channels(dtype_str)
 
@@ -80,16 +78,36 @@ def gaussian(state):
 
     if is_fake_planar:
         src = create_tensor(
-            (N, nc, H, W), dtype_str, device_id, layout="NCHW", fill_mode="checkerboard"
+            (N, nc, H, W),
+            dtype_str,
+            device_id,
+            layout="NCHW",
+            fill_mode="checkerboard",
+            native_allocation=True,
         )
         inter_src = create_tensor(
-            (N, H, W, nc), dtype_str, device_id, layout="NHWC", fill_mode=0
+            (N, H, W, nc),
+            dtype_str,
+            device_id,
+            layout="NHWC",
+            fill_mode=0,
+            native_allocation=True,
         )
         inter_dst = create_tensor(
-            (N, H, W, nc), dtype_str, device_id, layout="NHWC", fill_mode=0
+            (N, H, W, nc),
+            dtype_str,
+            device_id,
+            layout="NHWC",
+            fill_mode=0,
+            native_allocation=True,
         )
         dst = create_tensor(
-            (N, nc, H, W), dtype_str, device_id, layout="NCHW", fill_mode=0
+            (N, nc, H, W),
+            dtype_str,
+            device_id,
+            layout="NCHW",
+            fill_mode=0,
+            native_allocation=True,
         )
 
         def run_fake(launch):
@@ -110,10 +128,20 @@ def gaussian(state):
     if input_kind == "Tensor":  # Tensor mode
         tensor_shape = (N, nc, H, W) if is_planar else (N, H, W, nc)
         src = create_tensor(
-            tensor_shape, dtype_str, device_id, layout=layout, fill_mode="checkerboard"
+            tensor_shape,
+            dtype_str,
+            device_id,
+            layout=layout,
+            fill_mode="checkerboard",
+            native_allocation=True,
         )
         dst = create_tensor(
-            tensor_shape, dtype_str, device_id, layout=layout, fill_mode=0
+            tensor_shape,
+            dtype_str,
+            device_id,
+            layout=layout,
+            fill_mode=0,
+            native_allocation=True,
         )
 
         def run(launch):

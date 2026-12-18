@@ -78,7 +78,7 @@ Laplacian Edge Detection
 .. literalinclude:: ../../../../samples/operators/laplacian.py
    :language: python
    :start-after: docs_tag: begin_laplacian
-   :end-before: docs_tag: end_laplacian
+   :end-before: End of the laplacian sample.
    :dedent:
 
 Key points:

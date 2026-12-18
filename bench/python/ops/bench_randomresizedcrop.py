@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import cvcuda  # noqa: E402
 from python_bench_utils import (  # noqa: E402
+    get_layout,
     get_input_kind,
     parse_shape,
     get_dtype,
@@ -45,10 +46,7 @@ def randomresizedcrop(state):
     dtype = get_dtype(dtype_str)
     nc = get_num_channels(dtype_str)
     interp = get_interpolation_type(state.get_string("interpolation"))
-    try:
-        layout = state.get_string("layout")
-    except (KeyError, RuntimeError):
-        layout = "NHWC"
+    layout = get_layout(state)
     resize_type = state.get_string("resizeType")
     input_kind = get_input_kind(state.get_string("inputKind"))
     device_id = state.get_device()
@@ -68,9 +66,9 @@ def randomresizedcrop(state):
         return None
 
     if resize_type == "EXPAND":
-        dst_H, dst_W = H * 2, W * 2
+        dst_height, dst_width = H * 2, W * 2
     elif resize_type == "CONTRACT":
-        dst_H, dst_W = H // 2, W // 2
+        dst_height, dst_width = H // 2, W // 2
     else:
         state.skip(f"Invalid resizeType: {resize_type}")
         return None
@@ -83,7 +81,7 @@ def randomresizedcrop(state):
 
     dtype_size = get_dtype_size(dtype_str)
     src_bytes = N * H * W * dtype_size
-    dst_bytes = N * dst_H * dst_W * dtype_size
+    dst_bytes = N * dst_height * dst_width * dtype_size
     if is_fake_planar:
         # reformat(NCHW->NHWC) + random_resized_crop + reformat(NHWC->NCHW)
         state.add_global_memory_reads(2 * src_bytes + dst_bytes)
@@ -102,10 +100,10 @@ def randomresizedcrop(state):
             (N, H, W, nc), dtype, device_id, layout="NHWC", fill_mode=0
         )
         inter_dst = create_tensor(
-            (N, dst_H, dst_W, nc), dtype, device_id, layout="NHWC", fill_mode=0
+            (N, dst_height, dst_width, nc), dtype, device_id, layout="NHWC", fill_mode=0
         )
         dst = create_tensor(
-            (N, nc, dst_H, dst_W), dtype, device_id, layout="NCHW", fill_mode=0
+            (N, nc, dst_height, dst_width), dtype, device_id, layout="NCHW", fill_mode=0
         )
 
         def run_fake(launch):
@@ -128,7 +126,11 @@ def randomresizedcrop(state):
 
     if input_kind == "Tensor":  # Tensor mode
         input_shape = (N, nc, H, W) if is_planar else (N, H, W, nc)
-        dst_shape = (N, nc, dst_H, dst_W) if is_planar else (N, dst_H, dst_W, nc)
+        dst_shape = (
+            (N, nc, dst_height, dst_width)
+            if is_planar
+            else (N, dst_height, dst_width, nc)
+        )
         src = create_tensor(
             input_shape, dtype, device_id, layout=layout, fill_mode="checkerboard"
         )
@@ -144,7 +146,7 @@ def randomresizedcrop(state):
             fill_mode="checkerboard",
         )
         dst = create_image_batch_varshape(
-            (N, dst_H, dst_W, nc),
+            (N, dst_height, dst_width, nc),
             0,
             img_format,
             dtype,

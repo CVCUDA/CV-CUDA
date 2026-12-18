@@ -7,7 +7,7 @@
 # enum_compat intentionally exposes pybind11-style enum classes rather than
 # enum.Enum subclasses. Describe their protocol and members explicitly because
 # nanobind.stubgen otherwise treats the detached wrapper instances as integers.
-^cvcuda\.(AdaptiveThresholdType|Border|ChannelManip|ClockFormat|ColorConversion|ColorSpec|ConnectivityType|HistogramEq|Interp|LABEL|LabelMaskType|Matcher|MorphologyType|Norm|NormalizeFlags|Remap|Round|SIFT|ThreadScope|ThresholdType)\.__prefix__$:
+^cvcuda\.(AdaptiveThresholdType|AlphaType|Border|ChannelManip|ClockFormat|ColorConversion|ColorSpec|ConnectivityType|HistogramEq|Interp|LABEL|LabelMaskType|Matcher|MorphologyType|Norm|NormalizeFlags|Remap|Round|SIFT|ThreadScope|ThresholdType)\.__prefix__$:
     \from typing import Any, ClassVar, SupportsIndex, SupportsInt
     __members__: ClassVar[dict[str, \1]]
     def __init__(self, value: SupportsInt | SupportsIndex) -> None: ...
@@ -23,14 +23,19 @@
     @property
     def value(self) -> int: ...
 
-^cvcuda\.(AdaptiveThresholdType|Border|ChannelManip|ClockFormat|ColorConversion|ColorSpec|ConnectivityType|HistogramEq|Interp|LABEL|LabelMaskType|Matcher|MorphologyType|Norm|NormalizeFlags|Remap|Round|SIFT|ThreadScope|ThresholdType)\.(name|value)$:
+^cvcuda\.(AdaptiveThresholdType|AlphaType|Border|ChannelManip|ClockFormat|ColorConversion|ColorSpec|ConnectivityType|HistogramEq|Interp|LABEL|LabelMaskType|Matcher|MorphologyType|Norm|NormalizeFlags|Remap|Round|SIFT|ThreadScope|ThresholdType)\.(name|value)$:
 
-^cvcuda\.(AdaptiveThresholdType|Border|ChannelManip|ClockFormat|ColorConversion|ColorSpec|ConnectivityType|HistogramEq|Interp|LABEL|LabelMaskType|Matcher|MorphologyType|Norm|NormalizeFlags|Remap|Round|SIFT|ThreadScope|ThresholdType)\.([A-Z][A-Za-z0-9_]*|mRGBA2RGBA)$:
+^cvcuda\.(AdaptiveThresholdType|AlphaType|Border|ChannelManip|ClockFormat|ColorConversion|ColorSpec|ConnectivityType|HistogramEq|Interp|LABEL|LabelMaskType|Matcher|MorphologyType|Norm|NormalizeFlags|Remap|Round|SIFT|ThreadScope|ThresholdType)\.([A-Z][A-Za-z0-9_]*|mRGBA2RGBA)$:
     \from typing import ClassVar
     \2: ClassVar[\1]
 ^cvcuda\.Format\.(_?[0-9A-Z][A-Za-z0-9_]*)$:
     \from typing import ClassVar
     \1: ClassVar[Format]
+
+# BF16 has no NumPy dtype spelling; scalar and packed constants stay Type values.
+^cvcuda\.Type\.(BF16|_[234]BF16)$:
+    \from typing import ClassVar
+    \1: ClassVar[Type]
 
 ^cvcuda\.Type\.(_[234][0-9A-Z]*)$:
     \from typing import ClassVar

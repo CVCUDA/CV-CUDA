@@ -55,6 +55,16 @@ constexpr int kAnglePitch       = static_cast<int>(kMinAreaEachAngleStride * siz
 // slot is kept so the allocation stays byte-identical to the legacy operator's.
 constexpr int kContourPitch = (kMaxRotateDegrees + 1) * kAnglePitch;
 
+[[maybe_unused]] static __device__ __forceinline__ void AtomicMinNoReturn(int *address, int value)
+{
+    asm volatile("red.global.min.s32 [%0], %1;" : : "l"(address), "r"(value) : "memory");
+}
+
+[[maybe_unused]] static __device__ __forceinline__ void AtomicMaxNoReturn(int *address, int value)
+{
+    asm volatile("red.global.max.s32 [%0], %1;" : : "l"(address), "r"(value) : "memory");
+}
+
 __global__ void ResetRotatedPointsBuf(cuda::Tensor3DWrap<int> rotatedPointsTensor, const int numOfDegrees)
 {
     int contourIdx = blockIdx.x;
@@ -98,13 +108,13 @@ __global__ void CalculateRotateArea(cuda::Tensor3DWrap<T>   inContourPointsData,
         int   px_rot    = (px * cos_coeff) - (py * sin_coeff);
         int   py_rot    = (px * sin_coeff) + (py * cos_coeff);
         //xmin
-        atomicMin(rotatedPointsTensor.ptr(contourIdx, angleIdx, 0), px_rot);
+        AtomicMinNoReturn(rotatedPointsTensor.ptr(contourIdx, angleIdx, 0), px_rot);
         //ymin
-        atomicMin(rotatedPointsTensor.ptr(contourIdx, angleIdx, 1), py_rot);
+        AtomicMinNoReturn(rotatedPointsTensor.ptr(contourIdx, angleIdx, 1), py_rot);
         //xmax
-        atomicMax(rotatedPointsTensor.ptr(contourIdx, angleIdx, 2), px_rot);
+        AtomicMaxNoReturn(rotatedPointsTensor.ptr(contourIdx, angleIdx, 2), px_rot);
         //ymax
-        atomicMax(rotatedPointsTensor.ptr(contourIdx, angleIdx, 3), py_rot);
+        AtomicMaxNoReturn(rotatedPointsTensor.ptr(contourIdx, angleIdx, 3), py_rot);
 
         __threadfence();
         int rectWidth

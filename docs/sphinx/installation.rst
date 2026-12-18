@@ -335,7 +335,8 @@ The central ``build.sh`` script is used to build the project, Python bindings an
 - ``-DPUBLIC_API_COMPILERS='gcc-10;gcc-11;clang-11;clang-14'``: Select compilers for public API compatibility checks (default: gcc-11, clang-11, clang-14)
 - ``-DDOC_PYTHON_VERSION='3.11'``: Override Python version for documentation build (default: system Python)
 - ``-DENABLE_SANITIZER=1|0``: Enable/disable address sanitizer (default: disabled)
-- ``-DCMAKE_CUDA_COMPILER=/path/to/nvcc``: Override CUDA compiler (default: /usr/local/cuda/bin/nvcc)
+- ``-DCMAKE_CUDA_COMPILER=/path/to/nvcc``: Override CUDA compiler (default: /usr/local/cuda/bin/nvcc). NVCC is always the CUDA compiler; this does not change the host compiler.
+- ``-DCMAKE_CUDA_HOST_COMPILER=/path/to/host-compiler``: Override the compiler NVCC uses for host code (``-ccbin``). By default it follows the selected C++ compiler (see ``CC``/``CXX``); the ``CUDAHOSTCXX`` environment variable is also honored unless this is set.
 - ``-DCMAKE_CUDA_ARCHITECTURES=<list>``: Override the complete CUDA architecture list. On x86_64,
   the generated default builds native SM75, SM80, and SM90 code (plus SM100 and SM120 with CUDA
   12.8 or newer). Performance-sensitive SM86 and SM89 kernels are added separately without
@@ -351,7 +352,13 @@ All boolean options accept both numeric (``0``/``1``) and CMake boolean values (
 
 **Environment Variables:**
 
-- ``CC``, ``CXX``: Specify C/C++ compilers (default: auto-detected gcc-11 or newer)
+- ``CC``, ``CXX``: Override the C/C++ host compilers. Without explicit compiler
+  or toolchain settings, CV-CUDA requires ``clang`` and ``clang++`` on PATH; it
+  does not silently fall back to GCC. NVCC checks host-compiler compatibility.
+  Set both variables to select a matching pair. A partial override leaves the
+  other language to CMake's native selection. An explicit toolchain file opts
+  out of CV-CUDA's default, even if it does not name compilers.
+- ``CUDAHOSTCXX``: Override the compiler NVCC uses for host code, taking precedence over the default that follows ``CXX``. Ignored when ``CMAKE_CUDA_HOST_COMPILER`` is set.
 - ``CUDAARCHS``: Set the complete CUDA architecture list when
   ``CMAKE_CUDA_ARCHITECTURES`` is not already cached. The value is not combined with CV-CUDA's
   generated defaults.
@@ -372,8 +379,15 @@ All boolean options accept both numeric (``0``/``1``) and CMake boolean values (
     # Release build without tests
     build.sh release -DBUILD_TESTS=0
 
-    # Build with specific compiler
+    # Default build selects the clang/clang++ pair on PATH as host compiler
+    build.sh
+
+    # Build with a specific GCC toolchain (overrides the Clang default)
     CC=gcc-12 CXX=g++-12 build.sh
+
+    # Pin the host compiler NVCC passes to a specific clang++ (clang++-14 is
+    # valid across the full supported CUDA matrix; clang++-17 exceeds CUDA 12.2's ceiling)
+    CUDAHOSTCXX=clang++-14 build.sh
 
     # Build with specific CUDA 13 version
     build.sh -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13/bin/nvcc

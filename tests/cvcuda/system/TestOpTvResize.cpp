@@ -4,8 +4,12 @@
  */
 
 #include "Definitions.hpp"
+#include "TvResizeAntialiasIntegerGold.hpp"
 #include "TvResizeFixtures.hpp"
 #include "TvResizeGold.hpp"
+#include "TvResizeNonAntialiasFloatGold.hpp"
+#include "TvResizeNonAntialiasIntegerGold.hpp"
+#include "TvResizeScalarLinearGold.hpp"
 
 #include <common/TypedTests.hpp>
 #include <cvcuda/OpReformat.hpp>
@@ -17,15 +21,42 @@
 #include <nvcv/Tensor.hpp>
 #include <nvcv/TensorData.hpp>
 
+#include <cvcuda/priv/TvResizeIndex.cuh>
+
 #include <array>
 #include <climits>
 #include <memory>
 #include <numeric>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <tuple>
 
 namespace {
+
+TEST(OpTvResize, signed_spatial_launch_domain)
+{
+    namespace index = cvcuda::priv::tvresize_index;
+    for (unsigned int stride : {1u, 512u, 8192u})
+    {
+        int height = int64_t{INT_MAX} - stride + 1;
+        EXPECT_TRUE(index::SignedSpatialDomain<2>(height, INT_MAX - 1, stride));
+        EXPECT_TRUE(index::SignedSpatialDomain<4>(height, INT_MAX - 3, stride));
+        EXPECT_FALSE(index::SignedSpatialDomain<2>(height, INT_MAX, stride));
+        EXPECT_FALSE(index::SignedSpatialDomain<4>(height, INT_MAX - 2, stride));
+        if (stride > 1)
+        {
+            EXPECT_FALSE(index::SignedSpatialDomain<2>(height + 1, 720, stride));
+            EXPECT_FALSE(index::SignedSpatialDomain<4>(height + 1, 720, stride));
+        }
+        EXPECT_EQ(stride == 1, index::SignedSpatialDomain<2>(INT_MAX, 720, stride));
+        EXPECT_EQ(stride == 1, index::SignedSpatialDomain<4>(INT_MAX, 720, stride));
+        EXPECT_TRUE(index::SignedSpatialDomain<2>(720, 1280, stride));
+        EXPECT_TRUE(index::SignedSpatialDomain<4>(720, 1280, stride));
+    }
+    EXPECT_FALSE(index::SignedSpatialDomain<2>(1, 1, UINT_MAX));
+    EXPECT_FALSE(index::SignedSpatialDomain<4>(1, 1, UINT_MAX));
+}
 
 struct Family
 {
@@ -249,6 +280,150 @@ struct GuardedTensor
     }
 };
 
+struct WideStrideTensor
+{
+    static constexpr size_t  kWindow     = 256;
+    static constexpr size_t  kGuard      = 16;
+    static constexpr int64_t kWideOffset = INT64_C(4294967552);
+    static constexpr size_t  kAllocation = static_cast<size_t>(kWideOffset) + 65536;
+
+    nvcv::Tensor tensor;
+    uint8_t     *allocation;
+    int          samples;
+    int          height;
+    int          width;
+    int          channels;
+    int          element;
+    bool         planar;
+    int64_t      row = kWindow;
+    int64_t      plane;
+    int64_t      sample;
+
+    WideStrideTensor(uint8_t *storage, const char *layout, nvcv::DataType dtype, int sourceHeight, int sourceWidth,
+                     int sourceChannels, bool wide)
+        : allocation(storage)
+        , samples(layout[0] == 'N' ? 2 : 1)
+        , height(sourceHeight)
+        , width(sourceWidth)
+        , channels(sourceChannels)
+        , element(dtype.strideBytes())
+        , planar(std::string(layout).find("CHW") != std::string::npos)
+        , plane(row * height + kWindow)
+        , sample(plane * (planar ? channels : 1) + kWindow)
+    {
+        if (wide)
+        {
+            if (samples > 1)
+                sample = kWideOffset;
+            else if (planar)
+                plane = kWideOffset;
+            else
+                row = kWideOffset / (height - 1);
+        }
+        nvcv::TensorLayout      layoutInfo(layout);
+        std::array<int64_t, 4>  shape{};
+        NVCVTensorBufferStrided buffer{};
+        buffer.basePtr = reinterpret_cast<NVCVByte *>(allocation + kGuard);
+        for (int axisIndex = 0; axisIndex < layoutInfo.rank(); ++axisIndex)
+        {
+            char axis        = layoutInfo[axisIndex];
+            shape[axisIndex] = AxisExtent(axis, samples, height, width, channels);
+            buffer.strides[axisIndex]
+                = AxisExtent(axis, sample, row, element * (planar ? 1 : channels), planar ? plane : element);
+        }
+        tensor = nvcv::TensorWrapData(
+            nvcv::TensorDataStridedCuda(nvcv::TensorShape(shape.data(), layoutInfo.rank(), layoutInfo), dtype, buffer));
+    }
+
+    size_t Offset(int batch, int rowIndex, int planeIndex) const
+    {
+        return static_cast<size_t>(batch * sample + rowIndex * row + (planar ? planeIndex * plane : 0));
+    }
+
+    template<class PixelType>
+    void Set(const std::vector<PixelType> &values)
+    {
+        ASSERT_EQ(static_cast<size_t>(samples) * height * width * channels, values.size());
+        int planes     = planar ? channels : 1;
+        int components = planar ? 1 : channels;
+        for (int windowIndex = 0; windowIndex < samples * planes * height; ++windowIndex)
+        {
+            int                          batch      = windowIndex / (planes * height);
+            int                          planeIndex = (windowIndex / height) % planes;
+            int                          rowIndex   = windowIndex % height;
+            std::array<uint8_t, kWindow> window;
+            window.fill(GuardedTensor::kSentinel);
+            for (int column = 0; column < width; ++column)
+                for (int component = 0; component < components; ++component)
+                {
+                    int    channel = planar ? planeIndex : component;
+                    size_t index
+                        = ((static_cast<size_t>(batch) * height + rowIndex) * width + column) * channels + channel;
+                    size_t offset = kGuard + (column * components + component) * sizeof(PixelType);
+                    std::memcpy(window.data() + offset, &values[index], sizeof(PixelType));
+                }
+            ASSERT_EQ(cudaSuccess, cudaMemcpy(allocation + Offset(batch, rowIndex, planeIndex), window.data(),
+                                              window.size(), cudaMemcpyHostToDevice));
+        }
+        ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(nullptr));
+    }
+
+    template<class PixelType>
+    std::vector<PixelType> Get() const
+    {
+        std::vector<PixelType> values(static_cast<size_t>(samples) * height * width * channels);
+        int                    planes     = planar ? channels : 1;
+        int                    components = planar ? 1 : channels;
+        size_t                 rowBytes   = static_cast<size_t>(width) * components * sizeof(PixelType);
+        for (int windowIndex = 0; windowIndex < samples * planes * height; ++windowIndex)
+        {
+            int                          batch      = windowIndex / (planes * height);
+            int                          planeIndex = (windowIndex / height) % planes;
+            int                          rowIndex   = windowIndex % height;
+            std::array<uint8_t, kWindow> window{};
+            auto status = cudaMemcpy(window.data(), allocation + Offset(batch, rowIndex, planeIndex), window.size(),
+                                     cudaMemcpyDeviceToHost);
+            EXPECT_EQ(cudaSuccess, status);
+            if (status != cudaSuccess)
+                return {};
+            for (size_t byte = 0; byte < window.size(); ++byte)
+                if (byte < kGuard || byte >= kGuard + rowBytes)
+                {
+                    EXPECT_EQ(GuardedTensor::kSentinel, window[byte]) << "row guard byte " << byte;
+                }
+            for (int column = 0; column < width; ++column)
+                for (int component = 0; component < components; ++component)
+                {
+                    int    channel = planar ? planeIndex : component;
+                    size_t index
+                        = ((static_cast<size_t>(batch) * height + rowIndex) * width + column) * channels + channel;
+                    size_t offset = kGuard + (column * components + component) * sizeof(PixelType);
+                    std::memcpy(&values[index], window.data() + offset, sizeof(PixelType));
+                }
+        }
+        return values;
+    }
+
+    nvcv::Image AsImage(nvcv::ImageFormat format) const
+    {
+        nvcv::ImageDataStridedCuda::Buffer buffer{};
+        buffer.numPlanes           = 1;
+        buffer.planes[0].basePtr   = reinterpret_cast<NVCVByte *>(allocation + kGuard);
+        buffer.planes[0].width     = width;
+        buffer.planes[0].height    = height;
+        buffer.planes[0].rowStride = static_cast<int32_t>(row);
+        return nvcv::ImageWrapData(nvcv::ImageDataStridedCuda(format, buffer));
+    }
+};
+
+template<class PixelType>
+void SetWideBuffers(WideStrideTensor &source, WideStrideTensor &destination, const std::vector<PixelType> &input,
+                    size_t outputSize)
+{
+    ASSERT_NO_FATAL_FAILURE(source.Set(input));
+    ASSERT_NO_FATAL_FAILURE(destination.Set(std::vector<PixelType>(outputSize)));
+}
+
 enum class Pattern
 {
     Random,
@@ -305,7 +480,7 @@ float PatternValue(Pattern pattern, size_t i, int h, int w, int channels, unsign
 template<class T>
 std::vector<T> Input(int h, int w, int channels, unsigned seed, Pattern pattern = Pattern::Random)
 {
-    std::mt19937   generator(seed);
+    std::mt19937   generator(seed); // NOSONAR: test data only.
     std::vector<T> values(size_t(h) * w * channels);
     size_t         i = 0;
     for (T &value : values)
@@ -339,7 +514,8 @@ std::string DifferenceContext(const std::vector<T> &gold, const std::vector<T> &
 
 template<class T>
 void RunTensor(const char *layout, int channels, Family family, int sh = 13, int sw = 17, int dh = 7, int dw = 11,
-               Pattern pattern = Pattern::Random, int batches = 0, bool padded = true)
+               Pattern pattern = Pattern::Random, int batches = 0, bool padded = true, int inputOffset = 0,
+               int outputOffset = 0, int rowPadding = 0, bool exact = false)
 {
     int n = batches;
     if (!n)
@@ -348,8 +524,8 @@ void RunTensor(const char *layout, int channels, Family family, int sh = 13, int
                                       << " AA=" << family.aa << " " << sw << "x" << sh << "->" << dw << "x" << dh
                                       << " pattern=" << int(pattern) << " dtype=" << Dtype<T>());
     Stream                      stream;
-    GuardedTensor               input(layout, Dtype<T>(), n, sh, sw, channels, padded);
-    GuardedTensor               output(layout, Dtype<T>(), n, dh, dw, channels, padded);
+    GuardedTensor               input(layout, Dtype<T>(), n, sh, sw, channels, padded, inputOffset, rowPadding);
+    GuardedTensor               output(layout, Dtype<T>(), n, dh, dw, channels, padded, outputOffset, rowPadding);
     std::vector<std::vector<T>> inputs(n);
     for (int b = 0; b < n; ++b)
     {
@@ -368,10 +544,20 @@ void RunTensor(const char *layout, int channels, Family family, int sh = 13, int
     {
         auto gold   = tvgold::Resize(inputs[b], sh, sw, dh, dw, channels, family.mode, family.aa);
         auto actual = output.Get<T>(b);
+        if constexpr (std::is_integral_v<T>)
+        {
+            if (exact && family.aa)
+                gold = tvaa1integergold::Resize(inputs[b], sh, sw, dh, dw, channels, family.mode);
+            else if (exact && !tvgold::Nearest(family.mode))
+                gold = tvnoaaintegergold::Resize(inputs[b], sh, sw, dh, dw, channels, family.mode);
+        }
         tvfixture::Export(layout, channels, b, n, padded, sh, sw, dh, dw, family.mode, family.aa, int(pattern),
                           inputs[b], gold, actual);
-        EXPECT_TRUE(tvgold::WithinTolerance(gold, actual, family.mode, family.aa, sh == dh && sw == dw))
-            << "sample=" << b << " " << DifferenceContext(gold, actual);
+        if (exact)
+            EXPECT_EQ(gold, actual) << "sample=" << b << " " << DifferenceContext(gold, actual);
+        else
+            EXPECT_TRUE(tvgold::WithinTolerance(gold, actual, family.mode, family.aa, sh == dh && sw == dw))
+                << "sample=" << b << " " << DifferenceContext(gold, actual);
     }
     output.CheckPadding();
     input.Download();
@@ -444,6 +630,836 @@ void RunLayoutChannels(const char *layout, Family family, bool padded)
 }
 
 NVCV_TYPED_TEST_SUITE(OpTvResize, ::testing::Types<uint8_t, uint16_t, int16_t, __half, float>);
+
+template<class T>
+void CheckFloatOutputGold(Stream &stream, cvcuda::TvResize &op, const char *layout, Family family,
+                          std::array<int, 4> size)
+{
+    auto [sh, sw, dh, dw] = size;
+    int n                 = layout[0] == 'N' ? 2 : 1;
+    int channels          = std::string(layout).find("CHW") != std::string::npos ? 5 : 3;
+    SCOPED_TRACE(::testing::Message() << layout << " mode=" << family.mode << " AA=" << family.aa << " " << sh << "x"
+                                      << sw << "->" << dh << "x" << dw);
+    GuardedTensor                   input(layout, Dtype<T>(), n, sh, sw, channels);
+    GuardedTensor                   output(layout, nvcv::TYPE_F32, n, dh, dw, channels);
+    std::vector<std::vector<float>> floats(n);
+    for (int b = 0; b < n; ++b)
+    {
+        auto pixels = Input<T>(sh, sw, channels, 1234 + b);
+        input.Set(b, pixels);
+        output.Set(b, std::vector<float>(size_t(dh) * dw * channels));
+        for (auto value : pixels) floats[b].push_back(tvgold::Float(value));
+    }
+    input.Upload();
+    auto workspace
+        = cvcuda::AllocateWorkspace(op.getWorkspaceRequirements(n, sh, sw, dh, dw, channels, family.mode, family.aa));
+    op(stream.value, workspace.get(), input.tensor, output.tensor, family.mode, family.aa);
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream.value));
+    output.Download();
+    for (int b = 0; b < n; ++b)
+    {
+        auto gold   = tvgold::Resize(floats[b], sh, sw, dh, dw, channels, family.mode, family.aa);
+        auto actual = output.Get<float>(b);
+        EXPECT_TRUE(tvgold::WithinTolerance(gold, actual, family.mode, family.aa, sh == dh && sw == dw))
+            << DifferenceContext(gold, actual);
+    }
+    output.CheckPadding();
+    input.Download();
+    for (int b = 0; b < n; ++b)
+    {
+        auto unchanged = input.Get<T>(b);
+        auto expected  = Input<T>(sh, sw, channels, 1234 + b);
+        EXPECT_EQ(0, std::memcmp(expected.data(), unchanged.data(), expected.size() * sizeof(T)));
+    }
+    input.CheckPadding();
+}
+
+TYPED_TEST(OpTvResize, tensor_float_output_independent_gold)
+{
+    const std::array<std::array<int, 4>, 10> sizes{
+        {{13, 17, 7, 11},
+         {7, 11, 13, 17},
+         {13, 17, 13, 11},
+         {13, 17, 7, 17},
+         {1, 9, 5, 1},
+         {7, 11, 7, 11},
+         {37, 53, 19, 23},
+         {37, 53, 20, 24},
+         {65, 97, 3, 4},
+         {65, 97, 1, 1}}
+    };
+    Stream           stream;
+    cvcuda::TvResize op;
+    for (const char *layout : kLayouts)
+        for (auto family : kQueryFamilies)
+            for (auto size : sizes)
+                ASSERT_NO_FATAL_FAILURE(CheckFloatOutputGold<TypeParam>(stream, op, layout, family, size));
+}
+
+template<class T>
+void CheckFloatAlignedWorkspace(Stream &stream, cvcuda::TvResize &operation, const char *layout,
+                                NVCVInterpolationType mode, int channels)
+{
+    for (auto size : {
+             std::array<int, 4>{37, 53, 20, 24},
+             {19, 23, 36, 48}
+    })
+        for (size_t offset : {4, 8, 12})
+        {
+            auto [sh, sw, dh, dw] = size;
+            SCOPED_TRACE(::testing::Message() << layout << " mode=" << mode << " C=" << channels << " offset=" << offset
+                                              << " " << sh << "x" << sw << "->" << dh << "x" << dw);
+            GuardedTensor source(layout, Dtype<T>(), 1, sh, sw, channels, false);
+            GuardedTensor output(layout, nvcv::TYPE_F32, 1, dh, dw, channels, false);
+            output.Set(0, std::vector<float>(size_t(dh) * dw * channels));
+            auto pixels = Input<T>(sh, sw, channels, 1234);
+            source.Set(0, pixels);
+            source.Upload();
+            auto requirements = operation.getWorkspaceRequirements(1, sh, sw, dh, dw, channels, mode, true);
+            ASSERT_EQ(alignof(float), requirements.cudaMem.alignment);
+            auto padded = requirements;
+            padded.cudaMem.size += alignof(float4);
+            auto storage           = cvcuda::AllocateWorkspace(padded);
+            auto workspace         = storage.get();
+            workspace.cudaMem.data = static_cast<unsigned char *>(workspace.cudaMem.data) + offset;
+            workspace.cudaMem.req  = requirements.cudaMem;
+            ASSERT_NE(0U, reinterpret_cast<uintptr_t>(workspace.cudaMem.data) % alignof(float4));
+            operation(stream.value, workspace, source.tensor, output.tensor, mode, true);
+            ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream.value));
+            output.Download();
+            std::vector<float> floats;
+            for (auto value : pixels) floats.push_back(tvgold::Float(value));
+            auto gold   = tvgold::Resize(floats, sh, sw, dh, dw, channels, mode, true);
+            auto actual = output.Get<float>(0);
+            EXPECT_TRUE(tvgold::WithinTolerance(gold, actual, mode, true)) << DifferenceContext(gold, actual);
+            output.CheckPadding();
+        }
+}
+
+TYPED_TEST(OpTvResize, tensor_float_output_accepts_float_aligned_workspace)
+{
+    Stream           stream;
+    cvcuda::TvResize operation;
+    for (const char *layout : kLayouts)
+        for (auto mode : {NVCV_INTERP_LINEAR, NVCV_INTERP_CUBIC})
+            for (int channels : {1, 3, 4})
+                ASSERT_NO_FATAL_FAILURE(
+                    CheckFloatAlignedWorkspace<TypeParam>(stream, operation, layout, mode, channels));
+}
+
+template<class T>
+void CheckFloatOutputGraphReplay(Stream &stream, cvcuda::TvResize &op, Family family, bool padded, int channels)
+{
+    SCOPED_TRACE(::testing::Message() << "C=" << channels << " AA=" << family.aa << " mode=" << family.mode
+                                      << " padded=" << padded);
+    GuardedTensor interleaved("NHWC", Dtype<T>(), 2, 37, 53, channels, padded);
+    GuardedTensor planar("NCHW", Dtype<T>(), 2, 37, 53, channels, padded);
+    GuardedTensor interleavedOutput("NHWC", nvcv::TYPE_F32, 2, 20, 24, channels, padded);
+    GuardedTensor planarOutput("NCHW", nvcv::TYPE_F32, 2, 20, 24, channels, padded);
+    for (int b = 0; b < 2; ++b)
+    {
+        interleavedOutput.Set(b, std::vector<float>(20 * 24 * channels));
+        planarOutput.Set(b, std::vector<float>(20 * 24 * channels));
+    }
+    auto ws1
+        = cvcuda::AllocateWorkspace(op.getWorkspaceRequirements(2, 37, 53, 20, 24, channels, family.mode, family.aa));
+    auto ws2
+        = cvcuda::AllocateWorkspace(op.getWorkspaceRequirements(2, 37, 53, 20, 24, channels, family.mode, family.aa));
+    // Warm operator/workspace events before graph capture on a nondefault stream.
+    op(stream.value, ws1.get(), interleaved.tensor, interleavedOutput.tensor, family.mode, family.aa);
+    op(stream.value, ws2.get(), planar.tensor, planarOutput.tensor, family.mode, family.aa);
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream.value));
+    cudaGraph_t     graph      = nullptr;
+    cudaGraphExec_t executable = nullptr;
+    ASSERT_EQ(cudaSuccess, cudaStreamBeginCapture(stream.value, cudaStreamCaptureModeGlobal));
+    op(stream.value, ws1.get(), interleaved.tensor, interleavedOutput.tensor, family.mode, family.aa);
+    op(stream.value, ws2.get(), planar.tensor, planarOutput.tensor, family.mode, family.aa);
+    ASSERT_EQ(cudaSuccess, cudaStreamEndCapture(stream.value, &graph));
+    ASSERT_EQ(cudaSuccess, cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0));
+    for (int replay = 0; replay < 2; ++replay)
+    {
+        std::array<std::vector<float>, 2> values;
+        for (int b = 0; b < 2; ++b)
+        {
+            auto pixels = Input<T>(37, 53, channels, 762 + b + replay * 2);
+            interleaved.Set(b, pixels);
+            planar.Set(b, pixels);
+            for (auto value : pixels) values[b].push_back(tvgold::Float(value));
+        }
+        interleaved.Upload();
+        planar.Upload();
+        ASSERT_EQ(cudaSuccess, cudaGraphLaunch(executable, stream.value));
+        ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream.value));
+        interleavedOutput.Download();
+        planarOutput.Download();
+        for (int b = 0; b < 2; ++b)
+        {
+            auto gold = tvgold::Resize(values[b], 37, 53, 20, 24, channels, family.mode, family.aa);
+            auto hwc  = interleavedOutput.Get<float>(b);
+            auto chw  = planarOutput.Get<float>(b);
+            EXPECT_TRUE(tvgold::WithinTolerance(gold, hwc, family.mode, family.aa, false))
+                << DifferenceContext(gold, hwc);
+            EXPECT_TRUE(tvgold::WithinTolerance(gold, chw, family.mode, family.aa, false))
+                << DifferenceContext(gold, chw);
+            EXPECT_EQ(0, std::memcmp(hwc.data(), chw.data(), hwc.size() * sizeof(float)))
+                << DifferenceContext(hwc, chw);
+        }
+        interleavedOutput.CheckPadding();
+        planarOutput.CheckPadding();
+    }
+    ASSERT_EQ(cudaSuccess, cudaGraphExecDestroy(executable));
+    ASSERT_EQ(cudaSuccess, cudaGraphDestroy(graph));
+}
+
+TYPED_TEST(OpTvResize, tensor_float_output_graph_replay_and_layout_parity)
+{
+    Stream           stream;
+    cvcuda::TvResize op;
+    for (auto family : kQueryFamilies)
+        for (bool padded : {false, true})
+            for (int channels : {1, 2, 3, 4})
+                ASSERT_NO_FATAL_FAILURE(CheckFloatOutputGraphReplay<TypeParam>(stream, op, family, padded, channels));
+}
+
+TEST(OpTvResize, tensor_u8_float_output_preserves_cubic_overshoot)
+{
+    Stream           stream;
+    cvcuda::TvResize op;
+    for (const char *layout : kLayouts)
+    {
+        GuardedTensor        input(layout, nvcv::TYPE_U8, 1, 3, 8, 3, false);
+        GuardedTensor        output(layout, nvcv::TYPE_F32, 1, 7, 32, 3, false);
+        std::vector<uint8_t> pixels(3 * 8 * 3);
+        for (int y = 0; y < 3; ++y)
+            for (int x = 0; x < 8; ++x) std::fill_n(pixels.begin() + (y * 8 + x) * 3, 3, x < 4 ? 0 : 255);
+        input.Set(0, pixels);
+        input.Upload();
+        auto workspace
+            = cvcuda::AllocateWorkspace(op.getWorkspaceRequirements(1, 3, 8, 7, 32, 3, NVCV_INTERP_CUBIC, true));
+        op(stream.value, workspace.get(), input.tensor, output.tensor, NVCV_INTERP_CUBIC, true);
+        ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream.value));
+        output.Download();
+        auto values = output.Get<float>(0);
+        EXPECT_LT(*std::min_element(values.begin(), values.end()), 0.f);
+        EXPECT_GT(*std::max_element(values.begin(), values.end()), 255.f);
+    }
+}
+
+template<class T>
+void CheckFloatOutputWideStride(Stream &stream, cvcuda::TvResize &op, uint8_t *sourcePointer,
+                                uint8_t *destinationPointer, const char *layout, Family family)
+{
+    int channels = std::string(layout) == "CHW" ? 2 : 3;
+    int count    = layout[0] == 'N' ? 2 : 1;
+    SCOPED_TRACE(::testing::Message() << layout << " mode=" << family.mode << " AA=" << family.aa);
+    WideStrideTensor   source(sourcePointer, layout, Dtype<T>(), 3, 8, channels, true);
+    WideStrideTensor   destination(destinationPointer, layout, nvcv::TYPE_F32, 2, 7, channels, true);
+    std::vector<T>     pixels;
+    std::vector<float> expected;
+    for (int b = 0; b < count; ++b)
+    {
+        auto input = Input<T>(3, 8, channels, 123 + b);
+        pixels.insert(pixels.end(), input.begin(), input.end());
+        std::vector<float> values;
+        for (auto value : input) values.push_back(tvgold::Float(value));
+        auto gold = tvgold::Resize(values, 3, 8, 2, 7, channels, family.mode, family.aa);
+        expected.insert(expected.end(), gold.begin(), gold.end());
+    }
+    ASSERT_NO_FATAL_FAILURE(source.Set(pixels));
+    ASSERT_NO_FATAL_FAILURE(destination.Set(std::vector<float>(expected.size())));
+    auto ws
+        = cvcuda::AllocateWorkspace(op.getWorkspaceRequirements(count, 3, 8, 2, 7, channels, family.mode, family.aa));
+    op(stream.value, ws.get(), source.tensor, destination.tensor, family.mode, family.aa);
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream.value));
+    auto actual = destination.Get<float>();
+    EXPECT_TRUE(tvgold::WithinTolerance(expected, actual, family.mode, family.aa, false))
+        << DifferenceContext(expected, actual);
+    auto unchanged = source.Get<T>();
+    ASSERT_EQ(pixels.size(), unchanged.size());
+    EXPECT_EQ(0, std::memcmp(pixels.data(), unchanged.data(), pixels.size() * sizeof(T)));
+}
+
+TYPED_TEST(OpTvResize, tensor_float_output_offsets_above_uint_max)
+{
+    uint8_t *sourcePointer = nullptr;
+    ASSERT_EQ(cudaSuccess, cudaMalloc(reinterpret_cast<void **>(&sourcePointer), WideStrideTensor::kAllocation));
+    std::unique_ptr<uint8_t, decltype(&cudaFree)> sourceOwner(sourcePointer, &cudaFree);
+    uint8_t                                      *destinationPointer = nullptr;
+    ASSERT_EQ(cudaSuccess, cudaMalloc(reinterpret_cast<void **>(&destinationPointer), WideStrideTensor::kAllocation));
+    std::unique_ptr<uint8_t, decltype(&cudaFree)> destinationOwner(destinationPointer, &cudaFree);
+    Stream                                        stream;
+    cvcuda::TvResize                              op;
+    for (const char *layout : kLayouts)
+        for (auto family : kQueryFamilies)
+            ASSERT_NO_FATAL_FAILURE(
+                CheckFloatOutputWideStride<TypeParam>(stream, op, sourcePointer, destinationPointer, layout, family));
+}
+
+TYPED_TEST(OpTvResize, tensor_offsets_above_uint_max)
+{
+    uint8_t *sourcePointer = nullptr;
+    ASSERT_EQ(cudaSuccess, cudaMalloc(reinterpret_cast<void **>(&sourcePointer), WideStrideTensor::kAllocation));
+    std::unique_ptr<uint8_t, decltype(&cudaFree)> sourceOwner(sourcePointer, &cudaFree);
+    uint8_t                                      *destinationPointer = nullptr;
+    ASSERT_EQ(cudaSuccess, cudaMalloc(reinterpret_cast<void **>(&destinationPointer), WideStrideTensor::kAllocation));
+    std::unique_ptr<uint8_t, decltype(&cudaFree)> destinationOwner(destinationPointer, &cudaFree);
+    Stream                                        stream;
+    cvcuda::TvResize                              op;
+    for (const char *layout : kLayouts)
+        for (size_t caseIndex = 0; caseIndex < 2 * kQueryFamilies.size(); ++caseIndex)
+        {
+            bool   identity          = caseIndex >= kQueryFamilies.size();
+            Family family            = kQueryFamilies[caseIndex % kQueryFamilies.size()];
+            int    channels          = std::string(layout) == "CHW" ? 2 : 3;
+            int    samples           = layout[0] == 'N' ? 2 : 1;
+            int    destinationHeight = identity ? 3 : 2;
+            int    destinationWidth  = identity ? 8 : 7;
+            SCOPED_TRACE(::testing::Message() << layout << " identity=" << identity << " mode=" << family.mode
+                                              << " antialias=" << family.aa);
+            GuardedTensor referenceInput(layout, Dtype<TypeParam>(), samples, 3, 8, channels);
+            GuardedTensor referenceOutput(layout, Dtype<TypeParam>(), samples, destinationHeight, destinationWidth,
+                                          channels);
+            std::vector<TypeParam> input;
+            std::vector<TypeParam> expected;
+            for (int batch = 0; batch < samples; ++batch)
+            {
+                auto pixels = Input<TypeParam>(3, 8, channels, 1234 + batch);
+                referenceInput.Set(batch, pixels);
+                input.insert(input.end(), pixels.begin(), pixels.end());
+            }
+            referenceInput.Upload();
+            auto workspace = cvcuda::AllocateWorkspace(op.getWorkspaceRequirements(
+                samples, 3, 8, destinationHeight, destinationWidth, channels, family.mode, family.aa));
+            op(stream.value, workspace.get(), referenceInput.tensor, referenceOutput.tensor, family.mode, family.aa);
+            ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream.value));
+            referenceOutput.Download();
+            for (int batch = 0; batch < samples; ++batch)
+            {
+                auto pixels = referenceOutput.Get<TypeParam>(batch);
+                expected.insert(expected.end(), pixels.begin(), pixels.end());
+            }
+            for (auto wide : {
+                     std::array<bool, 2>{ true, false},
+                     {false,  true},
+                     { true,  true}
+            })
+            {
+                SCOPED_TRACE(::testing::Message() << "source wide=" << wide[0] << " destination wide=" << wide[1]);
+                WideStrideTensor source(sourcePointer, layout, Dtype<TypeParam>(), 3, 8, channels, wide[0]);
+                WideStrideTensor destination(destinationPointer, layout, Dtype<TypeParam>(), destinationHeight,
+                                             destinationWidth, channels, wide[1]);
+                ASSERT_NO_FATAL_FAILURE(SetWideBuffers(source, destination, input, expected.size()));
+                op(stream.value, workspace.get(), source.tensor, destination.tensor, family.mode, family.aa);
+                ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream.value));
+                auto actual = destination.Get<TypeParam>();
+                EXPECT_TRUE(tvgold::WithinTolerance(expected, actual, family.mode, family.aa, identity));
+                auto unchanged = source.Get<TypeParam>();
+                ASSERT_EQ(input.size(), unchanged.size());
+                EXPECT_EQ(0, std::memcmp(input.data(), unchanged.data(), input.size() * sizeof(TypeParam)));
+            }
+        }
+}
+
+TYPED_TEST(OpTvResize, optimized_filter_sample_offsets_above_uint_max)
+{
+    uint8_t *sourcePointer = nullptr;
+    ASSERT_EQ(cudaSuccess, cudaMalloc(reinterpret_cast<void **>(&sourcePointer), WideStrideTensor::kAllocation));
+    std::unique_ptr<uint8_t, decltype(&cudaFree)> sourceOwner(sourcePointer, &cudaFree);
+    uint8_t                                      *destinationPointer = nullptr;
+    ASSERT_EQ(cudaSuccess, cudaMalloc(reinterpret_cast<void **>(&destinationPointer), WideStrideTensor::kAllocation));
+    std::unique_ptr<uint8_t, decltype(&cudaFree)> destinationOwner(destinationPointer, &cudaFree);
+    Stream                                        stream;
+    cvcuda::TvResize                              op;
+    for (const char *layout : {"NHWC", "NCHW"})
+        for (Family family : kFamilies)
+        {
+            if (tvgold::Nearest(family.mode))
+            {
+                continue;
+            }
+            SCOPED_TRACE(::testing::Message() << layout << " mode=" << family.mode << " antialias=" << family.aa);
+            std::vector<TypeParam> input;
+            std::vector<TypeParam> expected;
+            for (int batch = 0; batch < 2; ++batch)
+            {
+                auto pixels = Input<TypeParam>(17, 17, 3, 1234 + batch);
+                auto gold   = tvgold::Resize(pixels, 17, 17, 16, 16, 3, family.mode, family.aa);
+                input.insert(input.end(), pixels.begin(), pixels.end());
+                expected.insert(expected.end(), gold.begin(), gold.end());
+            }
+            auto workspace
+                = cvcuda::AllocateWorkspace(op.getWorkspaceRequirements(2, 17, 17, 16, 16, 3, family.mode, family.aa));
+            for (auto wide : {
+                     std::array<bool, 2>{ true, false},
+                     {false,  true},
+                     { true,  true}
+            })
+            {
+                SCOPED_TRACE(::testing::Message() << "source wide=" << wide[0] << " destination wide=" << wide[1]);
+                WideStrideTensor source(sourcePointer, layout, Dtype<TypeParam>(), 17, 17, 3, wide[0]);
+                WideStrideTensor destination(destinationPointer, layout, Dtype<TypeParam>(), 16, 16, 3, wide[1]);
+                ASSERT_NO_FATAL_FAILURE(SetWideBuffers(source, destination, input, expected.size()));
+                op(stream.value, workspace.get(), source.tensor, destination.tensor, family.mode, family.aa);
+                ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream.value));
+                EXPECT_TRUE(
+                    tvgold::WithinTolerance(expected, destination.Get<TypeParam>(), family.mode, family.aa, false));
+                auto unchanged = source.Get<TypeParam>();
+                ASSERT_EQ(input.size(), unchanged.size());
+                EXPECT_EQ(0, std::memcmp(input.data(), unchanged.data(), input.size() * sizeof(TypeParam)));
+            }
+        }
+}
+
+using WideAxisWindows = std::array<std::array<uint8_t, 64>, 2>;
+
+template<class PixelType>
+WideAxisWindows MakeWideAxisWindows(const std::vector<PixelType> &values, int width, int height, int channels)
+{
+    WideAxisWindows windows;
+    for (auto &window : windows) window.fill(GuardedTensor::kSentinel);
+    for (int pixelIndex = 0; pixelIndex < height * width * channels; ++pixelIndex)
+    {
+        int    column      = pixelIndex / channels % width;
+        int    windowIndex = channels == 2 ? pixelIndex % channels : pixelIndex / (width * channels);
+        size_t offset      = WideStrideTensor::kGuard + column * sizeof(PixelType);
+        std::memcpy(windows[windowIndex].data() + offset, &values[pixelIndex], sizeof(PixelType));
+    }
+    return windows;
+}
+
+nvcv::Tensor MakeWideAxisTensor(uint8_t *storage, const char *layout, nvcv::DataType dtype, int width, int height,
+                                int channels)
+{
+    nvcv::TensorLayout      layoutInfo(layout);
+    std::array<int64_t, 4>  shape{};
+    NVCVTensorBufferStrided buffer{};
+    buffer.basePtr = reinterpret_cast<NVCVByte *>(storage + WideStrideTensor::kGuard);
+    int64_t plane  = channels == 2 ? WideStrideTensor::kWideOffset : dtype.strideBytes();
+    for (int axisIndex = 0; axisIndex < layoutInfo.rank(); ++axisIndex)
+    {
+        char axis                 = layoutInfo[axisIndex];
+        shape[axisIndex]          = AxisExtent(axis, 1, height, width, channels);
+        buffer.strides[axisIndex] = AxisExtent(axis, WideStrideTensor::kWideOffset, WideStrideTensor::kWideOffset,
+                                               dtype.strideBytes(), plane);
+    }
+    return nvcv::TensorWrapData(
+        nvcv::TensorDataStridedCuda(nvcv::TensorShape(shape.data(), layoutInfo.rank(), layoutInfo), dtype, buffer));
+}
+
+template<class PixelType>
+void ReadWideAxisWindows(uint8_t *sourcePointer, uint8_t *destinationPointer, const WideAxisWindows &sourceWindows,
+                         WideAxisWindows expectedWindows, int width, int channels, std::vector<PixelType> &values)
+{
+    for (int index = 0; index < 2; ++index)
+    {
+        size_t                  offset = index * WideStrideTensor::kWideOffset;
+        std::array<uint8_t, 64> actual{};
+        ASSERT_EQ(cudaSuccess,
+                  cudaMemcpy(actual.data(), destinationPointer + offset, actual.size(), cudaMemcpyDeviceToHost));
+        int firstPixel  = channels == 2 ? index : index * width;
+        int pixelStride = channels == 2 ? channels : 1;
+        int pixelEnd    = channels == 2 ? width * channels : (index + 1) * width;
+        for (int valueIndex = firstPixel; valueIndex < pixelEnd; valueIndex += pixelStride)
+        {
+            int    column      = valueIndex / channels % width;
+            size_t pixelOffset = WideStrideTensor::kGuard + column * sizeof(PixelType);
+            std::memcpy(&values[valueIndex], actual.data() + pixelOffset, sizeof(PixelType));
+            std::memcpy(expectedWindows[index].data() + pixelOffset, actual.data() + pixelOffset, sizeof(PixelType));
+        }
+        EXPECT_EQ(expectedWindows[index], actual);
+        ASSERT_EQ(cudaSuccess,
+                  cudaMemcpy(actual.data(), sourcePointer + offset, actual.size(), cudaMemcpyDeviceToHost));
+        EXPECT_EQ(sourceWindows[index], actual);
+    }
+}
+
+template<class PixelType>
+void RunWideRowAndChannelOffsets(const char *layout, std::pair<int, int> resizeWidths, Stream &stream,
+                                 cvcuda::TvResize &op, uint8_t *sourcePointer, uint8_t *destinationPointer)
+{
+    auto [sourceWidth, destinationWidth] = resizeWidths;
+    char                   wideAxis      = std::string(layout).find("CHW") != std::string::npos ? 'C' : 'H';
+    int                    channels      = wideAxis == 'C' ? 2 : 1;
+    int                    height        = wideAxis == 'H' ? 2 : 1;
+    std::vector<PixelType> pixels(height * sourceWidth * channels);
+    for (int pixelIndex = 0; pixelIndex < height * sourceWidth * channels; ++pixelIndex)
+    {
+        int column         = pixelIndex / channels % sourceWidth;
+        int windowIndex    = wideAxis == 'C' ? pixelIndex % channels : pixelIndex / sourceWidth;
+        pixels[pixelIndex] = tvgold::Store<PixelType>(35.f + 30.f * static_cast<float>(column)
+                                                      + 14.f * static_cast<float>(windowIndex));
+    }
+    auto sourceWindows  = MakeWideAxisWindows(pixels, sourceWidth, height, channels);
+    auto initialWindows = MakeWideAxisWindows(std::vector<PixelType>(height * destinationWidth * channels),
+                                              destinationWidth, height, channels);
+    std::array<uint8_t, 64> narrowWindow;
+    narrowWindow.fill(GuardedTensor::kSentinel);
+    size_t narrowOffset = WideStrideTensor::kWideOffset & UINT_MAX;
+    for (Family family : kQueryFamilies)
+    {
+        SCOPED_TRACE(::testing::Message() << layout << " axis=" << wideAxis << " width=" << sourceWidth << "->"
+                                          << destinationWidth << " mode=" << family.mode << " antialias=" << family.aa);
+        auto source = MakeWideAxisTensor(sourcePointer, layout, Dtype<PixelType>(), sourceWidth, height, channels);
+        auto destination
+            = MakeWideAxisTensor(destinationPointer, layout, Dtype<PixelType>(), destinationWidth, height, channels);
+        auto gold
+            = tvgold::Resize(pixels, height, sourceWidth, height, destinationWidth, channels, family.mode, family.aa);
+        auto                   expectedWindows = MakeWideAxisWindows(gold, destinationWidth, height, channels);
+        std::vector<PixelType> actualValues(gold.size());
+        for (auto pointer : {sourcePointer, destinationPointer})
+            ASSERT_EQ(cudaSuccess, cudaMemcpy(pointer + narrowOffset, narrowWindow.data(), narrowWindow.size(),
+                                              cudaMemcpyHostToDevice));
+        for (int index = 0; index < 2; ++index)
+        {
+            size_t offset = index * WideStrideTensor::kWideOffset;
+            ASSERT_EQ(cudaSuccess, cudaMemcpy(sourcePointer + offset, sourceWindows[index].data(),
+                                              sourceWindows[index].size(), cudaMemcpyHostToDevice));
+            ASSERT_EQ(cudaSuccess, cudaMemcpy(destinationPointer + offset, initialWindows[index].data(),
+                                              initialWindows[index].size(), cudaMemcpyHostToDevice));
+        }
+        ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(nullptr));
+        auto workspace = cvcuda::AllocateWorkspace(op.getWorkspaceRequirements(
+            1, height, sourceWidth, height, destinationWidth, channels, family.mode, family.aa));
+        op(stream.value, workspace.get(), source, destination, family.mode, family.aa);
+        ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream.value));
+        ASSERT_NO_FATAL_FAILURE(ReadWideAxisWindows(sourcePointer, destinationPointer, sourceWindows, expectedWindows,
+                                                    destinationWidth, channels, actualValues));
+        EXPECT_TRUE(
+            tvgold::WithinTolerance(gold, actualValues, family.mode, family.aa, sourceWidth == destinationWidth))
+            << DifferenceContext(gold, actualValues);
+        for (auto pointer : {sourcePointer, destinationPointer})
+        {
+            std::array<uint8_t, 64> actual{};
+            ASSERT_EQ(cudaSuccess,
+                      cudaMemcpy(actual.data(), pointer + narrowOffset, actual.size(), cudaMemcpyDeviceToHost));
+            EXPECT_EQ(narrowWindow, actual);
+        }
+    }
+}
+
+TYPED_TEST(OpTvResize, row_and_channel_offsets_above_uint_max)
+{
+    uint8_t *sourcePointer = nullptr;
+    ASSERT_EQ(cudaSuccess, cudaMalloc(reinterpret_cast<void **>(&sourcePointer), WideStrideTensor::kAllocation));
+    std::unique_ptr<uint8_t, decltype(&cudaFree)> sourceOwner(sourcePointer, &cudaFree);
+    uint8_t                                      *destinationPointer = nullptr;
+    ASSERT_EQ(cudaSuccess, cudaMalloc(reinterpret_cast<void **>(&destinationPointer), WideStrideTensor::kAllocation));
+    std::unique_ptr<uint8_t, decltype(&cudaFree)> destinationOwner(destinationPointer, &cudaFree);
+    Stream                                        stream;
+    cvcuda::TvResize                              op;
+    for (const char *layout : kLayouts)
+    {
+        int                                copyWidth = std::string(layout).find("CHW") != std::string::npos ? 1 : 2;
+        std::array<std::pair<int, int>, 4> resizeWidths{
+            {{copyWidth, copyWidth}, {2, 1}, {1, 2}, {2, 4}}
+        };
+        for (auto widths : resizeWidths)
+            ASSERT_NO_FATAL_FAILURE(
+                RunWideRowAndChannelOffsets<TypeParam>(layout, widths, stream, op, sourcePointer, destinationPointer));
+    }
+}
+
+TYPED_TEST(OpTvResize, image_row_offsets_above_uint_max)
+{
+    uint8_t *sourcePointer = nullptr;
+    ASSERT_EQ(cudaSuccess, cudaMalloc(reinterpret_cast<void **>(&sourcePointer), WideStrideTensor::kAllocation));
+    std::unique_ptr<uint8_t, decltype(&cudaFree)> sourceOwner(sourcePointer, &cudaFree);
+    uint8_t                                      *destinationPointer = nullptr;
+    ASSERT_EQ(cudaSuccess, cudaMalloc(reinterpret_cast<void **>(&destinationPointer), WideStrideTensor::kAllocation));
+    std::unique_ptr<uint8_t, decltype(&cudaFree)> destinationOwner(destinationPointer, &cudaFree);
+    Stream                                        stream;
+    cvcuda::TvResize                              op;
+    auto                                          input = Input<TypeParam>(5, 8, 3, 1234);
+    for (Family family : kQueryFamilies)
+        for (auto wide : {
+                 std::array<bool, 2>{ true, false},
+                 {false,  true},
+                 { true,  true}
+        })
+        {
+            SCOPED_TRACE(::testing::Message() << "mode=" << family.mode << " antialias=" << family.aa
+                                              << " source wide=" << wide[0] << " destination wide=" << wide[1]);
+            WideStrideTensor source(sourcePointer, "HWC", Dtype<TypeParam>(), 5, 8, 3, wide[0]);
+            WideStrideTensor destination(destinationPointer, "HWC", Dtype<TypeParam>(), 5, 7, 3, wide[1]);
+            ASSERT_NO_FATAL_FAILURE(SetWideBuffers(source, destination, input, 5 * 7 * 3));
+            nvcv::ImageBatchVarShape sourceBatch(1);
+            nvcv::ImageBatchVarShape destinationBatch(1);
+            auto                     format = Format(Dtype<TypeParam>(), 3);
+            sourceBatch.pushBack(source.AsImage(format));
+            destinationBatch.pushBack(destination.AsImage(format));
+            auto workspace
+                = cvcuda::AllocateWorkspace(op.getWorkspaceRequirements(1, 5, 8, 5, 7, 3, family.mode, family.aa));
+            op(stream.value, workspace.get(), sourceBatch, destinationBatch, family.mode, family.aa);
+            ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream.value));
+            auto expected = tvgold::Resize(input, 5, 8, 5, 7, 3, family.mode, family.aa);
+            EXPECT_TRUE(tvgold::WithinTolerance(expected, destination.Get<TypeParam>(), family.mode, family.aa, false));
+            auto unchanged = source.Get<TypeParam>();
+            ASSERT_EQ(input.size(), unchanged.size());
+            EXPECT_EQ(0, std::memcmp(input.data(), unchanged.data(), input.size() * sizeof(TypeParam)));
+        }
+}
+
+TEST(OpTvResize, kf_planar_u8_cubic_antialias_geometries)
+{
+    // Geometry matrix from the optimized kernel, with enough samples to check
+    // plane/sample addressing; benchmark runs cover the original batch sizes.
+    const int shapes[][4] = {
+        {1080, 1920, 448, 448},
+        {1081, 1919, 447, 449},
+        { 720, 1280, 448, 448},
+        { 480,  854, 224, 224},
+        {2160, 3840, 448, 640},
+        { 513,  769, 257, 383},
+        { 225,  337, 448, 672},
+        {  97,  131,  31,  43},
+        {  33,   35,  17,  19},
+        { 481,  853, 480, 854},
+        {  32,   36,  17,  19},
+        {   1,    5,   3,   9},
+        {   9,    1,   7,   3},
+        {  13,   17,  13,  17},
+        { 257,  193,  17,  19},
+        {  32,   36,  17,  36},
+        {  32,   36,  32,  19}
+    };
+    for (const auto &shape : shapes)
+        RunTensor<uint8_t>("NCHW", 3, {NVCV_INTERP_CUBIC, true}, shape[0], shape[1], shape[2], shape[3],
+                           Pattern::Random, 2, false);
+}
+
+TEST(OpTvResize, kf_planar_u8_cubic_antialias_tap_windows)
+{
+    // Exercise every compiled packed-tap width, plus the two-pass upscale.
+    for (int chunks = 1; chunks <= 8; ++chunks)
+    {
+        int sw = chunks == 1 ? 47 : (chunks - 1) * 63;
+        RunTensor<uint8_t>("NCHW", 3, {NVCV_INTERP_CUBIC, true}, 129, sw, 65, 63, Pattern::Checkerboard, 2, false,
+                           chunks % 4, (chunks + 1) % 4);
+    }
+    RunTensor<uint8_t>("NCHW", 3, {NVCV_INTERP_CUBIC, true}, 33, 47, 65, 64, Pattern::Ramp, 2, false);
+}
+
+void CheckPlanarAntialiasGraphReplay(int channels, bool fusedGold = false,
+                                     NVCVInterpolationType mode = NVCV_INTERP_CUBIC, const char *layout = "NCHW",
+                                     bool padded = false, int inputOffset = 1, int outputOffset = 3, int rowPadding = 0)
+{
+    SCOPED_TRACE(::testing::Message() << "C=" << channels << " mode=" << mode << " layout=" << layout
+                                      << " padded=" << padded << " inputOffset=" << inputOffset
+                                      << " outputOffset=" << outputOffset << " rowPadding=" << rowPadding);
+    const int        samples = std::string(layout).find('N') == std::string::npos ? 1 : 2;
+    Stream           stream;
+    cvcuda::TvResize op;
+    GuardedTensor    input(layout, nvcv::TYPE_U8, samples, 129, 193, channels, padded, inputOffset, rowPadding);
+    GuardedTensor    output(layout, nvcv::TYPE_U8, samples, 65, 63, channels, padded, outputOffset, rowPadding);
+    for (int b = 0; b < samples; ++b)
+    {
+        input.Set(b, Input<uint8_t>(129, 193, channels, 1234 + b, Pattern::Random));
+        output.Set(b, std::vector<uint8_t>(65 * 63 * channels));
+    }
+    input.Upload();
+    output.Upload();
+    auto workspace
+        = cvcuda::AllocateWorkspace(op.getWorkspaceRequirements(samples, 129, 193, 65, 63, channels, mode, true));
+    op(stream.value, workspace.get(), input.tensor, output.tensor, mode, true);
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream.value));
+    cudaGraph_t     graph      = nullptr;
+    cudaGraphExec_t executable = nullptr;
+    ASSERT_EQ(cudaSuccess, cudaStreamBeginCapture(stream.value, cudaStreamCaptureModeGlobal));
+    op(stream.value, workspace.get(), input.tensor, output.tensor, mode, true);
+    ASSERT_EQ(cudaSuccess, cudaStreamEndCapture(stream.value, &graph));
+    ASSERT_EQ(cudaSuccess, cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0));
+    for (int round = 0; round < 3; ++round)
+    {
+        std::vector<std::vector<uint8_t>> values(samples);
+        for (int b = 0; b < samples; ++b)
+        {
+            values[b] = Input<uint8_t>(129, 193, channels, 4321 + round * samples + b, Pattern::Random);
+            input.Set(b, values[b]);
+        }
+        input.Upload();
+        ASSERT_EQ(cudaSuccess, cudaGraphLaunch(executable, stream.value));
+        ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream.value));
+        output.Download();
+        for (int b = 0; b < samples; ++b)
+        {
+            auto gold = fusedGold ? tvaa1integergold::Resize(values[b], 129, 193, 65, 63, channels, mode)
+                                  : tvgold::Resize(values[b], 129, 193, 65, 63, channels, mode, true);
+            EXPECT_EQ(gold, output.Get<uint8_t>(b));
+        }
+        output.CheckPadding();
+    }
+    ASSERT_EQ(cudaSuccess, cudaGraphExecDestroy(executable));
+    ASSERT_EQ(cudaSuccess, cudaGraphDestroy(graph));
+}
+
+void CheckAntialiasC1GraphOffsets(const char *layout, NVCVInterpolationType mode)
+{
+    for (bool padded : {false, true})
+        for (int offset = 0; offset < 4; ++offset)
+            CheckPlanarAntialiasGraphReplay(1, true, mode, layout, padded, offset, (offset + 2) % 4,
+                                            padded ? offset + 1 : 0);
+}
+
+TEST(OpTvResize, aa_extension_c1_interleaved_graph_offsets_and_padding)
+{
+    for (const char *layout : {"HWC", "NHWC"})
+        for (auto mode : {NVCV_INTERP_LINEAR, NVCV_INTERP_CUBIC}) CheckAntialiasC1GraphOffsets(layout, mode);
+}
+
+TEST(OpTvResize, kf_planar_u8_cubic_antialias_graph_replay)
+{
+    CheckPlanarAntialiasGraphReplay(3);
+}
+
+TEST(OpTvResize, kf_planar_u8_cubic_antialias_alignment_and_tails)
+{
+    const int shapes[][4] = {
+        { 32,  36, 17, 19},
+        {129, 193, 65, 63},
+        { 33,  35, 65, 71}
+    };
+    for (const auto &shape : shapes)
+        for (int offset = 0; offset < 4; ++offset)
+            RunTensor<uint8_t>("NCHW", 3, {NVCV_INTERP_CUBIC, true}, shape[0], shape[1], shape[2], shape[3],
+                               Pattern::Random, 2, false, offset, (offset + 1) % 4);
+}
+
+TEST(OpTvResize, kf_planar_u8_cubic_antialias_real_offsets_and_fallbacks)
+{
+    // Keep actual CUDA pointers offset: cloning/rebasing would hide word-load
+    // overreads. Guards also cover stores and strided fallback padding.
+    const int shapes[][4] = {
+        { 32,  36,  17,  19},
+        { 73,  97,  31,  44},
+        { 73,  97,  31,  43},
+        {225, 337, 448, 672}
+    };
+    for (const auto &shape : shapes)
+        for (int offset = 0; offset < 4; ++offset)
+            for (bool padded : {false, true})
+                RunTensor<uint8_t>("NCHW", 3, {NVCV_INTERP_CUBIC, true}, shape[0], shape[1], shape[2], shape[3],
+                                   Pattern::Random, 2, padded, offset, (offset + 1) % 4, padded ? 1 : 0);
+    for (Pattern pattern : {Pattern::Ramp, Pattern::Constant, Pattern::Checkerboard})
+        RunTensor<uint8_t>("NCHW", 3, {NVCV_INTERP_CUBIC, true}, 73, 97, 31, 43, pattern, 2, false, 1, 3);
+}
+
+TEST(OpTvResize, planar_five_channel_cubic_antialias_exact)
+{
+    const std::array shapes{
+        std::array<int, 4>{129, 193,  65, 64},
+         std::array<int, 4>{129, 193,  65, 63},
+         std::array<int, 4>{ 33,  47,  65, 64},
+        std::array<int, 4>{ 32,  36,  17, 19},
+         std::array<int, 4>{ 65, 193, 129, 63},
+         std::array<int, 4>{ 73,  97,  31, 43},
+        std::array<int, 4>{ 17,  19,   1,  3},
+         std::array<int, 4>{ 17,  19,   3,  1}
+    };
+    for (const char *layout : {"CHW", "NCHW"})
+        for (const auto &shape : shapes)
+            for (int storage = 0; storage < 8; ++storage)
+            {
+                int  offset = storage / 2;
+                bool padded = storage % 2 != 0;
+                RunTensor<uint8_t>(layout, 5, {NVCV_INTERP_CUBIC, true}, shape[0], shape[1], shape[2], shape[3],
+                                   Pattern::Random, 0, padded, offset, (offset + 1) % 4, padded ? 1 : 0, true);
+            }
+    for (int chunks = 1; chunks <= 8; ++chunks)
+    {
+        int sw = chunks == 1 ? 47 : (chunks - 1) * 63;
+        RunTensor<uint8_t>("NCHW", 5, {NVCV_INTERP_CUBIC, true}, 129, sw, 65, 63, Pattern::Checkerboard, 2, false,
+                           chunks % 4, (chunks + 1) % 4, 0, true);
+    }
+}
+
+TEST(OpTvResize, planar_five_channel_cubic_antialias_graph_replay)
+{
+    CheckPlanarAntialiasGraphReplay(5, true);
+}
+
+void CheckExactExtensionShapes(const char *layout, int channels, Family family,
+                               const std::vector<std::array<int, 4>> &shapes)
+{
+    for (const auto &shape : shapes)
+        for (int storage = 0; storage < 4; ++storage)
+            RunTensor<uint8_t>(layout, channels, family, shape[0], shape[1], shape[2], shape[3],
+                               storage < 2 ? Pattern::Random : Pattern::Checkerboard, 0, storage % 2, storage,
+                               (storage + 1) % 4, storage % 2, true);
+}
+
+void CheckPlanarAntialiasTapWindows(const char *layout, int channels, NVCVInterpolationType mode)
+{
+    int tapWindowWidth = mode == NVCV_INTERP_LINEAR ? 126 : 63;
+    for (int chunks = 1; chunks <= 8; ++chunks)
+    {
+        int width = chunks == 1 ? 47 : (chunks - 1) * tapWindowWidth;
+        RunTensor<uint8_t>(layout, channels, {mode, true}, 129, width, 65, 63, Pattern::Random, 0, false, chunks % 4,
+                           (chunks + 1) % 4, 0, true);
+    }
+    RunTensor<uint8_t>(layout, channels, {mode, true}, 33, 47, 65, 64, Pattern::Checkerboard, 0, false, 1, 3, 0, true);
+    RunTensor<uint8_t>(layout, channels, {mode, true}, 73, 97, 31, 43, Pattern::Random, 0, true, 1, 3, 1, true);
+}
+
+TEST(OpTvResize, aa_extension_interleaved_tiles_exact)
+{
+    const std::vector<std::array<int, 4>> shapes{
+        std::array<int, 4>{ 73,  97, 31, 31},
+        { 73,  97, 32, 32},
+        { 73,  97, 33, 33},
+        {129, 193, 65, 63},
+        {129, 193, 65, 64},
+        {129, 193, 65, 65},
+        { 33,  47, 65, 71},
+        { 32,  36, 17, 19}
+    };
+    for (auto mode : {NVCV_INTERP_LINEAR, NVCV_INTERP_CUBIC})
+        for (int channels : {1, 3, 4})
+            for (const char *layout : {"HWC", "NHWC"})
+                CheckExactExtensionShapes(layout, channels, {mode, true}, shapes);
+}
+
+TEST(OpTvResize, aa_extension_planar_channels_tap_windows_exact)
+{
+    for (auto mode : {NVCV_INTERP_LINEAR, NVCV_INTERP_CUBIC})
+        for (int channels : {1, 3, 4, 5})
+            for (const char *layout : {"CHW", "NCHW"}) CheckPlanarAntialiasTapWindows(layout, channels, mode);
+}
+
+TEST(OpTvResize, planar_float_cubic_antialias_moderate_downscale)
+{
+    for (int channels : {3, 4})
+        for (bool padded : {false, true})
+            for (int width : {128, 131})
+                ASSERT_NO_FATAL_FAILURE(RunTensor<float>("NCHW", channels, {NVCV_INTERP_CUBIC, true}, 216, 384, 72,
+                                                         width, Pattern::Random, 32, padded));
+}
+
+TEST(OpTvResize, aa_extension_planar_linear_and_channels_graph_replay)
+{
+    for (int channels : {1, 3, 4, 5}) CheckPlanarAntialiasGraphReplay(channels, true, NVCV_INTERP_LINEAR);
+    for (int channels : {1, 4}) CheckPlanarAntialiasGraphReplay(channels, true, NVCV_INTERP_CUBIC);
+}
+
+TEST(OpTvResize, non_aa_extension_integer_fma_exact)
+{
+    const std::vector<std::array<int, 4>> shapes{
+        std::array<int, 4>{ 73,  97, 31, 31},
+        { 73,  97, 32, 32},
+        { 73,  97, 33, 33},
+        {129, 193, 65, 63},
+        {129, 193, 65, 64},
+        {129, 193, 65, 65},
+        { 33,  47, 65, 71},
+        { 32,  36, 17, 19},
+        {  1,   7,  4, 11},
+        {  7,   1, 11,  4},
+        { 17,  31, 17, 65},
+        { 17,  31,  9, 31}
+    };
+    for (auto mode : {NVCV_INTERP_LINEAR, NVCV_INTERP_CUBIC})
+        for (int channels : {1, 3, 4})
+            for (const char *layout : kLayouts) CheckExactExtensionShapes(layout, channels, {mode, false}, shapes);
+}
 
 TEST(OpTvResize, linear_interleaved_u8_general_randomized)
 {
@@ -518,7 +1534,7 @@ template<class PixelType>
 void CheckVarShapeBatchAgainstSingles(int channels, Family family, const std::vector<std::array<int, 4>> &sizes,
                                       bool exportBeforeSubmit = false, bool capture = false)
 {
-    int                                         count = static_cast<int>(sizes.size());
+    auto                                        count = static_cast<int>(sizes.size());
     Stream                                      stream;
     Stream                                      producer;
     cvcuda::TvResize                            operation;
@@ -656,9 +1672,49 @@ TEST(OpTvResize, varshape_cubic_batch_exact_heterogeneous_and_mixed_fallback)
     for (int channels : {1, 3, 4})
     {
         ASSERT_NO_FATAL_FAILURE(CheckVarShapeBatchAgainstSingles<uint8_t>(channels, {NVCV_INTERP_CUBIC, false}, sizes));
-        std::reverse(sizes.begin(), sizes.end());
+        std::ranges::reverse(sizes);
         ASSERT_NO_FATAL_FAILURE(CheckVarShapeBatchAgainstSingles<uint8_t>(channels, {NVCV_INTERP_CUBIC, false}, sizes));
     }
+}
+
+TEST(OpTvResize, varshape_float3_cubic_mixed_realistic_downscale)
+{
+    std::vector<std::array<int, 4>> sizes(33, {3, 5, 7, 9});
+    // Put the realistic downscale after a full packet, then before it.
+    sizes.back() = {1080, 1920, 720, 1280};
+    ASSERT_NO_FATAL_FAILURE(CheckVarShapeBatchAgainstSingles<float>(3, {NVCV_INTERP_CUBIC, false}, sizes));
+    std::reverse(sizes.begin(), sizes.end());
+    ASSERT_NO_FATAL_FAILURE(CheckVarShapeBatchAgainstSingles<float>(3, {NVCV_INTERP_CUBIC, false}, sizes));
+}
+
+TEST(OpTvResize, varshape_float3_cubic_general_geometries_and_packet_tails)
+{
+    const std::array geometries{
+        std::array{ 73,  97, 31, 44},
+        std::array{ 31,  47, 63, 95},
+        std::array{ 37,  53, 37, 79},
+        std::array{ 37,  53, 61, 53},
+        std::array{ 37,  53, 61, 27},
+        std::array{ 37,  53, 17, 79},
+        std::array{ 37,  53, 37, 53},
+        std::array{129, 257,  5,  9}
+    };
+    for (int count : {1, 2, 32, 33})
+        for (bool clean : {false, true})
+        {
+            std::vector<std::array<int, 4>> sizes;
+            for (int sample = 0; sample < count; ++sample) sizes.push_back(geometries[sample % geometries.size()]);
+            ASSERT_NO_FATAL_FAILURE(
+                CheckVarShapeBatchAgainstSingles<float>(3, {NVCV_INTERP_CUBIC, false}, sizes, clean));
+            std::reverse(sizes.begin(), sizes.end());
+            ASSERT_NO_FATAL_FAILURE(
+                CheckVarShapeBatchAgainstSingles<float>(3, {NVCV_INTERP_CUBIC, false}, sizes, clean));
+        }
+    ASSERT_NO_FATAL_FAILURE(CheckVarShapeBatchAgainstSingles<float>(3,
+                                                                    {
+                                                                        NVCV_INTERP_CUBIC, false
+    },
+                                                                    {{31, 47, 63, 95}, {29, 43, 61, 97}}));
 }
 
 TEST(OpTvResize, varshape_batched_capture_replay_and_count_tails)
@@ -781,6 +1837,31 @@ TYPED_TEST(OpTvResize, planar_matches_interleaved_reformat_exactly)
                 ASSERT_NO_FATAL_FAILURE(CheckReformatParity<TypeParam>(family, batched, channels));
 }
 
+TEST(OpTvResize, float3_cubic_general_geometries_and_batches)
+{
+    for (auto [sh, sw, dh, dw] : {
+             std::array{ 73,  97, 31,  44},
+             std::array{129, 257, 65, 128},
+             std::array{257, 513, 17,  31},
+             std::array{ 31,  47, 63,  95},
+             std::array{ 37,  53, 37,  79},
+             std::array{ 37,  53, 61,  53},
+             std::array{ 37,  53, 61,  27},
+             std::array{ 37,  53, 17,  79}
+    })
+        for (int n : {1, 4})
+        {
+            for (bool padded : {false, true})
+                RunTensor<float>(n == 1 ? "HWC" : "NHWC", 3, {NVCV_INTERP_CUBIC, false}, sh, sw, dh, dw,
+                                 Pattern::Random, n, padded);
+            ASSERT_NO_FATAL_FAILURE(
+                CheckReformatParity<float>({NVCV_INTERP_CUBIC, false}, n != 1, 3, n, sh, sw, dh, dw));
+        }
+    for (int n : {15, 16})
+        for (bool padded : {false, true})
+            RunTensor<float>("NHWC", 3, {NVCV_INTERP_CUBIC, false}, 259, 133, 257, 129, Pattern::Random, n, padded);
+}
+
 // NHWC takes the shared-tap and vectored kernels while NCHW keeps the per-plane kernels, so byte parity on both
 // sides of each dispatch threshold pins the fast paths to the previous arithmetic.
 TEST(OpTvResize, interleaved_fast_paths_match_planar_bitexactly)
@@ -788,7 +1869,7 @@ TEST(OpTvResize, interleaved_fast_paths_match_planar_bitexactly)
     for (auto mode : {NVCV_INTERP_LINEAR, NVCV_INTERP_CUBIC})
     {
         for (int channels : {3, 4})
-            for (auto [aa, n, sh, sw, dh, dw] : {
+            for (const auto &[aa, n, sh, sw, dh, dw] : {
                      std::array{0, 1, 1080, 1920,  720, 1280},
                      std::array{0, 1,  720, 1280, 1080, 1920},
                      std::array{1, 4, 1080, 1920,  720, 1280}
@@ -1061,27 +2142,28 @@ void CheckInterleavedMatchesPlanar(Family family, int channels, int sh, int sw, 
 {
     SCOPED_TRACE(::testing::Message() << "mode=" << family.mode << " C=" << channels << " " << sw << "x" << sh << "->"
                                       << dw << "x" << dh << " dtype=" << Dtype<T>());
-    Stream        stream;
-    GuardedTensor src("NHWC", Dtype<T>(), 1, sh, sw, channels);
-    GuardedTensor planarSrc("NCHW", Dtype<T>(), 1, sh, sw, channels);
-    GuardedTensor fast("NHWC", Dtype<T>(), 1, dh, dw, channels);
-    GuardedTensor planar("NCHW", Dtype<T>(), 1, dh, dw, channels);
-    GuardedTensor planarInterleaved("NHWC", Dtype<T>(), 1, dh, dw, channels);
-    auto          input      = Input<T>(sh, sw, channels, 77);
-    const float   specials[] = {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(),
-                                -std::numeric_limits<float>::infinity()};
-    const size_t  marks      = (input.size() + 996) / 997;
+    Stream                     stream;
+    GuardedTensor              src("NHWC", Dtype<T>(), 1, sh, sw, channels);
+    GuardedTensor              planarSrc("NCHW", Dtype<T>(), 1, sh, sw, channels);
+    GuardedTensor              fast("NHWC", Dtype<T>(), 1, dh, dw, channels);
+    GuardedTensor              planar("NCHW", Dtype<T>(), 1, dh, dw, channels);
+    GuardedTensor              planarInterleaved("NHWC", Dtype<T>(), 1, dh, dw, channels);
+    auto                       input = Input<T>(sh, sw, channels, 77);
+    const std::array<float, 3> specials
+        = {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(),
+           -std::numeric_limits<float>::infinity()};
+    const size_t marks = (input.size() + 996) / 997;
     for (size_t k = 0; k < marks; ++k) input[k * 997] = tvgold::Store<T>(specials[k % 3]);
     src.Set(0, input);
     src.Upload();
     cvcuda::Reformat reformat;
     reformat(stream.value, src.tensor, planarSrc.tensor);
     cvcuda::TvResize op;
-    auto             req = op.getWorkspaceRequirements(1, sh, sw, dh, dw, channels, family.mode, false);
+    auto             req = op.getWorkspaceRequirements(1, sh, sw, dh, dw, channels, family.mode, family.aa);
     auto             ws1 = cvcuda::AllocateWorkspace(req);
     auto             ws2 = cvcuda::AllocateWorkspace(req);
-    op(stream.value, ws1.get(), src.tensor, fast.tensor, family.mode, false);
-    op(stream.value, ws2.get(), planarSrc.tensor, planar.tensor, family.mode, false);
+    op(stream.value, ws1.get(), src.tensor, fast.tensor, family.mode, family.aa);
+    op(stream.value, ws2.get(), planarSrc.tensor, planar.tensor, family.mode, family.aa);
     reformat(stream.value, planar.tensor, planarInterleaved.tensor);
     ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream.value));
     fast.Download();
@@ -1147,6 +2229,110 @@ TEST(OpTvResize, two_pass_aa_realistic)
             }
             RunTensor<uint8_t>("NHWC", 1, {mode, true}, sh, sw, dh, dw, Pattern::Random, n, true);
         }
+}
+
+TEST(OpTvResize, planar_half3_linear_antialias_realistic_downscale)
+{
+    for (bool padded : {false, true})
+        RunTensor<__half>("NCHW", 3, {NVCV_INTERP_LINEAR, true}, 1080, 1920, 720, 1280, Pattern::Random, 1, padded);
+}
+
+TEST(OpTvResize, planar_half3_linear_antialias_general_geometries_and_batches)
+{
+    for (auto [sh, sw, dh, dw] : {
+             std::array{ 73,  97, 31, 44},
+             std::array{ 37, 259, 17, 68},
+             std::array{257, 259,  4,  8},
+             std::array{ 17,  31,  9, 32},
+             std::array{ 16,  32, 16, 20},
+             std::array{  7,  11, 29, 36},
+             std::array{ 73,  97,  1,  4},
+             std::array{ 37,  53, 17, 27}
+    })
+        for (int n : {1, 4})
+            for (bool padded : {false, true})
+                RunTensor<__half>(n == 1 ? "CHW" : "NCHW", 3, {NVCV_INTERP_LINEAR, true}, sh, sw, dh, dw,
+                                  Pattern::Random, n, padded);
+}
+
+template<class T>
+void CheckPlanarWideAntialiasTileStorage(NVCVInterpolationType mode, int channels)
+{
+    for (auto shape : {
+             std::array{ 73,  97,  31, 31},
+             std::array{ 73,  97,  32, 32},
+             std::array{ 73,  97,  33, 33},
+             std::array{129, 193,  65, 63},
+             std::array{129, 193,  65, 64},
+             std::array{129, 193,  65, 65},
+             std::array{257, 259,   4,  8},
+             std::array{ 33,  47,  65, 71},
+             std::array{ 65, 193, 129, 63},
+             std::array{ 73,  97,   1,  4}
+    })
+        for (int storage = 0; storage < 4; ++storage)
+            RunTensor<T>(storage < 2 ? "CHW" : "NCHW", channels, {mode, true}, shape[0], shape[1], shape[2], shape[3],
+                         storage < 2 ? Pattern::Random : Pattern::Checkerboard, 0, storage % 2, storage * sizeof(T),
+                         ((storage + 1) % 4) * sizeof(T), (storage % 2) * sizeof(T));
+}
+
+template<class T>
+void CheckPlanarWideAntialiasTiles()
+{
+    for (auto mode : {NVCV_INTERP_LINEAR, NVCV_INTERP_CUBIC})
+        for (int channels : {3, 4})
+        {
+            CheckPlanarWideAntialiasTileStorage<T>(mode, channels);
+            for (bool padded : {false, true})
+                RunTensor<T>("NCHW", channels, {mode, true}, 1080, 1920, 720, 1280, Pattern::Random, 2, padded);
+            CheckInterleavedMatchesPlanar<T>({mode, true}, channels, 73, 97, 31, 33);
+        }
+}
+
+TEST(OpTvResize, aa_extension_planar_half_tiles_and_realistic)
+{
+    CheckPlanarWideAntialiasTiles<__half>();
+}
+
+TEST(OpTvResize, aa_extension_planar_float_tiles_and_realistic)
+{
+    CheckPlanarWideAntialiasTiles<float>();
+}
+
+TEST(OpTvResize, aa_extension_planar_float_linear_mild_tiles)
+{
+    // Keep enough blocks to exercise fused mild reductions with partial producer and consumer tiles.
+    for (int channels : {3, 4})
+        for (auto [sh, sw, dh, dw, n] : {
+                 std::array{129, 193, 65, 97,   4},
+                 std::array{128, 192, 64, 96,   4},
+                 std::array{ 73,  97, 49, 65, 128}
+        })
+            for (int storage = 0; storage < 4; ++storage)
+                RunTensor<float>("NCHW", channels, {NVCV_INTERP_LINEAR, true}, sh, sw, dh, dw, Pattern::Random, n,
+                                 storage % 2, storage * sizeof(float), ((storage + 1) % 4) * sizeof(float),
+                                 (storage % 2) * sizeof(float));
+}
+
+template<class T>
+void CheckPlanarWideAntialiasSupportAndBatch()
+{
+    for (int channels : {3, 4})
+        for (bool padded : {false, true})
+        {
+            RunTensor<T>("NCHW", channels, {NVCV_INTERP_CUBIC, true}, 129, 193, 17, 65, Pattern::Random, 32, padded);
+            RunTensor<T>("NCHW", channels, {NVCV_INTERP_CUBIC, true}, 73, 97, 31, 33, Pattern::Random, 128, padded);
+        }
+}
+
+TEST(OpTvResize, aa_extension_planar_half_tall_support_and_small_batches)
+{
+    CheckPlanarWideAntialiasSupportAndBatch<__half>();
+}
+
+TEST(OpTvResize, aa_extension_planar_float_tall_support_and_small_batches)
+{
+    CheckPlanarWideAntialiasSupportAndBatch<float>();
 }
 
 TEST(OpTvResize, combined_dispatch_boundaries)
@@ -1291,6 +2477,1246 @@ constexpr Pattern FilteredNumericPattern()
     if constexpr (std::is_same_v<PixelType, float>)
         return Pattern::Cancellation;
     return Pattern::Step;
+}
+
+TEST(OpTvResize, scalar_linear_varshape_packet_boundaries_match_singles)
+{
+    const std::vector<std::array<int, 4>> geometries{
+        {37, 259, 17, 129},
+        {73,  97, 31,  44},
+        { 1,   7,  4,  11},
+        { 7,   1, 11,   4},
+        {17,  31,  9,  31},
+        {23,  19, 23,  19},
+        { 3,   5, 11,   9}
+    };
+    for (int count : {1, 2, 31, 32, 33, 63, 64, 65})
+    {
+        SCOPED_TRACE(count);
+        std::vector<std::array<int, 4>> sizes;
+        for (int sample = 0; sample < count; ++sample) sizes.push_back(geometries[sample % geometries.size()]);
+        ASSERT_NO_FATAL_FAILURE(CheckVarShapeBatchAgainstSingles<uint16_t>(1, {NVCV_INTERP_LINEAR, false}, sizes));
+        ASSERT_NO_FATAL_FAILURE(CheckVarShapeBatchAgainstSingles<int16_t>(1, {NVCV_INTERP_LINEAR, false}, sizes));
+    }
+    std::vector<std::array<int, 4>> sizes(33, {73, 97, 31, 44});
+    ASSERT_NO_FATAL_FAILURE(
+        CheckVarShapeBatchAgainstSingles<uint16_t>(1, {NVCV_INTERP_LINEAR, false}, sizes, true, true));
+    ASSERT_NO_FATAL_FAILURE(
+        CheckVarShapeBatchAgainstSingles<int16_t>(1, {NVCV_INTERP_LINEAR, false}, sizes, true, true));
+}
+
+TEST(OpTvResize, scalar_linear_varshape_launch_geometry_matches_singles)
+{
+    for (int count : {15, 16, 17, 33})
+    {
+        SCOPED_TRACE(count);
+        const std::vector<std::array<int, 4>> sizes(count, {73, 97, 257, 513});
+        ASSERT_NO_FATAL_FAILURE(CheckVarShapeBatchAgainstSingles<uint16_t>(1, {NVCV_INTERP_LINEAR, false}, sizes));
+        ASSERT_NO_FATAL_FAILURE(CheckVarShapeBatchAgainstSingles<int16_t>(1, {NVCV_INTERP_LINEAR, false}, sizes));
+    }
+    std::vector<std::array<int, 4>> sizes;
+    for (int width : {1, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257, 513})
+    {
+        const std::vector<std::array<int, 4>> uniformSizes(2, {37, 259, 257, width});
+        ASSERT_NO_FATAL_FAILURE(
+            CheckVarShapeBatchAgainstSingles<uint16_t>(1, {NVCV_INTERP_LINEAR, false}, uniformSizes));
+        ASSERT_NO_FATAL_FAILURE(
+            CheckVarShapeBatchAgainstSingles<int16_t>(1, {NVCV_INTERP_LINEAR, false}, uniformSizes));
+        sizes.push_back({37, 259, 257, width});
+        sizes.push_back({17, 31, 1, width});
+    }
+    ASSERT_NO_FATAL_FAILURE(CheckVarShapeBatchAgainstSingles<uint16_t>(1, {NVCV_INTERP_LINEAR, false}, sizes));
+    ASSERT_NO_FATAL_FAILURE(CheckVarShapeBatchAgainstSingles<int16_t>(1, {NVCV_INTERP_LINEAR, false}, sizes));
+}
+
+template<class PixelType>
+void CheckScalarLinearBatchStreams()
+{
+    constexpr int                               count = 33;
+    Stream                                      first;
+    Stream                                      second;
+    cvcuda::TvResize                            operation;
+    nvcv::ImageBatchVarShape                    input(count);
+    nvcv::ImageBatchVarShape                    outputFirst(count);
+    nvcv::ImageBatchVarShape                    outputSecond(count);
+    std::vector<std::unique_ptr<GuardedTensor>> sources;
+    std::vector<std::unique_ptr<GuardedTensor>> destinationsFirst;
+    std::vector<std::unique_ptr<GuardedTensor>> destinationsSecond;
+    std::vector<std::vector<PixelType>>         values(count);
+    std::vector<int32_t>                        sourceHeights(count, 37);
+    std::vector<int32_t>                        sourceWidths(count, 259);
+    std::vector<int32_t>                        destinationHeights(count, 17);
+    std::vector<int32_t>                        destinationWidths(count, 129);
+    for (int sample = 0; sample < count; ++sample)
+    {
+        sources.emplace_back(std::make_unique<GuardedTensor>("HWC", Dtype<PixelType>(), 1, 37, 259, 1));
+        destinationsFirst.emplace_back(std::make_unique<GuardedTensor>("HWC", Dtype<PixelType>(), 1, 17, 129, 1));
+        destinationsSecond.emplace_back(std::make_unique<GuardedTensor>("HWC", Dtype<PixelType>(), 1, 17, 129, 1));
+        values[sample] = Input<PixelType>(37, 259, 1, 1234 + sample);
+        sources[sample]->Set(0, values[sample]);
+        sources[sample]->Upload();
+        destinationsFirst[sample]->Set(0, std::vector<PixelType>(17 * 129));
+        destinationsSecond[sample]->Set(0, std::vector<PixelType>(17 * 129));
+        destinationsFirst[sample]->Upload();
+        destinationsSecond[sample]->Upload();
+        input.pushBack(sources[sample]->AsImage(Format(Dtype<PixelType>(), 1)));
+        outputFirst.pushBack(destinationsFirst[sample]->AsImage(Format(Dtype<PixelType>(), 1)));
+        outputSecond.pushBack(destinationsSecond[sample]->AsImage(Format(Dtype<PixelType>(), 1)));
+    }
+    auto requirements    = operation.getWorkspaceRequirements(count, sourceHeights.data(), sourceWidths.data(),
+                                                              destinationHeights.data(), destinationWidths.data(), 1,
+                                                              NVCV_INTERP_LINEAR, false);
+    auto workspaceFirst  = cvcuda::AllocateWorkspace(requirements);
+    auto workspaceSecond = cvcuda::AllocateWorkspace(requirements);
+    operation(first.value, workspaceFirst.get(), input, outputFirst, NVCV_INTERP_LINEAR, false);
+    operation(second.value, workspaceSecond.get(), input, outputSecond, NVCV_INTERP_LINEAR, false);
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(first.value));
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(second.value));
+    for (int sample = 0; sample < count; ++sample)
+    {
+        SCOPED_TRACE(sample);
+        destinationsFirst[sample]->Download();
+        destinationsSecond[sample]->Download();
+        auto firstResult  = destinationsFirst[sample]->Get<PixelType>(0);
+        auto secondResult = destinationsSecond[sample]->Get<PixelType>(0);
+        auto gold         = tvgold::Resize(values[sample], 37, 259, 17, 129, 1, NVCV_INTERP_LINEAR, false);
+        EXPECT_EQ(0, std::memcmp(firstResult.data(), secondResult.data(), firstResult.size() * sizeof(PixelType)));
+        EXPECT_TRUE(tvgold::WithinTolerance(gold, firstResult, NVCV_INTERP_LINEAR, false));
+        destinationsFirst[sample]->CheckPadding();
+        destinationsSecond[sample]->CheckPadding();
+    }
+}
+
+TEST(OpTvResize, scalar_linear_varshape_packets_on_two_caller_streams)
+{
+    ASSERT_NO_FATAL_FAILURE(CheckScalarLinearBatchStreams<uint16_t>());
+    ASSERT_NO_FATAL_FAILURE(CheckScalarLinearBatchStreams<int16_t>());
+}
+
+struct ScalarLinearExactCase
+{
+    std::array<int, 4> geometry;
+    unsigned           seed;
+};
+
+template<class PixelType>
+void ExpectScalarLinearExact(const std::vector<PixelType> &expected, const std::vector<PixelType> &actual)
+{
+    ASSERT_EQ(expected.size(), actual.size());
+    for (size_t pixel = 0; pixel < expected.size(); ++pixel)
+        EXPECT_EQ(expected[pixel], actual[pixel]) << "pixel=" << pixel;
+}
+
+template<class PixelType>
+void CheckScalarLinearExact(const std::vector<ScalarLinearExactCase> &cases, bool extrema = false, bool capture = false)
+{
+    const auto                                  count = static_cast<int>(cases.size());
+    Stream                                      singletonStream;
+    Stream                                      batchStream;
+    cvcuda::TvResize                            operation;
+    nvcv::ImageBatchVarShape                    input(count);
+    nvcv::ImageBatchVarShape                    output(count);
+    std::vector<std::unique_ptr<GuardedTensor>> sources;
+    std::vector<std::unique_ptr<GuardedTensor>> destinations;
+    std::vector<std::unique_ptr<GuardedTensor>> singles;
+    std::vector<std::vector<PixelType>>         values(count);
+    std::vector<std::vector<PixelType>>         expected(count);
+    std::vector<int32_t>                        sourceHeights(count);
+    std::vector<int32_t>                        sourceWidths(count);
+    std::vector<int32_t>                        destinationHeights(count);
+    std::vector<int32_t>                        destinationWidths(count);
+    for (int sample = 0; sample < count; ++sample)
+    {
+        const auto &geometry       = cases[sample].geometry;
+        sourceHeights[sample]      = geometry[0];
+        sourceWidths[sample]       = geometry[1];
+        destinationHeights[sample] = geometry[2];
+        destinationWidths[sample]  = geometry[3];
+        values[sample]             = Input<PixelType>(geometry[0], geometry[1], 1, cases[sample].seed);
+        if (extrema)
+        {
+            const std::array<PixelType, 8> pattern{std::numeric_limits<PixelType>::lowest(),
+                                                   std::numeric_limits<PixelType>::max(),
+                                                   PixelType(0),
+                                                   PixelType(1),
+                                                   PixelType(std::numeric_limits<PixelType>::lowest() + 1),
+                                                   PixelType(std::numeric_limits<PixelType>::max() - 1),
+                                                   PixelType(32767),
+                                                   PixelType(2)};
+            std::ranges::generate(values[sample], [&pattern, sample, pixel = size_t{0}]() mutable
+                                  { return pattern[(pixel++ + sample) % pattern.size()]; });
+        }
+        expected[sample]
+            = tvscalarlineargold::Resize(values[sample], geometry[0], geometry[1], geometry[2], geometry[3]);
+        sources.emplace_back(
+            std::make_unique<GuardedTensor>("HWC", Dtype<PixelType>(), 1, geometry[0], geometry[1], 1));
+        destinations.emplace_back(
+            std::make_unique<GuardedTensor>("HWC", Dtype<PixelType>(), 1, geometry[2], geometry[3], 1));
+        singles.emplace_back(
+            std::make_unique<GuardedTensor>("HWC", Dtype<PixelType>(), 1, geometry[2], geometry[3], 1));
+        sources.back()->Set(0, values[sample]);
+        sources.back()->Upload();
+        destinations.back()->Set(0, std::vector<PixelType>(size_t(geometry[2]) * geometry[3]));
+        destinations.back()->Upload();
+        singles.back()->Set(0, std::vector<PixelType>(size_t(geometry[2]) * geometry[3]));
+        singles.back()->Upload();
+        input.pushBack(sources.back()->AsImage(Format(Dtype<PixelType>(), 1)));
+        output.pushBack(destinations.back()->AsImage(Format(Dtype<PixelType>(), 1)));
+    }
+    auto workspace = cvcuda::AllocateWorkspace(
+        operation.getWorkspaceRequirements(count, sourceHeights.data(), sourceWidths.data(), destinationHeights.data(),
+                                           destinationWidths.data(), 1, NVCV_INTERP_LINEAR, false));
+    for (int sample = 0; sample < count; ++sample)
+    {
+        nvcv::ImageBatchVarShape singleInput(1);
+        nvcv::ImageBatchVarShape singleOutput(1);
+        singleInput.pushBack(input[sample]);
+        singleOutput.pushBack(singles[sample]->AsImage(Format(Dtype<PixelType>(), 1)));
+        operation(singletonStream.value, workspace.get(), singleInput, singleOutput, NVCV_INTERP_LINEAR, false);
+    }
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(singletonStream.value));
+    operation(batchStream.value, workspace.get(), input, output, NVCV_INTERP_LINEAR, false);
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(batchStream.value));
+    if (capture)
+    {
+        ASSERT_EQ(cudaSuccess, cudaStreamBeginCapture(batchStream.value, cudaStreamCaptureModeThreadLocal));
+        operation(batchStream.value, workspace.get(), input, output, NVCV_INTERP_LINEAR, false);
+        cudaGraph_t     graph;
+        cudaGraphExec_t executable;
+        ASSERT_EQ(cudaSuccess, cudaStreamEndCapture(batchStream.value, &graph));
+        ASSERT_EQ(cudaSuccess, cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0));
+        ASSERT_EQ(cudaSuccess, cudaGraphLaunch(executable, batchStream.value));
+        ASSERT_EQ(cudaSuccess, cudaGraphLaunch(executable, batchStream.value));
+        ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(batchStream.value));
+        ASSERT_EQ(cudaSuccess, cudaGraphExecDestroy(executable));
+        ASSERT_EQ(cudaSuccess, cudaGraphDestroy(graph));
+    }
+    for (int sample = 0; sample < count; ++sample)
+    {
+        const auto &geometry = cases[sample].geometry;
+        SCOPED_TRACE(::testing::Message()
+                     << "sample=" << sample << " count=" << count << " seed=" << cases[sample].seed
+                     << " geometry=" << geometry[0] << 'x' << geometry[1] << "->" << geometry[2] << 'x' << geometry[3]);
+        destinations[sample]->Download();
+        singles[sample]->Download();
+        auto actual = destinations[sample]->Get<PixelType>(0);
+        ASSERT_NO_FATAL_FAILURE(ExpectScalarLinearExact(expected[sample], actual));
+        ASSERT_NO_FATAL_FAILURE(ExpectScalarLinearExact(expected[sample], singles[sample]->Get<PixelType>(0)));
+        destinations[sample]->CheckPadding();
+        singles[sample]->CheckPadding();
+        sources[sample]->Download();
+        EXPECT_EQ(values[sample], sources[sample]->Get<PixelType>(0));
+        sources[sample]->CheckPadding();
+        for (const char *layout : kLayouts)
+        {
+            SCOPED_TRACE(layout);
+            GuardedTensor tensorInput(layout, Dtype<PixelType>(), 1, geometry[0], geometry[1], 1);
+            GuardedTensor tensorOutput(layout, Dtype<PixelType>(), 1, geometry[2], geometry[3], 1);
+            tensorInput.Set(0, values[sample]);
+            tensorInput.Upload();
+            tensorOutput.Set(0, std::vector<PixelType>(size_t(geometry[2]) * geometry[3]));
+            tensorOutput.Upload();
+            auto tensorWorkspace = cvcuda::AllocateWorkspace(operation.getWorkspaceRequirements(
+                1, geometry[0], geometry[1], geometry[2], geometry[3], 1, NVCV_INTERP_LINEAR, false));
+            operation(batchStream.value, tensorWorkspace.get(), tensorInput.tensor, tensorOutput.tensor,
+                      NVCV_INTERP_LINEAR, false);
+            ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(batchStream.value));
+            tensorOutput.Download();
+            auto tensorResult = tensorOutput.Get<PixelType>(0);
+            ASSERT_NO_FATAL_FAILURE(ExpectScalarLinearExact(expected[sample], tensorResult));
+            EXPECT_EQ(actual, tensorResult);
+            tensorOutput.CheckPadding();
+            tensorInput.Download();
+            EXPECT_EQ(values[sample], tensorInput.Get<PixelType>(0));
+            tensorInput.CheckPadding();
+        }
+    }
+}
+
+template<class PixelType>
+class OpTvResizeScalarLinearExact : public ::testing::Test
+{
+};
+
+using ScalarLinearExactTypes = ::testing::Types<uint16_t, int16_t>;
+TYPED_TEST_SUITE(OpTvResizeScalarLinearExact, ScalarLinearExactTypes);
+
+TYPED_TEST(OpTvResizeScalarLinearExact, full_range_random_every_packet_tail)
+{
+    const std::array<std::array<int, 4>, 9> geometries{
+        {{73, 97, 31, 44},
+         {13, 17, 7, 23},
+         {1, 7, 4, 11},
+         {7, 1, 11, 4},
+         {17, 31, 9, 31},
+         {17, 31, 17, 65},
+         {23, 19, 23, 19},
+         {1, 1, 7, 33},
+         {3, 5, 11, 9}}
+    };
+    for (int count = 1; count <= 65; ++count)
+    {
+        SCOPED_TRACE(count);
+        std::vector<ScalarLinearExactCase> cases;
+        for (int sample = 0; sample < count; ++sample)
+            cases.push_back({geometries[sample % geometries.size()], unsigned(1234 + sample)});
+        ASSERT_NO_FATAL_FAILURE(CheckScalarLinearExact<TypeParam>(cases));
+    }
+}
+
+TYPED_TEST(OpTvResizeScalarLinearExact, full_range_extrema_and_saturation)
+{
+    std::vector<ScalarLinearExactCase>      cases;
+    const std::array<std::array<int, 4>, 5> geometries{
+        {{13, 17, 7, 23}, {19, 23, 37, 53}, {1, 7, 1, 33}, {7, 1, 33, 1}, {23, 19, 23, 19}}
+    };
+    for (int sample = 0; sample < 65; ++sample)
+        cases.push_back({geometries[sample % geometries.size()], unsigned(4321 + sample)});
+    ASSERT_NO_FATAL_FAILURE(CheckScalarLinearExact<TypeParam>(cases, true));
+}
+
+TYPED_TEST(OpTvResizeScalarLinearExact, all_launch_width_buckets_and_heterogeneous_rows)
+{
+    std::vector<ScalarLinearExactCase> cases;
+    for (int width : {1, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257, 513})
+    {
+        SCOPED_TRACE(width);
+        ASSERT_NO_FATAL_FAILURE(CheckScalarLinearExact<TypeParam>({
+            {{37, 259, 257, width}, 1234},
+            {{37, 259, 257, width}, 1235}
+        }));
+        cases.push_back({
+            {37, 259, 257, width},
+            unsigned(1234 + width)
+        });
+        cases.push_back({
+            {17, 31, 1, width},
+            unsigned(4321 + width)
+        });
+    }
+    ASSERT_NO_FATAL_FAILURE(CheckScalarLinearExact<TypeParam>(cases));
+}
+
+TYPED_TEST(OpTvResizeScalarLinearExact, grid_height_count_transitions)
+{
+    for (int count : {15, 16, 17, 31, 32, 33, 63, 64, 65})
+    {
+        SCOPED_TRACE(count);
+        std::vector<ScalarLinearExactCase> cases;
+        for (int sample = 0; sample < count; ++sample)
+            cases.push_back({
+                {73, 97, 257, 513},
+                unsigned(1234 + sample)
+            });
+        ASSERT_NO_FATAL_FAILURE(CheckScalarLinearExact<TypeParam>(cases));
+    }
+}
+
+TYPED_TEST(OpTvResizeScalarLinearExact, caller_streams_and_repeated_graph_replay)
+{
+    std::vector<ScalarLinearExactCase> cases;
+    for (int sample = 0; sample < 33; ++sample)
+        cases.push_back({
+            {73, 97, 31, 44},
+            unsigned(1234 + sample)
+        });
+    ASSERT_NO_FATAL_FAILURE(CheckScalarLinearExact<TypeParam>(cases, false, true));
+}
+
+void CheckScalarLinearHalfBoundary(std::array<int, 4> geometry, unsigned seed, size_t pixel)
+{
+    auto input = Input<uint16_t>(geometry[0], geometry[1], 1, seed);
+    auto exact = tvscalarlineargold::Resize(input, geometry[0], geometry[1], geometry[2], geometry[3]);
+    auto broad
+        = tvgold::Resize(input, geometry[0], geometry[1], geometry[2], geometry[3], 1, NVCV_INTERP_LINEAR, false);
+    ASSERT_LT(pixel, exact.size());
+    EXPECT_NE(exact[pixel], broad[pixel]);
+    std::vector<ScalarLinearExactCase> cases(33, {geometry, seed});
+    ASSERT_NO_FATAL_FAILURE(CheckScalarLinearExact<uint16_t>(cases));
+}
+
+TEST(OpTvResizeScalarLinearExactRegression, fused_rounding_below_half_seed1234_pixel508)
+{
+    ASSERT_NO_FATAL_FAILURE(CheckScalarLinearHalfBoundary({73, 97, 31, 44}, 1234, 508));
+}
+
+TEST(OpTvResizeScalarLinearExactRegression, fused_rounding_above_half_seed1234_pixel550)
+{
+    ASSERT_NO_FATAL_FAILURE(CheckScalarLinearHalfBoundary({73, 97, 31, 44}, 1234, 550));
+}
+
+TEST(OpTvResizeScalarLinearExactRegression, fused_rounding_above_half_seed1247_pixel58)
+{
+    ASSERT_NO_FATAL_FAILURE(CheckScalarLinearHalfBoundary({13, 17, 7, 23}, 1247, 58));
+}
+
+template<class PixelType>
+void SetAntialiasExtrema(std::vector<PixelType> &values, size_t sample)
+{
+    float low;
+    float high;
+    if constexpr (std::is_integral_v<PixelType>)
+    {
+        low  = float(std::numeric_limits<PixelType>::lowest());
+        high = float(std::numeric_limits<PixelType>::max());
+    }
+    else if constexpr (std::is_same_v<PixelType, __half>)
+    {
+        low  = -65504.f;
+        high = 65504.f;
+    }
+    else
+    {
+        low  = -0x1p100f;
+        high = 0x1p100f;
+    }
+    if constexpr (std::is_same_v<PixelType, __half>)
+    {
+        std::ranges::fill(values, tvgold::Store<PixelType>(sample % 2 == 0 ? low : high));
+    }
+    else
+    {
+        std::ranges::generate(values, [sample, low, high, pixel = size_t{0}]() mutable
+                              { return tvgold::Store<PixelType>((pixel++ + sample) % 3 == 0 ? low : high); });
+    }
+}
+
+template<class PixelType>
+struct AntialiasBatchRegressionData
+{
+    nvcv::ImageBatchVarShape                    input;
+    nvcv::ImageBatchVarShape                    output;
+    nvcv::ImageBatchVarShape                    singletonOutput;
+    std::vector<std::unique_ptr<GuardedTensor>> sources;
+    std::vector<std::unique_ptr<GuardedTensor>> destinations;
+    std::vector<std::unique_ptr<GuardedTensor>> singles;
+    std::vector<std::vector<PixelType>>         values;
+    std::vector<int32_t>                        sourceHeights;
+    std::vector<int32_t>                        sourceWidths;
+    std::vector<int32_t>                        destinationHeights;
+    std::vector<int32_t>                        destinationWidths;
+
+    AntialiasBatchRegressionData(int channels, const std::vector<std::array<int, 4>> &sizes, unsigned seed,
+                                 bool extrema)
+        : input(static_cast<int>(sizes.size()))
+        , output(static_cast<int>(sizes.size()))
+        , singletonOutput(static_cast<int>(sizes.size()))
+        , values(sizes.size())
+        , sourceHeights(sizes.size())
+        , sourceWidths(sizes.size())
+        , destinationHeights(sizes.size())
+        , destinationWidths(sizes.size())
+    {
+        for (size_t sample = 0; sample < sizes.size(); ++sample)
+        {
+            const auto &size           = sizes[sample];
+            sourceHeights[sample]      = size[0];
+            sourceWidths[sample]       = size[1];
+            destinationHeights[sample] = size[2];
+            destinationWidths[sample]  = size[3];
+            int element                = Dtype<PixelType>().strideBytes();
+            sources.emplace_back(std::make_unique<GuardedTensor>("HWC", Dtype<PixelType>(), 1, size[0], size[1],
+                                                                 channels, true, int(sample % 4) * element,
+                                                                 int(sample % 3) * element));
+            destinations.emplace_back(std::make_unique<GuardedTensor>("HWC", Dtype<PixelType>(), 1, size[2], size[3],
+                                                                      channels, true, int((sample + 1) % 4) * element,
+                                                                      int((sample + 1) % 3) * element));
+            singles.emplace_back(std::make_unique<GuardedTensor>("HWC", Dtype<PixelType>(), 1, size[2], size[3],
+                                                                 channels, true, int((sample + 2) % 4) * element,
+                                                                 int((sample + 2) % 3) * element));
+            values[sample] = Input<PixelType>(size[0], size[1], channels, seed + static_cast<unsigned>(sample));
+            if (extrema)
+            {
+                SetAntialiasExtrema(values[sample], sample);
+            }
+            sources.back()->Set(0, values[sample]);
+            sources.back()->Upload();
+            destinations.back()->Set(0, std::vector<PixelType>(size_t(size[2]) * size[3] * channels));
+            destinations.back()->Upload();
+            singles.back()->Set(0, std::vector<PixelType>(size_t(size[2]) * size[3] * channels));
+            singles.back()->Upload();
+            input.pushBack(sources.back()->AsImage(Format(Dtype<PixelType>(), channels)));
+            output.pushBack(destinations.back()->AsImage(Format(Dtype<PixelType>(), channels)));
+            singletonOutput.pushBack(singles.back()->AsImage(Format(Dtype<PixelType>(), channels)));
+        }
+    }
+};
+
+bool AntialiasIntegerGoldEligible(const std::array<int, 4> &geometry, NVCVInterpolationType interpolation)
+{
+    int maximumRatio = interpolation == NVCV_INTERP_CUBIC ? 7 : 15;
+    return geometry[0] >= 8 && geometry[1] >= 8 && geometry[2] >= 16 && geometry[3] >= 16 && geometry[0] != geometry[2]
+        && geometry[1] != geometry[3] && int64_t(geometry[0]) <= int64_t(maximumRatio) * geometry[2]
+        && int64_t(geometry[1]) <= int64_t(maximumRatio) * geometry[3];
+}
+
+template<class PixelType>
+void CheckAntialiasIntegerGold(const std::vector<PixelType> &input, const std::vector<PixelType> &actual,
+                               const std::array<int, 4> &geometry, int channels, NVCVInterpolationType interpolation)
+{
+    if constexpr (std::is_integral_v<PixelType>)
+    {
+        if (AntialiasIntegerGoldEligible(geometry, interpolation))
+        {
+            auto exactGold = tvaa1integergold::Resize(input, geometry[0], geometry[1], geometry[2], geometry[3],
+                                                      channels, interpolation);
+            EXPECT_EQ(exactGold, actual) << DifferenceContext(exactGold, actual);
+        }
+    }
+}
+
+template<class PixelType>
+void CheckAntialiasBatchOutputs(AntialiasBatchRegressionData<PixelType> &data,
+                                const std::vector<std::array<int, 4>> &sizes, int channels,
+                                NVCVInterpolationType interpolation, bool extrema, bool second)
+{
+    auto count = static_cast<int>(sizes.size());
+    for (int sample = 0; sample < count; ++sample)
+    {
+        const auto &geometry = sizes[sample];
+        SCOPED_TRACE(::testing::Message()
+                     << "sample=" << sample << " count=" << count << " channels=" << channels
+                     << " mode=" << interpolation << " second=" << second << " geometry=" << geometry[0] << 'x'
+                     << geometry[1] << "->" << geometry[2] << 'x' << geometry[3] << " extrema=" << extrema);
+        data.destinations[sample]->Download();
+        data.singles[sample]->Download();
+        auto actual = data.destinations[sample]->template Get<PixelType>(0);
+        auto single = data.singles[sample]->template Get<PixelType>(0);
+        EXPECT_EQ(0, std::memcmp(actual.data(), single.data(), actual.size() * sizeof(PixelType)));
+        ASSERT_NO_FATAL_FAILURE(
+            CheckAntialiasIntegerGold(data.values[sample], actual, geometry, channels, interpolation));
+        auto gold = tvgold::Resize(data.values[sample], geometry[0], geometry[1], geometry[2], geometry[3], channels,
+                                   interpolation, true);
+        EXPECT_TRUE(tvgold::WithinTolerance(gold, actual, interpolation, true,
+                                            geometry[0] == geometry[2] && geometry[1] == geometry[3]))
+            << DifferenceContext(gold, actual);
+        data.destinations[sample]->CheckPadding();
+        data.singles[sample]->CheckPadding();
+        data.sources[sample]->Download();
+        auto unchanged = data.sources[sample]->template Get<PixelType>(0);
+        EXPECT_EQ(0, std::memcmp(data.values[sample].data(), unchanged.data(), unchanged.size() * sizeof(PixelType)));
+        data.sources[sample]->CheckPadding();
+    }
+}
+
+template<class PixelType>
+void CheckAntialiasBatchRegression(int channels, NVCVInterpolationType mode,
+                                   const std::vector<std::array<int, 4>> &sizes, bool extrema = false,
+                                   bool capture = false, bool changeGeometryAndMode = false)
+{
+    ASSERT_FALSE(sizes.empty());
+    auto count       = static_cast<int>(sizes.size());
+    auto secondSizes = sizes;
+    auto secondMode  = mode;
+    if (changeGeometryAndMode)
+    {
+        secondSizes.assign(count, {37, 259, 17, 68});
+        secondMode = mode == NVCV_INTERP_LINEAR ? NVCV_INTERP_CUBIC : NVCV_INTERP_LINEAR;
+    }
+    AntialiasBatchRegressionData<PixelType> first(channels, sizes, 1234, extrema);
+    AntialiasBatchRegressionData<PixelType> second(channels, secondSizes, 9876, extrema);
+    Stream                                  firstStream;
+    Stream                                  secondStream;
+    cvcuda::TvResize                        operation;
+    auto firstWorkspace  = cvcuda::AllocateWorkspace(operation.getWorkspaceRequirements(
+         count, first.sourceHeights.data(), first.sourceWidths.data(), first.destinationHeights.data(),
+         first.destinationWidths.data(), channels, mode, true));
+    auto secondWorkspace = cvcuda::AllocateWorkspace(operation.getWorkspaceRequirements(
+        count, second.sourceHeights.data(), second.sourceWidths.data(), second.destinationHeights.data(),
+        second.destinationWidths.data(), channels, secondMode, true));
+    for (int sample = 0; sample < count; ++sample)
+    {
+        nvcv::ImageBatchVarShape singleInput(1);
+        nvcv::ImageBatchVarShape singleOutput(1);
+        singleInput.pushBack(first.input[sample]);
+        singleOutput.pushBack(first.singletonOutput[sample]);
+        operation(firstStream.value, firstWorkspace.get(), singleInput, singleOutput, mode, true);
+        nvcv::ImageBatchVarShape otherInput(1);
+        nvcv::ImageBatchVarShape otherOutput(1);
+        otherInput.pushBack(second.input[sample]);
+        otherOutput.pushBack(second.singletonOutput[sample]);
+        operation(secondStream.value, secondWorkspace.get(), otherInput, otherOutput, secondMode, true);
+    }
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(firstStream.value));
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(secondStream.value));
+    for (int replay = 0; replay < 2; ++replay)
+    {
+        operation(firstStream.value, firstWorkspace.get(), first.input, first.output, mode, true);
+        operation(secondStream.value, secondWorkspace.get(), second.input, second.output, secondMode, true);
+        ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(firstStream.value));
+        ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(secondStream.value));
+    }
+    if (capture)
+    {
+        ASSERT_EQ(cudaSuccess, cudaStreamBeginCapture(firstStream.value, cudaStreamCaptureModeThreadLocal));
+        operation(firstStream.value, firstWorkspace.get(), first.input, first.output, mode, true);
+        cudaGraph_t     graph;
+        cudaGraphExec_t executable;
+        ASSERT_EQ(cudaSuccess, cudaStreamEndCapture(firstStream.value, &graph));
+        ASSERT_EQ(cudaSuccess, cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0));
+        for (int replay = 0; replay < 2; ++replay)
+        {
+            ASSERT_EQ(cudaSuccess, cudaGraphLaunch(executable, firstStream.value));
+            operation(secondStream.value, secondWorkspace.get(), second.input, second.output, secondMode, true);
+            ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(firstStream.value));
+            ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(secondStream.value));
+        }
+        ASSERT_EQ(cudaSuccess, cudaGraphExecDestroy(executable));
+        ASSERT_EQ(cudaSuccess, cudaGraphDestroy(graph));
+    }
+    ASSERT_NO_FATAL_FAILURE(CheckAntialiasBatchOutputs(first, sizes, channels, mode, extrema, false));
+    ASSERT_NO_FATAL_FAILURE(CheckAntialiasBatchOutputs(second, secondSizes, channels, secondMode, extrema, true));
+}
+
+template<class PixelType>
+void CheckNonAABatchSample(AntialiasBatchRegressionData<PixelType> &data, const std::array<int, 4> &shape, int sample,
+                           int channels, int count, NVCVInterpolationType mode, bool exactFloatingFma)
+{
+    data.destinations[sample]->Download();
+    data.singles[sample]->Download();
+    auto actual    = data.destinations[sample]->template Get<PixelType>(0);
+    auto singleton = data.singles[sample]->template Get<PixelType>(0);
+    EXPECT_EQ(0, std::memcmp(actual.data(), singleton.data(), actual.size() * sizeof(PixelType)));
+    if constexpr (std::is_integral_v<PixelType>)
+    {
+        auto gold
+            = tvnoaaintegergold::Resize(data.values[sample], shape[0], shape[1], shape[2], shape[3], channels, mode);
+        EXPECT_EQ(gold, actual) << DifferenceContext(gold, actual);
+    }
+    else if (exactFloatingFma)
+    {
+        SCOPED_TRACE(::testing::Message()
+                     << "channels=" << channels << " mode=" << mode << " count=" << count << " sample=" << sample
+                     << " shape=" << shape[0] << 'x' << shape[1] << "->" << shape[2] << 'x' << shape[3]);
+        auto gold
+            = tvnoaafloatgold::Resize(data.values[sample], shape[0], shape[1], shape[2], shape[3], channels, mode);
+        EXPECT_EQ(0, std::memcmp(gold.data(), actual.data(), actual.size() * sizeof(PixelType)))
+            << DifferenceContext(gold, actual);
+    }
+    else
+    {
+        auto gold = tvgold::Resize(data.values[sample], shape[0], shape[1], shape[2], shape[3], channels, mode, false);
+        EXPECT_TRUE(tvgold::WithinTolerance(gold, actual, mode, false)) << DifferenceContext(gold, actual);
+    }
+    data.destinations[sample]->CheckPadding();
+    data.singles[sample]->CheckPadding();
+    data.sources[sample]->Download();
+    data.sources[sample]->CheckPadding();
+    auto unchanged = data.sources[sample]->template Get<PixelType>(0);
+    EXPECT_EQ(0, std::memcmp(data.values[sample].data(), unchanged.data(), unchanged.size() * sizeof(PixelType)));
+}
+
+template<class PixelType>
+void CheckNonAABatchExtension(int channels, int count, NVCVInterpolationType mode, bool capture, bool extrema = true,
+                              bool onlyBothAxes = false, bool exactFloatingFma = false,
+                              const std::vector<std::array<int, 4>> &customGeometries = {})
+{
+    std::vector<std::array<int, 4>> geometries;
+    std::vector<std::array<int, 4>> choices{
+        std::array<int, 4>{ 73,  97, 31, 31},
+        { 73,  97, 32, 32},
+        { 73,  97, 33, 33},
+        {129, 193, 65, 63},
+        { 33,  47, 65, 71},
+        { 17,  31, 17, 65},
+        { 17,  31,  9, 31},
+        {  1,   7,  4, 11},
+        {  7,   1, 11,  4}
+    };
+    if (onlyBothAxes)
+        std::erase_if(choices, [](const auto &shape) { return shape[0] == shape[2] || shape[1] == shape[3]; });
+    if (customGeometries.empty())
+        for (int sample = 0; sample < count; ++sample) geometries.push_back(choices[sample % choices.size()]);
+    else
+    {
+        ASSERT_EQ(size_t(count), customGeometries.size());
+        geometries = customGeometries;
+    }
+    AntialiasBatchRegressionData<PixelType> first(channels, geometries, 1234, extrema);
+    AntialiasBatchRegressionData<PixelType> second(channels, geometries, 9876, extrema);
+    Stream                                  firstStream;
+    Stream                                  secondStream;
+    cvcuda::TvResize                        operation;
+    auto                                    workspace = cvcuda::AllocateWorkspace(operation.getWorkspaceRequirements(
+                                           count, first.sourceHeights.data(), first.sourceWidths.data(), first.destinationHeights.data(),
+                                           first.destinationWidths.data(), channels, mode, false));
+    auto otherWorkspace                               = cvcuda::AllocateWorkspace(operation.getWorkspaceRequirements(
+                                      count, second.sourceHeights.data(), second.sourceWidths.data(), second.destinationHeights.data(),
+                                      second.destinationWidths.data(), channels, mode, false));
+    for (int sample = 0; sample < count; ++sample)
+    {
+        nvcv::ImageBatchVarShape input(1);
+        nvcv::ImageBatchVarShape output(1);
+        nvcv::ImageBatchVarShape otherInput(1);
+        nvcv::ImageBatchVarShape otherOutput(1);
+        input.pushBack(first.input[sample]);
+        output.pushBack(first.singletonOutput[sample]);
+        otherInput.pushBack(second.input[sample]);
+        otherOutput.pushBack(second.singletonOutput[sample]);
+        operation(firstStream.value, workspace.get(), input, output, mode, false);
+        operation(secondStream.value, otherWorkspace.get(), otherInput, otherOutput, mode, false);
+    }
+    operation(firstStream.value, workspace.get(), first.input, first.output, mode, false);
+    operation(secondStream.value, otherWorkspace.get(), second.input, second.output, mode, false);
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(firstStream.value));
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(secondStream.value));
+    if (capture)
+    {
+        cudaGraph_t     graph;
+        cudaGraphExec_t executable;
+        ASSERT_EQ(cudaSuccess, cudaStreamBeginCapture(firstStream.value, cudaStreamCaptureModeThreadLocal));
+        operation(firstStream.value, workspace.get(), first.input, first.output, mode, false);
+        ASSERT_EQ(cudaSuccess, cudaStreamEndCapture(firstStream.value, &graph));
+        ASSERT_EQ(cudaSuccess, cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0));
+        for (int replay = 0; replay < 3; ++replay)
+        {
+            ASSERT_EQ(cudaSuccess, cudaGraphLaunch(executable, firstStream.value));
+            operation(secondStream.value, otherWorkspace.get(), second.input, second.output, mode, false);
+            ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(firstStream.value));
+            ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(secondStream.value));
+        }
+        ASSERT_EQ(cudaSuccess, cudaGraphExecDestroy(executable));
+        ASSERT_EQ(cudaSuccess, cudaGraphDestroy(graph));
+    }
+    for (auto *data : {&first, &second})
+        for (int sample = 0; sample < count; ++sample)
+            CheckNonAABatchSample(*data, geometries[sample], sample, channels, count, mode, exactFloatingFma);
+}
+
+TYPED_TEST(OpTvResize, non_aa_extension_packet_tails_exact_and_graph_replay)
+{
+    for (int channels : {1, 3, 4})
+        for (auto mode : {NVCV_INTERP_LINEAR, NVCV_INTERP_CUBIC})
+            for (int count : {31, 32, 33, 43})
+                ASSERT_NO_FATAL_FAILURE(CheckNonAABatchExtension<TypeParam>(channels, count, mode, count == 33));
+}
+
+void CheckNonAAScalarFullRangePacketTypes(int count, NVCVInterpolationType mode)
+{
+    ASSERT_NO_FATAL_FAILURE(CheckNonAABatchExtension<uint16_t>(1, count, mode, count == 33, false, true));
+    ASSERT_NO_FATAL_FAILURE(CheckNonAABatchExtension<int16_t>(1, count, mode, count == 33, false, true));
+}
+
+TEST(OpTvResize, non_aa_extension_scalar_full_range_random_packets_exact)
+{
+    for (auto mode : {NVCV_INTERP_LINEAR, NVCV_INTERP_CUBIC})
+        for (int count : {31, 32, 33}) ASSERT_NO_FATAL_FAILURE(CheckNonAAScalarFullRangePacketTypes(count, mode));
+}
+
+TYPED_TEST(OpTvResize, non_aa_extension_vector_full_range_random_packets)
+{
+    for (int channels : {3, 4})
+        for (auto mode : {NVCV_INTERP_LINEAR, NVCV_INTERP_CUBIC})
+            for (int count : {31, 32, 33})
+                ASSERT_NO_FATAL_FAILURE(
+                    CheckNonAABatchExtension<TypeParam>(channels, count, mode, count == 33, false, true, true));
+}
+
+TEST(OpTvResize, non_aa_float4_cubic_packets_reject_late_ineligible_row_pair)
+{
+    std::vector<std::array<int, 4>> geometries(33, {73, 97, 31, 33});
+    geometries.back() = {129, 193, 31, 65};
+    ASSERT_NO_FATAL_FAILURE(
+        CheckNonAABatchExtension<float>(4, 33, NVCV_INTERP_CUBIC, true, false, true, true, geometries));
+}
+
+template<class T>
+std::vector<T> NonAntialiasExactGold(const std::vector<T> &values, int sh, int sw, int dh, int dw, int channels,
+                                     NVCVInterpolationType mode)
+{
+    if constexpr (std::is_integral_v<T>)
+        return tvnoaaintegergold::Resize(values, sh, sw, dh, dw, channels, mode);
+    else
+        return tvnoaafloatgold::Resize(values, sh, sw, dh, dw, channels, mode);
+}
+
+template<class T>
+void CheckNonAAInterleavedActiveTiles(int channels, NVCVInterpolationType mode, int width, bool padded)
+{
+    constexpr int sh = 513;
+    constexpr int sw = 769;
+    constexpr int dh = 257;
+    SCOPED_TRACE(::testing::Message() << "channels=" << channels << " mode=" << mode << " width=" << width
+                                      << " padded=" << padded << " dtype=" << Dtype<T>());
+    // The output area admits the interleaved kernels; odd height and width exercise their scalar tails.
+    GuardedTensor input("NHWC", Dtype<T>(), 1, sh, sw, channels, padded, padded ? sizeof(T) : 0,
+                        padded ? sizeof(T) : 0);
+    GuardedTensor tensorOutput("NHWC", Dtype<T>(), 1, dh, width, channels, padded, padded ? 3 * sizeof(T) : 0,
+                               padded ? sizeof(T) : 0);
+    GuardedTensor imageOutput("NHWC", Dtype<T>(), 1, dh, width, channels, padded, padded ? sizeof(T) : 0,
+                              padded ? sizeof(T) : 0);
+    auto          values = Input<T>(sh, sw, channels, 1234);
+    input.Set(0, values);
+    input.Upload();
+    tensorOutput.Set(0, std::vector<T>(size_t(dh) * width * channels));
+    imageOutput.Set(0, std::vector<T>(size_t(dh) * width * channels));
+    tensorOutput.Upload();
+    imageOutput.Upload();
+    nvcv::ImageBatchVarShape images(1);
+    nvcv::ImageBatchVarShape outputs(1);
+    images.pushBack(input.AsImage(Format(Dtype<T>(), channels)));
+    outputs.pushBack(imageOutput.AsImage(Format(Dtype<T>(), channels)));
+    Stream           stream;
+    cvcuda::TvResize operation;
+    auto             workspace
+        = cvcuda::AllocateWorkspace(operation.getWorkspaceRequirements(1, sh, sw, dh, width, channels, mode, false));
+    auto execute = [&]
+    {
+        operation(stream.value, workspace.get(), input.tensor, tensorOutput.tensor, mode, false);
+        operation(stream.value, workspace.get(), images, outputs, mode, false);
+    };
+    auto check = [&](bool exportFixtures)
+    {
+        auto gold = NonAntialiasExactGold(values, sh, sw, dh, width, channels, mode);
+        for (auto *output : {&tensorOutput, &imageOutput})
+        {
+            output->Download();
+            auto actual = output->template Get<T>(0);
+            EXPECT_EQ(0, std::memcmp(gold.data(), actual.data(), gold.size() * sizeof(T)))
+                << DifferenceContext(gold, actual);
+            output->CheckPadding();
+            if (exportFixtures)
+                tvfixture::Export(output == &tensorOutput ? "NHWC" : "VarShape", channels, 0, 1, padded, sh, sw, dh,
+                                  width, mode, false, int(Pattern::Random), values, gold, actual);
+        }
+        input.Download();
+        auto unchanged = input.template Get<T>(0);
+        EXPECT_EQ(0, std::memcmp(values.data(), unchanged.data(), values.size() * sizeof(T)));
+        input.CheckPadding();
+    };
+    execute();
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream.value));
+    ASSERT_NO_FATAL_FAILURE(check(true));
+    if (padded && width == 385)
+    {
+        cudaGraph_t     graph;
+        cudaGraphExec_t executable;
+        ASSERT_EQ(cudaSuccess, cudaStreamBeginCapture(stream.value, cudaStreamCaptureModeThreadLocal));
+        execute();
+        ASSERT_EQ(cudaSuccess, cudaStreamEndCapture(stream.value, &graph));
+        ASSERT_EQ(cudaSuccess, cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0));
+        for (int replay = 0; replay < 2; ++replay)
+        {
+            values = Input<T>(sh, sw, channels, 4321 + replay);
+            input.Set(0, values);
+            input.Upload();
+            ASSERT_EQ(cudaSuccess, cudaGraphLaunch(executable, stream.value));
+            ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream.value));
+            ASSERT_NO_FATAL_FAILURE(check(false));
+        }
+        ASSERT_EQ(cudaSuccess, cudaGraphExecDestroy(executable));
+        ASSERT_EQ(cudaSuccess, cudaGraphDestroy(graph));
+    }
+}
+
+template<class T>
+void CheckNonAAInterleavedActiveTileWidths(int channels, NVCVInterpolationType mode)
+{
+    for (int width : {383, 384, 385})
+        for (bool padded : {false, true})
+            ASSERT_NO_FATAL_FAILURE(CheckNonAAInterleavedActiveTiles<T>(channels, mode, width, padded));
+}
+
+template<class T>
+void CheckNonAAInterleavedActiveTileMatrix()
+{
+    for (int channels : {3, 4})
+        for (auto mode : {NVCV_INTERP_LINEAR, NVCV_INTERP_CUBIC})
+            ASSERT_NO_FATAL_FAILURE(CheckNonAAInterleavedActiveTileWidths<T>(channels, mode));
+}
+
+TEST(OpTvResize, non_aa_interleaved_u16_active_tiles_and_graph)
+{
+    CheckNonAAInterleavedActiveTileMatrix<uint16_t>();
+}
+
+TEST(OpTvResize, non_aa_interleaved_i16_active_tiles_and_graph)
+{
+    CheckNonAAInterleavedActiveTileMatrix<int16_t>();
+}
+
+TEST(OpTvResize, non_aa_interleaved_f16_active_tiles_and_graph)
+{
+    CheckNonAAInterleavedActiveTileMatrix<__half>();
+}
+
+TEST(OpTvResize, non_aa_interleaved_f32_active_tiles_and_graph)
+{
+    CheckNonAAInterleavedActiveTileMatrix<float>();
+}
+
+template<class T>
+void CheckNonAAFloatingScalarLateIdentity(NVCVInterpolationType mode, bool lateIdentity = true)
+{
+    constexpr int                   count = 33;
+    std::vector<std::array<int, 4>> sizes(count, {8, 11, 7, 9});
+    if (lateIdentity)
+        sizes.back() = {8, 11, 8, 11};
+    AntialiasBatchRegressionData<T> data(1, sizes, 1234, false);
+    if (lateIdentity)
+    {
+        constexpr std::array<uint16_t, 6> halfBits{0x7c01, 0x7e35, 0xfc01, 0x8000, 0x0001, 0x3c00};
+        constexpr std::array<uint32_t, 6> floatBits{0x7f800001, 0x7fc12345, 0xff800001,
+                                                    0x80000000, 0x00000001, 0x3f800000};
+        for (size_t i = 0; i < data.values.back().size(); ++i)
+        {
+            if constexpr (std::is_same_v<T, __half>)
+                std::memcpy(static_cast<void *>(&data.values.back()[i]), &halfBits[i % halfBits.size()], sizeof(T));
+            else
+                std::memcpy(&data.values.back()[i], &floatBits[i % floatBits.size()], sizeof(T));
+        }
+        data.sources.back()->Set(0, data.values.back());
+        data.sources.back()->Upload();
+    }
+    Stream           stream;
+    cvcuda::TvResize op;
+    auto             workspace = cvcuda::AllocateWorkspace(
+                    op.getWorkspaceRequirements(count, data.sourceHeights.data(), data.sourceWidths.data(),
+                                                data.destinationHeights.data(), data.destinationWidths.data(), 1, mode, false));
+    for (int sample = 0; sample < count; ++sample)
+    {
+        nvcv::ImageBatchVarShape input(1);
+        nvcv::ImageBatchVarShape output(1);
+        input.pushBack(data.input[sample]);
+        output.pushBack(data.singletonOutput[sample]);
+        op(stream.value, workspace.get(), input, output, mode, false);
+    }
+    op(stream.value, workspace.get(), data.input, data.output, mode, false);
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream.value));
+    cudaGraph_t     graph;
+    cudaGraphExec_t executable;
+    ASSERT_EQ(cudaSuccess, cudaStreamBeginCapture(stream.value, cudaStreamCaptureModeThreadLocal));
+    op(stream.value, workspace.get(), data.input, data.output, mode, false);
+    ASSERT_EQ(cudaSuccess, cudaStreamEndCapture(stream.value, &graph));
+    ASSERT_EQ(cudaSuccess, cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0));
+    for (int replay = 0; replay < 3; ++replay) ASSERT_EQ(cudaSuccess, cudaGraphLaunch(executable, stream.value));
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream.value));
+    ASSERT_EQ(cudaSuccess, cudaGraphExecDestroy(executable));
+    ASSERT_EQ(cudaSuccess, cudaGraphDestroy(graph));
+    for (int sample = 0; sample < count; ++sample)
+    {
+        SCOPED_TRACE(::testing::Message() << "mode=" << mode << " sample=" << sample << " bytes=" << sizeof(T));
+        data.destinations[sample]->Download();
+        data.singles[sample]->Download();
+        data.sources[sample]->Download();
+        auto actual    = data.destinations[sample]->template Get<T>(0);
+        auto singleton = data.singles[sample]->template Get<T>(0);
+        auto gold      = lateIdentity && sample == count - 1
+                           ? data.values[sample]
+                           : tvnoaafloatgold::Resize(data.values[sample], 8, 11, 7, 9, 1, mode);
+        EXPECT_EQ(0, std::memcmp(actual.data(), gold.data(), actual.size() * sizeof(T)))
+            << DifferenceContext(gold, actual);
+        EXPECT_EQ(0, std::memcmp(actual.data(), singleton.data(), actual.size() * sizeof(T)));
+        auto unchanged = data.sources[sample]->template Get<T>(0);
+        EXPECT_EQ(0, std::memcmp(data.values[sample].data(), unchanged.data(), unchanged.size() * sizeof(T)));
+        data.destinations[sample]->CheckPadding();
+        data.singles[sample]->CheckPadding();
+        data.sources[sample]->CheckPadding();
+    }
+}
+
+void CheckNonAAFloatingScalarPacketTypes(NVCVInterpolationType mode, bool lateIdentity)
+{
+    ASSERT_NO_FATAL_FAILURE(CheckNonAAFloatingScalarLateIdentity<__half>(mode, lateIdentity));
+    ASSERT_NO_FATAL_FAILURE(CheckNonAAFloatingScalarLateIdentity<float>(mode, lateIdentity));
+}
+
+TEST(OpTvResize, non_aa_fp_scalar_packets_preserve_late_identity_payload_bits)
+{
+    for (auto mode : {NVCV_INTERP_LINEAR, NVCV_INTERP_CUBIC})
+        ASSERT_NO_FATAL_FAILURE(CheckNonAAFloatingScalarPacketTypes(mode, true));
+}
+
+TEST(OpTvResize, non_aa_fp_scalar_packets_match_gold_and_singletons)
+{
+    for (auto mode : {NVCV_INTERP_LINEAR, NVCV_INTERP_CUBIC})
+        ASSERT_NO_FATAL_FAILURE(CheckNonAAFloatingScalarPacketTypes(mode, false));
+}
+
+TYPED_TEST(OpTvResize, aa_extension_packet_boundaries_exact)
+{
+    for (int channels : {1, 3, 4})
+        for (auto mode : {NVCV_INTERP_LINEAR, NVCV_INTERP_CUBIC})
+            for (int count : {31, 32})
+                ASSERT_NO_FATAL_FAILURE(CheckAntialiasBatchRegression<TypeParam>(
+                    channels, mode, std::vector<std::array<int, 4>>(count, {129, 193, 65, 63}), true));
+}
+
+TYPED_TEST(OpTvResize, antialias_uniform_batch_coefficients_match_singletons)
+{
+    for (auto mode : {NVCV_INTERP_LINEAR, NVCV_INTERP_CUBIC})
+        for (int channels : {1, 3, 4})
+            for (int count : {1, 2, 33, 43})
+                ASSERT_NO_FATAL_FAILURE(CheckAntialiasBatchRegression<TypeParam>(
+                    channels, mode, std::vector<std::array<int, 4>>(count, {73, 97, 31, 44})));
+}
+
+TYPED_TEST(OpTvResize, antialias_uniform_batch_full_range_extrema)
+{
+    for (auto mode : {NVCV_INTERP_LINEAR, NVCV_INTERP_CUBIC})
+        for (int channels : {1, 3, 4})
+            ASSERT_NO_FATAL_FAILURE(CheckAntialiasBatchRegression<TypeParam>(
+                channels, mode, std::vector<std::array<int, 4>>(33, {73, 97, 31, 44}), true));
+}
+
+TYPED_TEST(OpTvResize, antialias_uniform_batch_eligibility_and_heterogeneous_fallback)
+{
+    for (auto mode : {NVCV_INTERP_LINEAR, NVCV_INTERP_CUBIC})
+    {
+        int                             ratio = mode == NVCV_INTERP_CUBIC ? 7 : 15;
+        std::vector<std::array<int, 4>> geometries{
+            {    ratio * 16,     ratio * 16, 16, 16},
+            {ratio * 16 + 1,     ratio * 16, 16, 16},
+            {    ratio * 16, ratio * 16 + 1, 16, 16},
+            {             8,              8, 16, 16},
+            {             7,              8, 16, 16},
+            {             8,              7, 16, 16},
+            {            73,             97, 15, 44},
+            {            73,             97, 31, 15},
+            {            17,             31, 17, 65},
+            {            17,             31,  9, 31},
+            {            23,             19, 23, 19},
+            {             1,              7,  4, 11},
+            {             7,              1, 11,  4},
+            {            73,             97, 31, 44},
+            {            37,            259, 17, 68}
+        };
+        for (int channels : {1, 3, 4})
+        {
+            for (const auto &geometry : geometries)
+                ASSERT_NO_FATAL_FAILURE(CheckAntialiasBatchRegression<TypeParam>(
+                    channels, mode, std::vector<std::array<int, 4>>(2, geometry)));
+            ASSERT_NO_FATAL_FAILURE(CheckAntialiasBatchRegression<TypeParam>(channels, mode, geometries));
+        }
+    }
+}
+
+TYPED_TEST(OpTvResize, antialias_uniform_batch_graph_replay_separate_stream_workspaces)
+{
+    for (auto mode : {NVCV_INTERP_LINEAR, NVCV_INTERP_CUBIC})
+        for (int channels : {1, 3, 4})
+            ASSERT_NO_FATAL_FAILURE(CheckAntialiasBatchRegression<TypeParam>(
+                channels, mode, std::vector<std::array<int, 4>>(33, {73, 97, 31, 44}), false, true, true));
+}
+
+TYPED_TEST(OpTvResize, antialias_uniform_batch_tensor_layout_controls)
+{
+    for (auto mode : {NVCV_INTERP_LINEAR, NVCV_INTERP_CUBIC})
+        for (int channels : {1, 3, 4})
+            for (const char *layout : kLayouts)
+            {
+                RunTensor<TypeParam>(layout, channels, {mode, true}, 73, 97, 31, 44);
+                RunTensor<TypeParam>(layout, channels, {mode, true}, 37, 259, 17, 68);
+            }
+}
+
+template<class T>
+void CheckAntialiasPixelAlignment(const char *layout, int channels, NVCVInterpolationType mode)
+{
+    const std::vector<std::array<int, 4>> shapes{
+        { 73,  97, 31, 64},
+        {129, 193, 65, 63},
+        {129, 193, 65, 65}
+    };
+    for (const auto &shape : shapes)
+        for (int storage = 0; storage < 3; ++storage)
+            RunTensor<T>(layout, channels, {mode, true}, shape[0], shape[1], shape[2], shape[3],
+                         storage == 2 ? Pattern::Checkerboard : Pattern::Random, 0, storage == 2, storage * sizeof(T),
+                         storage == 0 ? 0 : ((storage + 1) % 3) * sizeof(T), storage == 2 ? sizeof(T) : 0,
+                         std::is_integral_v<T>);
+}
+
+template<class T>
+void CheckAntialiasPixelAlignmentLayouts(int channels, NVCVInterpolationType mode)
+{
+    for (const char *layout : kLayouts)
+    {
+        if (channels != 1 && std::string(layout).find("CHW") != std::string::npos)
+            continue;
+        CheckAntialiasPixelAlignment<T>(layout, channels, mode);
+    }
+}
+
+TYPED_TEST(OpTvResize, aa_extension_pixel_types_alignment_and_tails)
+{
+    for (auto mode : {NVCV_INTERP_LINEAR, NVCV_INTERP_CUBIC})
+        for (int channels : {1, 3, 4}) CheckAntialiasPixelAlignmentLayouts<TypeParam>(channels, mode);
+}
+
+void CheckAntialiasFloat4GraphReplay(NVCVInterpolationType mode, const std::array<int, 4> &shape, int storage)
+{
+    int sh = shape[0];
+    int sw = shape[1];
+    int dh = shape[2];
+    int dw = shape[3];
+    SCOPED_TRACE(::testing::Message() << "mode=" << mode << " storage=" << storage << " shape=" << sh << "x" << sw
+                                      << "->" << dh << "x" << dw);
+    Stream           stream;
+    cvcuda::TvResize operation;
+    GuardedTensor    input("NHWC", Dtype<float>(), 2, sh, sw, 4, true, storage == 1 ? sizeof(float) : 0,
+                        storage == 2 ? sizeof(float) : 0);
+    GuardedTensor    output("NHWC", Dtype<float>(), 2, dh, dw, 4, true, sizeof(float));
+    for (int sample = 0; sample < 2; ++sample) output.Set(sample, std::vector<float>(size_t(dh) * dw * 4));
+    auto data = input.tensor.exportData<nvcv::TensorDataStridedCuda>();
+    ASSERT_TRUE(data);
+    EXPECT_EQ(storage == 0,
+              reinterpret_cast<uintptr_t>(data->basePtr()) % 16 == 0 && input.row % 16 == 0 && input.sample % 16 == 0);
+    auto workspace = cvcuda::AllocateWorkspace(operation.getWorkspaceRequirements(2, sh, sw, dh, dw, 4, mode, true));
+    operation(stream.value, workspace.get(), input.tensor, output.tensor, mode, true);
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream.value));
+    cudaGraph_t     graph      = nullptr;
+    cudaGraphExec_t executable = nullptr;
+    ASSERT_EQ(cudaSuccess, cudaStreamBeginCapture(stream.value, cudaStreamCaptureModeGlobal));
+    operation(stream.value, workspace.get(), input.tensor, output.tensor, mode, true);
+    ASSERT_EQ(cudaSuccess, cudaStreamEndCapture(stream.value, &graph));
+    ASSERT_EQ(cudaSuccess, cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0));
+    for (int replay = 0; replay < 3; ++replay)
+    {
+        std::array<std::vector<float>, 2> values;
+        for (int sample = 0; sample < 2; ++sample)
+        {
+            values[sample] = Input<float>(sh, sw, 4, 4321 + replay * 2 + sample,
+                                          replay == 1 ? Pattern::Cancellation : Pattern::Random);
+            input.Set(sample, values[sample]);
+        }
+        input.Upload();
+        ASSERT_EQ(cudaSuccess, cudaGraphLaunch(executable, stream.value));
+        ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream.value));
+        output.Download();
+        for (int sample = 0; sample < 2; ++sample)
+        {
+            auto gold = tvgold::Resize(values[sample], sh, sw, dh, dw, 4, mode, true);
+            EXPECT_TRUE(tvgold::WithinTolerance(gold, output.Get<float>(sample), mode, true, false));
+        }
+        output.CheckPadding();
+        input.Download();
+        for (int sample = 0; sample < 2; ++sample) EXPECT_EQ(values[sample], input.Get<float>(sample));
+        input.CheckPadding();
+    }
+    ASSERT_EQ(cudaSuccess, cudaGraphExecDestroy(executable));
+    ASSERT_EQ(cudaSuccess, cudaGraphDestroy(graph));
+}
+
+TEST(OpTvResize, antialias_float4_aligned_and_fallback_graph_replay)
+{
+    for (auto mode : {NVCV_INTERP_LINEAR, NVCV_INTERP_CUBIC})
+        for (auto shape : {
+                 std::array{97, 129, 65, 87},
+                 std::array{19,  23, 37, 53}
+        })
+            for (int storage = 0; storage < 3; ++storage)
+                ASSERT_NO_FATAL_FAILURE(CheckAntialiasFloat4GraphReplay(mode, shape, storage));
+}
+
+template<class T>
+void CheckAntialias16BitChannelsGraphReplay(int channels, NVCVInterpolationType mode, const char *layout, bool padded,
+                                            bool large)
+{
+    if (large && std::string(layout).find("CHW") == std::string::npos)
+        return;
+    int sh = large ? 513 : 73;
+    int sw = large ? 769 : 97;
+    int dh = large ? 257 : 31;
+    int dw = large ? 385 : 64;
+    SCOPED_TRACE(::testing::Message() << "C=" << channels << " mode=" << mode << " layout=" << layout
+                                      << " padded=" << padded << " large=" << large);
+    int              samples = layout[0] == 'N' ? 2 : 1;
+    Stream           stream;
+    cvcuda::TvResize operation;
+    GuardedTensor    input(layout, Dtype<T>(), samples, sh, sw, channels, padded, sizeof(T), padded ? sizeof(T) : 0);
+    GuardedTensor output(layout, Dtype<T>(), samples, dh, dw, channels, padded, 3 * sizeof(T), padded ? sizeof(T) : 0);
+    for (int sample = 0; sample < samples; ++sample)
+    {
+        input.Set(sample, Input<T>(sh, sw, channels, 1234 + sample));
+        output.Set(sample, std::vector<T>(size_t(dh) * dw * channels));
+    }
+    input.Upload();
+    output.Upload();
+    auto workspace
+        = cvcuda::AllocateWorkspace(operation.getWorkspaceRequirements(samples, sh, sw, dh, dw, channels, mode, true));
+    operation(stream.value, workspace.get(), input.tensor, output.tensor, mode, true);
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream.value));
+    cudaGraph_t     graph      = nullptr;
+    cudaGraphExec_t executable = nullptr;
+    ASSERT_EQ(cudaSuccess, cudaStreamBeginCapture(stream.value, cudaStreamCaptureModeGlobal));
+    operation(stream.value, workspace.get(), input.tensor, output.tensor, mode, true);
+    ASSERT_EQ(cudaSuccess, cudaStreamEndCapture(stream.value, &graph));
+    ASSERT_EQ(cudaSuccess, cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0));
+    for (int replay = 0; replay < 3; ++replay)
+    {
+        std::vector<std::vector<T>> values(samples);
+        for (int sample = 0; sample < samples; ++sample)
+        {
+            values[sample] = Input<T>(sh, sw, channels, 4321 + replay * samples + sample);
+            input.Set(sample, values[sample]);
+        }
+        input.Upload();
+        ASSERT_EQ(cudaSuccess, cudaGraphLaunch(executable, stream.value));
+        ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream.value));
+        output.Download();
+        for (int sample = 0; sample < samples; ++sample)
+        {
+            auto gold = tvaa1integergold::Resize(values[sample], sh, sw, dh, dw, channels, mode);
+            EXPECT_EQ(gold, output.Get<T>(sample));
+        }
+        output.CheckPadding();
+        input.Download();
+        for (int sample = 0; sample < samples; ++sample) EXPECT_EQ(values[sample], input.Get<T>(sample));
+        input.CheckPadding();
+    }
+    ASSERT_EQ(cudaSuccess, cudaGraphExecDestroy(executable));
+    ASSERT_EQ(cudaSuccess, cudaGraphDestroy(graph));
+}
+
+template<class T>
+void CheckAntialias16BitChannelsAlignment(int channels, NVCVInterpolationType mode)
+{
+    const std::array shapes{
+        std::array{ 73,  97, 31, 64},
+        std::array{129, 193, 65, 63},
+        std::array{129, 193, 65, 65}
+    };
+    for (const char *layout : kLayouts)
+        for (const auto &shape : shapes)
+            for (int storage = 0; storage < 3; ++storage)
+                RunTensor<T>(layout, channels, {mode, true}, shape[0], shape[1], shape[2], shape[3],
+                             storage == 2 ? Pattern::Checkerboard : Pattern::Random, 0, storage == 2,
+                             storage * sizeof(T), ((storage + 1) % 3) * sizeof(T), storage == 2 ? sizeof(T) : 0, true);
+}
+
+template<class T>
+void CheckAntialias16BitChannelsStorage(int channels, NVCVInterpolationType mode)
+{
+    CheckAntialias16BitChannelsAlignment<T>(channels, mode);
+    RunTensor<T>("NCHW", channels, {mode, true}, 513, 769, 257, 385, Pattern::Random, 2, false, 0, 0, 0, true);
+    for (int width : {383, 384, 385})
+        for (int storage = 0; storage < 3; ++storage)
+            RunTensor<T>("NCHW", channels, {mode, true}, 513, 769, 257, width,
+                         storage == 2 ? Pattern::Checkerboard : Pattern::Random, 2, storage == 2, storage * sizeof(T),
+                         ((storage + 1) % 3) * sizeof(T), storage == 2 ? sizeof(T) : 0, true);
+    for (const char *layout : kLayouts)
+        for (bool padded : {false, true})
+            for (bool large : {false, true})
+                ASSERT_NO_FATAL_FAILURE(
+                    CheckAntialias16BitChannelsGraphReplay<T>(channels, mode, layout, padded, large));
+}
+
+template<class T>
+void CheckAntialias16BitChannelsStorageAndGraph()
+{
+    for (int channels : {3, 4})
+        for (auto mode : {NVCV_INTERP_LINEAR, NVCV_INTERP_CUBIC})
+            ASSERT_NO_FATAL_FAILURE(CheckAntialias16BitChannelsStorage<T>(channels, mode));
+}
+
+TEST(OpTvResize, aa_extension_u16_c34_storage_and_graph)
+{
+    CheckAntialias16BitChannelsStorageAndGraph<uint16_t>();
+}
+
+TEST(OpTvResize, aa_extension_i16_c34_storage_and_graph)
+{
+    CheckAntialias16BitChannelsStorageAndGraph<int16_t>();
 }
 
 TYPED_TEST(OpTvResize, antialias_shared_coefficients_numeric_patterns)
@@ -1618,6 +4044,20 @@ TEST(OpTvResize, cubic_antialias_byte_aligned_destination_matches_gold)
     }
 }
 
+void CheckDtypeMismatch(cvcuda::TvResize &op, Stream &stream, nvcv::DataType sourceType, nvcv::DataType destinationType,
+                        Family family)
+{
+    for (bool varshape : {false, true})
+    {
+        if (!varshape && destinationType == nvcv::TYPE_F32)
+            continue;
+        SCOPED_TRACE(::testing::Message() << "mode=" << family.mode << " AA=" << family.aa << " varshape=" << varshape);
+        GuardedTensor source("HWC", sourceType, 1, 113, 97, 3);
+        GuardedTensor destination("HWC", destinationType, 1, 53, 71, 3);
+        ExpectRejectedUnchanged(op, stream, source, destination, family, varshape);
+    }
+}
+
 TEST(OpTvResize_Negative, dtype_mismatch_rejected_before_any_write)
 {
     Stream                                                         stream;
@@ -1627,14 +4067,7 @@ TEST(OpTvResize_Negative, dtype_mismatch_rejected_before_any_write)
     };
     for (auto [sourceType, destinationType] : pairs)
         for (auto family : kFamilies)
-            for (bool varshape : {false, true})
-            {
-                SCOPED_TRACE(::testing::Message()
-                             << "mode=" << family.mode << " AA=" << family.aa << " varshape=" << varshape);
-                GuardedTensor source("HWC", sourceType, 1, 113, 97, 3);
-                GuardedTensor destination("HWC", destinationType, 1, 53, 71, 3);
-                ExpectRejectedUnchanged(op, stream, source, destination, family, varshape);
-            }
+            ASSERT_NO_FATAL_FAILURE(CheckDtypeMismatch(op, stream, sourceType, destinationType, family));
 }
 
 void CheckInvalidTensorMetadata(cvcuda::TvResize &op, Stream &stream, bool badInput, int fault)
@@ -2638,6 +5071,212 @@ TEST(OpTvResize, scalar_two_channel_tensor_formats)
         RunTensor<__half>("HWC", nvcv::FMT_2F16.numChannels(), family);
         RunTensor<float>("CHW", nvcv::FMT_2F32.numChannels(), family);
     }
+}
+
+class DeviceAttributeQueryError : public std::runtime_error
+{
+public:
+    using std::runtime_error::runtime_error;
+};
+
+int AntialiasProducerBatchThreshold(int channels, NVCVInterpolationType mode)
+{
+    if (channels == 1)
+        return 2;
+    int device          = 0;
+    int multiprocessors = 0;
+    if (cudaGetDevice(&device) != cudaSuccess
+        || cudaDeviceGetAttribute(&multiprocessors, cudaDevAttrMultiProcessorCount, device) != cudaSuccess)
+        throw DeviceAttributeQueryError("Cannot query GPU multiprocessor count");
+    int blocks          = mode == NVCV_INTERP_CUBIC ? 4 * multiprocessors : 128;
+    int blocksPerSample = 3 * (mode == NVCV_INTERP_CUBIC ? 3 : 5) * channels;
+    return (blocks + blocksPerSample - 1) / blocksPerSample;
+}
+
+template<class T>
+void CheckAntialiasProducerBatches(int channels, NVCVInterpolationType mode)
+{
+    int threshold = AntialiasProducerBatchThreshold(channels, mode);
+    for (int n : {threshold - 1, threshold, threshold + 1})
+        for (bool padded : {false, true})
+            RunTensor<T>("NCHW", channels, {mode, true}, 97, 129, 65, 87,
+                         n == threshold ? Pattern::Random : Pattern::Checkerboard, n, padded, padded ? sizeof(T) : 0,
+                         padded ? 3 * sizeof(T) : 0, padded ? sizeof(T) : 0, true);
+}
+
+template<class T>
+void CheckAntialiasProducerModes(int channels)
+{
+    for (auto mode : {NVCV_INTERP_LINEAR, NVCV_INTERP_CUBIC}) CheckAntialiasProducerBatches<T>(channels, mode);
+}
+
+TEST(OpTvResize, antialias_scalar_u8_producer_batches)
+{
+    CheckAntialiasProducerModes<uint8_t>(1);
+}
+
+TEST(OpTvResize, antialias_scalar_u16_producer_batches)
+{
+    CheckAntialiasProducerModes<uint16_t>(1);
+}
+
+TEST(OpTvResize, antialias_scalar_i16_producer_batches)
+{
+    CheckAntialiasProducerModes<int16_t>(1);
+}
+
+TEST(OpTvResize, antialias_planar_u16_producer_batches)
+{
+    for (int channels : {3, 4}) CheckAntialiasProducerModes<uint16_t>(channels);
+}
+
+TEST(OpTvResize, antialias_planar_i16_producer_batches)
+{
+    for (int channels : {3, 4}) CheckAntialiasProducerModes<int16_t>(channels);
+}
+
+template<class T>
+void CheckCubicPackedStorage(int channels)
+{
+    int batches = AntialiasProducerBatchThreshold(channels, NVCV_INTERP_CUBIC);
+    for (int storage = 0; storage < 4; ++storage)
+    {
+        int offset  = storage == 2 ? sizeof(T) : 0;
+        int padding = storage == 3 ? sizeof(T) : 0;
+        if (storage == 1)
+            padding = 16;
+        RunTensor<T>("NCHW", channels, {NVCV_INTERP_CUBIC, true}, 97, 129, 65, 88,
+                     std::is_integral_v<T> ? Pattern::Random : Pattern::Cancellation, batches, storage != 0, offset,
+                     offset, padding, std::is_integral_v<T>);
+    }
+}
+
+TEST(OpTvResize, antialias_cubic_packed_and_fallback_u16)
+{
+    for (int channels : {1, 3, 4}) CheckCubicPackedStorage<uint16_t>(channels);
+}
+
+TEST(OpTvResize, antialias_cubic_packed_and_fallback_i16)
+{
+    for (int channels : {1, 3, 4}) CheckCubicPackedStorage<int16_t>(channels);
+}
+
+TEST(OpTvResize, antialias_cubic_packed_and_fallback_f32)
+{
+    for (int channels : {3, 4}) CheckCubicPackedStorage<float>(channels);
+}
+
+// Run this test alone in a fresh process to exercise the first architecture query during capture.
+TEST(OpTvResize, antialias_packed_cubic_first_call_graph)
+{
+    constexpr int                      sh       = 97;
+    constexpr int                      sw       = 129;
+    constexpr int                      dh       = 65;
+    constexpr int                      dw       = 88;
+    constexpr int                      channels = 3;
+    int                                batches  = AntialiasProducerBatchThreshold(channels, NVCV_INTERP_CUBIC);
+    Stream                             stream;
+    cvcuda::TvResize                   operation;
+    GuardedTensor                      input("NCHW", Dtype<uint16_t>(), batches, sh, sw, channels, true);
+    GuardedTensor                      output("NCHW", Dtype<uint16_t>(), batches, dh, dw, channels, true);
+    std::vector<std::vector<uint16_t>> values(batches);
+    for (int sample = 0; sample < batches; ++sample)
+    {
+        values[sample] = Input<uint16_t>(sh, sw, channels, 9876 + sample, Pattern::Random);
+        input.Set(sample, values[sample]);
+        output.Set(sample, std::vector<uint16_t>(size_t(dh) * dw * channels));
+    }
+    input.Upload();
+    auto workspace = cvcuda::AllocateWorkspace(
+        operation.getWorkspaceRequirements(batches, sh, sw, dh, dw, channels, NVCV_INTERP_CUBIC, true));
+    cudaGraph_t     graph      = nullptr;
+    cudaGraphExec_t executable = nullptr;
+    ASSERT_EQ(cudaSuccess, cudaStreamBeginCapture(stream.value, cudaStreamCaptureModeGlobal));
+    operation(stream.value, workspace.get(), input.tensor, output.tensor, NVCV_INTERP_CUBIC, true);
+    ASSERT_EQ(cudaSuccess, cudaStreamEndCapture(stream.value, &graph));
+    ASSERT_EQ(cudaSuccess, cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0));
+    for (int replay = 0; replay < 2; ++replay)
+    {
+        for (int sample = 0; sample < batches; ++sample)
+        {
+            values[sample] = Input<uint16_t>(sh, sw, channels, 4321 + sample + replay * batches,
+                                             replay ? Pattern::Checkerboard : Pattern::Random);
+            input.Set(sample, values[sample]);
+        }
+        input.Upload();
+        ASSERT_EQ(cudaSuccess, cudaGraphLaunch(executable, stream.value));
+        ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream.value));
+        output.Download();
+        for (int sample = 0; sample < batches; ++sample)
+        {
+            auto gold = tvaa1integergold::Resize(values[sample], sh, sw, dh, dw, channels, NVCV_INTERP_CUBIC);
+            EXPECT_EQ(gold, output.Get<uint16_t>(sample));
+        }
+        output.CheckPadding();
+        input.Download();
+        for (int sample = 0; sample < batches; ++sample) EXPECT_EQ(values[sample], input.Get<uint16_t>(sample));
+        input.CheckPadding();
+    }
+    ASSERT_EQ(cudaSuccess, cudaGraphExecDestroy(executable));
+    ASSERT_EQ(cudaSuccess, cudaGraphDestroy(graph));
+}
+
+void CheckPackedFloat4Batch(NVCVInterpolationType mode, int count, int fallback)
+{
+    std::vector<std::array<int, 4>>     sizes(count, {97, 129, 65, 87});
+    AntialiasBatchRegressionData<float> data(4, sizes, 5678, false);
+    data.input.clear();
+    for (int sample = 0; sample < count; ++sample)
+    {
+        int offset  = sample == fallback ? 4 : 0;
+        int padding = sample == fallback ? 4 : 0;
+        data.sources[sample]
+            = std::make_unique<GuardedTensor>("HWC", nvcv::TYPE_F32, 1, 97, 129, 4, true, offset, padding);
+        data.sources[sample]->Set(0, data.values[sample]);
+        data.sources[sample]->Upload();
+        data.input.pushBack(data.sources[sample]->AsImage(Format(nvcv::TYPE_F32, 4)));
+    }
+    Stream           stream;
+    cvcuda::TvResize operation;
+    auto             workspace = cvcuda::AllocateWorkspace(operation.getWorkspaceRequirements(
+                    count, data.sourceHeights.data(), data.sourceWidths.data(), data.destinationHeights.data(),
+                    data.destinationWidths.data(), 4, mode, true));
+    operation(stream.value, workspace.get(), data.input, data.output, mode, true);
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream.value));
+    cudaGraph_t     graph;
+    cudaGraphExec_t executable;
+    ASSERT_EQ(cudaSuccess, cudaStreamBeginCapture(stream.value, cudaStreamCaptureModeThreadLocal));
+    operation(stream.value, workspace.get(), data.input, data.output, mode, true);
+    ASSERT_EQ(cudaSuccess, cudaStreamEndCapture(stream.value, &graph));
+    ASSERT_EQ(cudaSuccess, cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0));
+    for (int replay = 0; replay < 2; ++replay)
+    {
+        for (int sample = 0; sample < count; ++sample)
+        {
+            data.values[sample] = Input<float>(97, 129, 4, 9876 + sample + replay * count,
+                                               replay ? Pattern::Cancellation : Pattern::Random);
+            data.sources[sample]->Set(0, data.values[sample]);
+            data.sources[sample]->Upload();
+            nvcv::ImageBatchVarShape input(1);
+            nvcv::ImageBatchVarShape output(1);
+            input.pushBack(data.input[sample]);
+            output.pushBack(data.singletonOutput[sample]);
+            operation(stream.value, workspace.get(), input, output, mode, true);
+        }
+        ASSERT_EQ(cudaSuccess, cudaGraphLaunch(executable, stream.value));
+        ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream.value));
+        ASSERT_NO_FATAL_FAILURE(CheckAntialiasBatchOutputs(data, sizes, 4, mode, false, replay));
+    }
+    ASSERT_EQ(cudaSuccess, cudaGraphExecDestroy(executable));
+    ASSERT_EQ(cudaSuccess, cudaGraphDestroy(graph));
+}
+
+TEST(OpTvResize, antialias_varshape_float4_aligned_and_fallback_graph)
+{
+    for (auto mode : {NVCV_INTERP_LINEAR, NVCV_INTERP_CUBIC})
+        for (int count : {31, 32, 33})
+            for (int fallback : {-1, 0, count - 1})
+                ASSERT_NO_FATAL_FAILURE(CheckPackedFloat4Batch(mode, count, fallback));
 }
 
 } // namespace

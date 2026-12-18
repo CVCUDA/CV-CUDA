@@ -30,24 +30,24 @@ import cvcuda_tools as cv_tools
     ],
 )
 def test_op_center_crop(tensor_args, crop_size, gold_shape):
-    input = cvcuda.Tensor(*tensor_args)
-    out = cvcuda.center_crop(input, crop_size)
-    assert out.layout == input.layout
+    input_tensor = cvcuda.Tensor(*tensor_args)
+    out = cvcuda.center_crop(input_tensor, crop_size)
+    assert out.layout == input_tensor.layout
     assert out.shape == gold_shape
-    assert out.dtype == input.dtype
+    assert out.dtype == input_tensor.dtype
 
     stream = cvcuda.Stream()
-    out = cvcuda.Tensor(input.shape, input.dtype, input.layout)
+    out = cvcuda.Tensor(input_tensor.shape, input_tensor.dtype, input_tensor.layout)
     tmp = cvcuda.center_crop_into(
-        src=input,
+        src=input_tensor,
         dst=out,
         crop_size=crop_size,
         stream=stream,
     )
     assert tmp is out
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    assert out.layout == input_tensor.layout
+    assert out.shape == input_tensor.shape
+    assert out.dtype == input_tensor.dtype
 
 
 def _centercrop_params(dtype, layout, channels):

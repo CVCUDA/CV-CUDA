@@ -174,7 +174,8 @@ __global__ void FinalizeMinMax(const float *partialLo, const float *partialHi, f
     ReduceBlockToPartials<1>(sm, blockDim.x, tid, 1, vMin, vMax, &lo[blockIdx.x], &hi[blockIdx.x], 1);
 }
 
-static __device__ __noinline__ float RemapWideFloat(float in, float lo, float hi)
+// Device-only helper: its host-side stub is never referenced, so CUDA host passes see it as unused.
+[[maybe_unused]] static __device__ __noinline__ float RemapWideFloat(float in, float lo, float hi)
 {
     const double wideLo = static_cast<double>(lo);
     return static_cast<float>((static_cast<double>(in) - wideLo) / (static_cast<double>(hi) - wideLo));

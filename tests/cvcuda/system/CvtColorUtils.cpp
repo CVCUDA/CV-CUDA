@@ -66,8 +66,8 @@ static constexpr double Blu2U_PAL = 0.492; // U = Blu2U_PAL * (B - Y) + 0.5
 static constexpr double Red2V_PAL = 0.877; // V = Red2V_PAL * (R - Y) + 0.5
 
 // Coefficients to convert non-linear RGB to ITU Rec.601 chromaticity (Cb and Cr) components.
-static constexpr double Blu2Cb_601 = 0.56455710; // 1.0 / 1.7713   Cb/U
-static constexpr double Red2Cr_601 = 0.71310298; // 1.0 / 1.402322 Cr/V
+[[maybe_unused]] static constexpr double Blu2Cb_601 = 0.56455710; // 1.0 / 1.7713   Cb/U
+[[maybe_unused]] static constexpr double Red2Cr_601 = 0.71310298; // 1.0 / 1.402322 Cr/V
 
 // clang-format off
 

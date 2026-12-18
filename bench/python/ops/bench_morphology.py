@@ -24,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import cupy as cp  # noqa: E402
 import cvcuda  # noqa: E402
 from python_bench_utils import (  # noqa: E402
+    get_layout,
     get_input_kind,
     parse_shape,
     get_dtype,
@@ -38,6 +39,39 @@ from python_bench_utils import (  # noqa: E402
 )
 
 
+def _morphology_memory_traffic(
+    state, shape, dtype_size, iteration, needs_workspace, is_fake_planar
+):
+    batch_count, height, width = shape
+    if needs_workspace:
+        bw_iteration = 2 * iteration
+    else:
+        bw_iteration = iteration
+
+    bytes_ = batch_count * height * width * dtype_size * bw_iteration
+    if is_fake_planar:
+        state.add_global_memory_reads(3 * bytes_)
+        state.add_global_memory_writes(3 * bytes_)
+    else:
+        state.add_global_memory_reads(bytes_)
+        state.add_global_memory_writes(bytes_)
+
+
+def _morphology_layout_options(state, layout, input_kind):
+    if layout not in ("NHWC", "NCHW", "NCHW_FAKE"):
+        state.skip(
+            "Morphology benchmark supports only NHWC, NCHW, and NCHW_FAKE layouts"
+        )
+        return None
+
+    is_planar = layout == "NCHW"
+    is_fake_planar = layout == "NCHW_FAKE"
+    if is_fake_planar and input_kind == "VarShape":
+        state.skip("Fake-planar (NCHW_FAKE) Morphology benchmark is tensor-only")
+        return None
+    return is_planar, is_fake_planar
+
+
 def morphology(state):
     """Morphology operator benchmark matching C++ BenchMorphology.cpp"""
 
@@ -50,10 +84,7 @@ def morphology(state):
     kernel_size_str = state.get_string("kernelSize")
     iteration = int(state.get_int64("iteration"))
     input_kind = get_input_kind(state.get_string("inputKind"))
-    try:
-        layout = state.get_string("layout")
-    except (KeyError, RuntimeError):
-        layout = "NHWC"
+    layout = get_layout(state)
     device_id = state.get_device()
 
     N, H, W = shape
@@ -75,30 +106,14 @@ def morphology(state):
         or iteration > 1
     )
 
-    if layout not in ("NHWC", "NCHW", "NCHW_FAKE"):
-        state.skip(
-            "Morphology benchmark supports only NHWC, NCHW, and NCHW_FAKE layouts"
-        )
+    layout_flags = _morphology_layout_options(state, layout, input_kind)
+    if layout_flags is None:
         return None
+    is_planar, is_fake_planar = layout_flags
 
-    is_planar = layout == "NCHW"
-    is_fake_planar = layout == "NCHW_FAKE"
-    if is_fake_planar and input_kind == "VarShape":
-        state.skip("Fake-planar (NCHW_FAKE) Morphology benchmark is tensor-only")
-        return None
-
-    if needs_workspace:
-        bw_iteration = 2 * iteration
-    else:
-        bw_iteration = iteration
-
-    bytes_ = N * H * W * dtype_size * bw_iteration
-    if is_fake_planar:
-        state.add_global_memory_reads(3 * bytes_)
-        state.add_global_memory_writes(3 * bytes_)
-    else:
-        state.add_global_memory_reads(bytes_)
-        state.add_global_memory_writes(bytes_)
+    _morphology_memory_traffic(
+        state, shape, dtype_size, iteration, needs_workspace, is_fake_planar
+    )
 
     get_stream = create_stream_cache()
 
@@ -156,14 +171,14 @@ def morphology(state):
             input_shape,
             dtype,
             device_id,
-            layout="NCHW" if is_planar else "NHWC",
+            layout=layout,
             fill_mode="checkerboard",
         )
         dst = create_tensor(
             input_shape,
             dtype,
             device_id,
-            layout="NCHW" if is_planar else "NHWC",
+            layout=layout,
             fill_mode=0,
         )
 
@@ -173,7 +188,7 @@ def morphology(state):
                 input_shape,
                 dtype,
                 device_id,
-                layout="NCHW" if is_planar else "NHWC",
+                layout=layout,
                 fill_mode=0,
             )
 
@@ -192,17 +207,27 @@ def morphology(state):
 
         return run
 
-    else:  # ImageBatchVarShape mode
-        img_format = get_format_from_dtype(dtype_str, num_channels, planar=is_planar)
-        src = create_image_batch_varshape(
-            (N, H, W, num_channels),
-            0,
-            img_format,
-            dtype,
-            device_id,
-            fill_mode="checkerboard",
-        )
-        dst = create_image_batch_varshape(
+    img_format = get_format_from_dtype(dtype_str, num_channels, planar=is_planar)
+    src = create_image_batch_varshape(
+        (N, H, W, num_channels),
+        0,
+        img_format,
+        dtype,
+        device_id,
+        fill_mode="checkerboard",
+    )
+    dst = create_image_batch_varshape(
+        (N, H, W, num_channels),
+        0,
+        img_format,
+        dtype,
+        device_id,
+        fill_mode=0,
+    )
+
+    workspace = None
+    if needs_workspace:
+        workspace = create_image_batch_varshape(
             (N, H, W, num_channels),
             0,
             img_format,
@@ -211,40 +236,29 @@ def morphology(state):
             fill_mode=0,
         )
 
-        workspace = None
-        if needs_workspace:
-            workspace = create_image_batch_varshape(
-                (N, H, W, num_channels),
-                0,
-                img_format,
-                dtype,
-                device_id,
-                fill_mode=0,
-            )
+    with cp.cuda.Device(device_id):
+        mask_data = cp.zeros((N, 2), dtype=cp.int32)
+        mask_data[:, 0] = kernel_w
+        mask_data[:, 1] = kernel_h
+        mask_tensor = cvcuda.as_tensor(mask_data.reshape(N, 2), "NW")
 
-        with cp.cuda.Device(device_id):
-            mask_data = cp.zeros((N, 2), dtype=cp.int32)
-            mask_data[:, 0] = kernel_w
-            mask_data[:, 1] = kernel_h
-            mask_tensor = cvcuda.as_tensor(mask_data.reshape(N, 2), "NW")
+        anchor_data = cp.full((N, 2), -1, dtype=cp.int32)
+        anchor_tensor = cvcuda.as_tensor(anchor_data.reshape(N, 2), "NW")
 
-            anchor_data = cp.full((N, 2), -1, dtype=cp.int32)
-            anchor_tensor = cvcuda.as_tensor(anchor_data.reshape(N, 2), "NW")
+    def run(launch):
+        cvcuda.morphology_into(
+            dst,
+            src,
+            morph_op,
+            mask_tensor,
+            anchor_tensor,
+            iteration=iteration,
+            border=border,
+            workspace=workspace,
+            stream=get_stream(launch),
+        )
 
-        def run(launch):
-            cvcuda.morphology_into(
-                dst,
-                src,
-                morph_op,
-                mask_tensor,
-                anchor_tensor,
-                iteration=iteration,
-                border=border,
-                workspace=workspace,
-                stream=get_stream(launch),
-            )
-
-        return run
+    return run
 
 
 if __name__ == "__main__":

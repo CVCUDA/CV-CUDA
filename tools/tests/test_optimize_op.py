@@ -120,15 +120,17 @@ def _mock_summary_checkout(monkeypatch, module, event_type, target_available=Tru
         monkeypatch.setenv("CI_MERGE_REQUEST_DIFF_BASE_SHA", diff_base)
         if target_available:
             monkeypatch.setenv("CI_MERGE_REQUEST_TARGET_BRANCH_SHA", target)
-    monkeypatch.setattr(
-        module,
-        "resolve_commit",
-        lambda ref: (
-            candidate
-            if ref == "HEAD"
-            else ref if ref in {source, candidate, target, diff_base} else ""
-        ),
-    )
+
+    def resolve_test_commit(ref):
+        if ref == "HEAD":
+            resolved_commit = candidate
+        elif ref in {source, candidate, target, diff_base}:
+            resolved_commit = ref
+        else:
+            resolved_commit = ""
+        return resolved_commit
+
+    monkeypatch.setattr(module, "resolve_commit", resolve_test_commit)
     monkeypatch.setattr(module, "git_success", lambda *_args: True)
     monkeypatch.setattr(
         module,
@@ -394,9 +396,7 @@ def test_preflight_ben6_gap_blocks_pre2(monkeypatch):
     monkeypatch.setattr(m, "review_op_findings", findings)
     monkeypatch.setattr(m, "read", lambda _path: '{"baselines":{"case":{}}}')
 
-    pre2 = next(
-        item for item in m.check_preflight(paths, "origin/main") if item.id == "PRE-2"
-    )
+    pre2 = next(item for item in m.check_preflight(paths) if item.id == "PRE-2")
 
     assert pre2.status == "GAP"
     assert "BEN-6" in pre2.evidence
@@ -682,6 +682,41 @@ def test_odo10_default_scope_remains_strict(monkeypatch):
         m._operator_scope_gate(osd, {"osd", "bndbox"}, "summary", None, "guide").status
         == m.GAP
     )
+
+
+@pytest.mark.parametrize("reported", [(), ("BndBox",), ("OSD", "BndBox")])
+@pytest.mark.parametrize("retained", [False, True])
+def test_odo10_single_operator_requires_its_exact_impact_scope(
+    monkeypatch, reported, retained
+):
+    module = _module()
+    paths = module.resolve_op("OSD")
+    monkeypatch.setattr(module, "_retention_evidence", lambda *_args: retained)
+    monkeypatch.setattr(
+        module,
+        "parse_summary",
+        lambda _results: SimpleNamespace(
+            metadata=SimpleNamespace(
+                primary="OSD", operators=("OSD",), baseline_retention=retained
+            ),
+            impact_rows=tuple(SimpleNamespace(operator=name) for name in reported),
+        ),
+    )
+
+    finding = module._operator_scope_gate(paths, {"osd"}, "summary", "123", "guide")
+
+    assert finding.status == module.GAP
+    assert "Impact" in finding.summary
+
+
+def test_odo10_single_operator_missing_summary_fails_closed():
+    module = _module()
+    paths = module.resolve_op("OSD")
+
+    finding = module._operator_scope_gate(paths, {"osd"}, "", None, "guide")
+
+    assert finding.status == module.GAP
+    assert "Impact" in finding.summary
 
 
 def test_implementation_attribution_includes_only_the_matching_binding():
@@ -1124,6 +1159,13 @@ def test_binding_impact_requires_each_reviewed_case_to_clear_error(
     assert finding.status == expected, finding.evidence
 
 
+def _set_candidate_binding_timings(candidate, fault):
+    for entry in candidate["configs"].values():
+        for by_sku in entry["baselines"].values():
+            for metrics in by_sku.values():
+                metrics["gpu_time_us_python"] = 1040.0 if fault == "no_win" else 1070.0
+
+
 @pytest.mark.parametrize(
     "fault", ["missing_candidate", "missing_before", "no_win", "no_cases", "parity"]
 )
@@ -1143,12 +1185,7 @@ def test_binding_deferral_retains_full_coverage_proven_impact_and_parity(
         candidate["configs"].clear()
         m.git_json()["configs"].clear()
     else:
-        for entry in candidate["configs"].values():
-            for by_sku in entry["baselines"].values():
-                for metrics in by_sku.values():
-                    metrics["gpu_time_us_python"] = (
-                        1040.0 if fault == "no_win" else 1070.0
-                    )
+        _set_candidate_binding_timings(candidate, fault)
 
     finding = m._binding_impact_gate(
         m.resolve_op("HQResize"),
@@ -1681,6 +1718,37 @@ def test_perf_hygiene_accepts_only_proven_cpp_formatting(monkeypatch, tmp_path):
     assert m._perf_hygiene(op, base, ["boxblur"], "guide").status == "GAP"
 
 
+def test_perf_hygiene_accepts_exact_mainline_restoration(monkeypatch, tmp_path):
+    m = _module()
+    op = m.resolve_op("BoxBlur")
+    repo = tmp_path / "restoration"
+    _init_git_history(repo)
+    source = "src/cvcuda/priv/OpBoxBlur.cu"
+    policy = "src/cvcuda/priv/OpBoxBlurPolicy.hpp"
+    mainline = {
+        source: "int run() { return 1; }\n",
+        policy: "constexpr int lanes = 4;\n",
+    }
+    _commit(repo, "perf(boxblur): establish mainline", mainline)
+    base = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=repo, text=True
+    ).strip()
+    _commit(
+        repo,
+        "perf(boxblur): try wider dispatch",
+        {source: "int run() { return 2; }\n", policy: "constexpr int lanes = 8;\n"},
+    )
+    _commit(repo, "chore: undo abandoned dispatch", mainline)
+    monkeypatch.setattr(m, "REPO", repo)
+
+    result = m._perf_hygiene(op, base, ["boxblur"], "guide")
+
+    assert result.status == "PASS"
+    assert "mainline restoration" in result.evidence
+    _commit(repo, "chore: change dispatch", {source: "int run() { return 3; }\n"})
+    assert m._perf_hygiene(op, base, ["boxblur"], "guide").status == "GAP"
+
+
 def test_cpp_formatting_comparison_preserves_sensitive_whitespace():
     m = _module()
     assert m._cpp_formatting_only("if (a\n&& b) {}", "if (a && b) {}")
@@ -1702,6 +1770,20 @@ def test_cpp_formatting_comparison_preserves_sensitive_whitespace():
         ("// comment\na;", "//comment\na;"),
     ):
         assert not m._cpp_formatting_only(before, after), (before, after)
+
+
+def test_cpp_formatting_accepts_only_unchanged_continued_macros():
+    m = _module()
+    before = "#define WRAP(x) \\\n    ((x))\nint  value;\n"
+    after = "#define WRAP(x) \\\n    ((x))\nint value;\n"
+
+    for newline in ("\n", "\r\n"):
+        original = before.replace("\n", newline)
+        formatted = after.replace("\n", newline)
+        assert m._cpp_formatting_only(original, formatted)
+        assert not m._cpp_formatting_only(original, formatted.replace("((x))", "(x)"))
+    assert not m._cpp_formatting_only(before, after.replace("int value", "int other"))
+    assert not m._cpp_formatting_only("int a;\\\nint b;", "int a; int b;")
 
 
 def test_cpp_formatting_comparison_preserves_indented_directives():
@@ -2023,7 +2105,6 @@ def test_baseline_import_must_match_committed_configs(monkeypatch):
 # ---- ODO-7 comparable committed-baseline regression gate -------------------------------
 def test_baseline_regression_gate_passes_when_validator_passes(monkeypatch):
     m = _module()
-    resize = m.resolve_op("Resize")
     calls = []
 
     class Result:
@@ -2037,7 +2118,7 @@ def test_baseline_regression_gate_passes_when_validator_passes(monkeypatch):
 
     monkeypatch.setattr(m.subprocess, "run", fake_run)
 
-    result = m._baseline_regression_gate(resize, "origin/main", "guide")
+    result = m._baseline_regression_gate("origin/main", "guide")
 
     assert result.status == "PASS"
     assert "--reject-regressions-from" in calls[0]
@@ -2047,7 +2128,6 @@ def test_baseline_regression_gate_passes_when_validator_passes(monkeypatch):
 
 def test_baseline_regression_gate_blocks_validator_failure(monkeypatch):
     m = _module()
-    resize = m.resolve_op("Resize")
 
     class Result:
         returncode = 1
@@ -2056,7 +2136,7 @@ def test_baseline_regression_gate_blocks_validator_failure(monkeypatch):
 
     monkeypatch.setattr(m.subprocess, "run", lambda cmd, **kwargs: Result())
 
-    result = m._baseline_regression_gate(resize, "origin/main", "guide")
+    result = m._baseline_regression_gate("origin/main", "guide")
 
     assert result.status == "GAP"
     assert "same-key baseline regressed" in result.evidence
@@ -2088,7 +2168,7 @@ def test_preflight_reuses_committed_baselines_without_refresh_history(
     monkeypatch.setattr(m, "git", unexpected_history)
     monkeypatch.setattr(m.subprocess, "run", unexpected_history)
 
-    findings = m.check_preflight(paths, "unavailable-history")
+    findings = m.check_preflight(paths)
 
     assert not [finding for finding in findings if finding.status == m.GAP]
     assert next(f for f in findings if f.id == "PRE-3").status == m.PASS
@@ -2106,7 +2186,7 @@ def test_preflight_still_blocks_missing_baseline_coverage(monkeypatch, tier):
         return []
 
     monkeypatch.setattr(m, "review_op_findings", review)
-    findings = m.check_preflight(paths, "origin/main")
+    findings = m.check_preflight(paths)
     coverage = next(f for f in findings if f.id == "PRE-2")
     assert coverage.status == m.GAP
     assert f"missing {tier} case" in coverage.evidence

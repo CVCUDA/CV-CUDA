@@ -52,7 +52,7 @@ def main() -> None:
     cx, cy = w / 2.0, h / 2.0
     shift_x = cx * (1 - cos_a) - cy * sin_a
     shift_y = cy * (1 - cos_a) + cx * sin_a
-    # docs_tag: end_rotate_setup
+    # End of the rotate setup sample.
 
     # docs_tag: begin_rotate
     # Rotate the image by 45 degrees with bilinear interpolation.
@@ -65,7 +65,7 @@ def main() -> None:
         cvcuda.Interp.LINEAR,
     )
     write_image(output_image, args.output)
-    # docs_tag: end_rotate
+    # End of the rotate sample.
     # docs_tag: end_main
 
 

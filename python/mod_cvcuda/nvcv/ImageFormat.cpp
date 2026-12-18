@@ -90,16 +90,20 @@ static std::string ImageFormatName(nvcv::ImageFormat fmt)
             return std::string(entry.name);
         }
     }
-    return "???";
+    return nvcvImageFormatGetName(value);
 }
 
 static std::string ImageFormatStr(nvcv::ImageFormat fmt)
 {
-    return "Format." + ImageFormatName(fmt);
+    std::string name = ImageFormatName(fmt);
+    return name.rfind("NVCVImageFormat(", 0) == 0 ? name : "Format." + name;
 }
 
 void ExportImageFormat(py::module_ &m)
 {
+    py::enum_compat<nvcv::AlphaType>(m, "AlphaType", "Whether color channels are multiplied by alpha.")
+        .value("ASSOCIATED", nvcv::AlphaType::ASSOCIATED)
+        .value("UNASSOCIATED", nvcv::AlphaType::UNASSOCIATED);
     py::class_<nvcv::ImageFormat> fmt(m, "Format", py::is_weak_referenceable());
     py::dict                      members;
 
@@ -146,6 +150,10 @@ void ExportImageFormat(py::module_ &m)
                      "Read-only property that returns the number of planes in the image")
         .def_prop_ro("channels", &nvcv::ImageFormat::numChannels,
                      "Read-only property that returns the number of color channels in the image")
+        .def_prop_ro("alpha_type", [](nvcv::ImageFormat value) { return value.alphaType(); })
+        .def(
+            "with_alpha_type", [](nvcv::ImageFormat value, nvcv::AlphaType type) { return value.alphaType(type); },
+            "alpha_type"_a, "Returns a format with changed alpha metadata. Does not modify or convert pixel values.")
         .def("__repr__", &ImageFormatToString, "String representation of the image format.")
         .def("__str__", &ImageFormatStr)
         .def("__int__", [](nvcv::ImageFormat value) { return static_cast<uint64_t>(value); })

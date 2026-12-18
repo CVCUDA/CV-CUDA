@@ -145,35 +145,35 @@ def test_op_findhomography(num_samples, num_points):
 )
 def test_op_findhomographyvarshape(num_samples, num_points):
     tensor_args = ((1, num_points * 2), cvcuda.Type._2F32, "NW")
-    srcBatch = cvcuda.TensorBatch(num_samples)
-    dstBatch = cvcuda.TensorBatch(num_samples)
-    for i in range(num_samples):
+    src_batch = cvcuda.TensorBatch(num_samples)
+    dst_batch = cvcuda.TensorBatch(num_samples)
+    for _ in range(num_samples):
         src = cvcuda.Tensor(*tensor_args)
         dst = cvcuda.Tensor(*tensor_args)
-        srcBatch.pushback(src)
-        dstBatch.pushback(dst)
+        src_batch.pushback(src)
+        dst_batch.pushback(dst)
 
-    outBatch = cvcuda.findhomography(srcPts=srcBatch, dstPts=dstBatch)
-    assert outBatch.dtype == cvcuda.Type.F32
-    assert outBatch.layout == "NHW"
+    out_batch = cvcuda.findhomography(srcPts=src_batch, dstPts=dst_batch)
+    assert out_batch.dtype == cvcuda.Type.F32
+    assert out_batch.layout == "NHW"
 
     stream = cvcuda.Stream()
     out_tensor_args = ((1, 3, 3), np.float32, "NHW")
-    outBatch = cvcuda.TensorBatch(num_samples)
-    for i in range(num_samples):
+    out_batch = cvcuda.TensorBatch(num_samples)
+    for _ in range(num_samples):
         out = cvcuda.Tensor(*(out_tensor_args))
-        outBatch.pushback(out)
+        out_batch.pushback(out)
 
-    tmpBatch = cvcuda.findhomography_into(
-        models=outBatch,
-        srcPts=srcBatch,
-        dstPts=dstBatch,
+    tmp_batch = cvcuda.findhomography_into(
+        models=out_batch,
+        srcPts=src_batch,
+        dstPts=dst_batch,
         stream=stream,
     )
-    assert tmpBatch is outBatch
-    assert outBatch.ndim == 3
-    assert outBatch.dtype == cvcuda.Type.F32
-    assert outBatch.capacity == srcBatch.capacity
+    assert tmp_batch is out_batch
+    assert out_batch.ndim == 3
+    assert out_batch.dtype == cvcuda.Type.F32
+    assert out_batch.capacity == src_batch.capacity
 
 
 def _op(src: cvcuda.Tensor) -> cvcuda.Tensor:

@@ -26,7 +26,7 @@ RNG = np.random.default_rng(0)
 
 
 @pytest.mark.parametrize(
-    "input_args, morphologyType, maskSize, anchor, iteration, border ",
+    "input_args, morphology_type, mask_size, anchor, iteration, border ",
     [
         (
             ((5, 16, 23, 4), np.uint8, "NHWC"),
@@ -118,37 +118,39 @@ RNG = np.random.default_rng(0)
         ),
     ],
 )
-def test_op_morphology(input_args, morphologyType, maskSize, anchor, iteration, border):
-    input = cvcuda.Tensor(*input_args)
+def test_op_morphology(
+    input_args, morphology_type, mask_size, anchor, iteration, border
+):
+    input_tensor = cvcuda.Tensor(*input_args)
     workspace = cvcuda.Tensor(*input_args)
 
     workspace_param = None if iteration in [0, 1] else workspace
     workspace_param = (
         workspace
-        if morphologyType in [cvcuda.MorphologyType.OPEN, cvcuda.MorphologyType.CLOSE]
+        if morphology_type in [cvcuda.MorphologyType.OPEN, cvcuda.MorphologyType.CLOSE]
         else workspace_param
     )
 
     out = cvcuda.morphology(
-        input,
-        morphologyType,
-        maskSize,
+        input_tensor,
+        morphology_type,
+        mask_size,
         anchor,
         iteration=iteration,
         border=border,
         workspace=workspace_param,
     )
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    assert out.layout == input_tensor.layout
+    assert out.shape == input_tensor.shape
+    assert out.dtype == input_tensor.dtype
 
     stream = cvcuda.Stream()
-    out = cvcuda.Tensor(input.shape, input.dtype, input.layout)
+    out = cvcuda.Tensor(input_tensor.shape, input_tensor.dtype, input_tensor.layout)
     tmp = cvcuda.morphology_into(
-        src=input,
+        src=input_tensor,
         dst=out,
-        morphologyType=morphologyType,
-        maskSize=maskSize,
+        morphologyType=morphology_type,
+        maskSize=mask_size,
         anchor=anchor,
         iteration=iteration,
         border=border,
@@ -156,14 +158,14 @@ def test_op_morphology(input_args, morphologyType, maskSize, anchor, iteration, 
         workspace=workspace_param,
     )
     assert tmp is out
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    assert out.layout == input_tensor.layout
+    assert out.shape == input_tensor.shape
+    assert out.dtype == input_tensor.dtype
 
 
 @pytest.mark.parametrize(
     "num_images, img_format, img_size, max_pixel, \
-     morphologyType, max_mask, max_anchor, iteration, border ",
+     morphology_type, max_mask, max_anchor, iteration, border ",
     [
         (
             10,
@@ -305,20 +307,21 @@ def test_op_morphology_varshape(
     img_format,
     img_size,
     max_pixel,
-    morphologyType,
+    morphology_type,
     max_mask,
     max_anchor,
     iteration,
     border,
 ):
 
-    input = util.create_image_batch(
+    unused_input = util.create_image_batch(
         num_images, img_format, size=img_size, max_random=max_pixel, rng=RNG
     )
 
-    workspace = input = util.create_image_batch(
+    workspace = input_tensor = util.create_image_batch(
         num_images, img_format, size=img_size, max_random=max_pixel, rng=RNG
     )
+    del unused_input
 
     masks = util.create_tensor(
         (num_images, 2), np.int32, "NC", max_random=max_mask, rng=RNG
@@ -331,13 +334,13 @@ def test_op_morphology_varshape(
     workspace_param = None if iteration in [0, 1] else workspace
     workspace_param = (
         workspace
-        if morphologyType in [cvcuda.MorphologyType.OPEN, cvcuda.MorphologyType.CLOSE]
+        if morphology_type in [cvcuda.MorphologyType.OPEN, cvcuda.MorphologyType.CLOSE]
         else workspace_param
     )
 
     out = cvcuda.morphology(
-        input,
-        morphologyType,
+        input_tensor,
+        morphology_type,
         masks,
         anchors,
         iteration=iteration,
@@ -345,18 +348,18 @@ def test_op_morphology_varshape(
         workspace=workspace_param,
     )
 
-    assert len(out) == len(input)
-    assert out.capacity == input.capacity
-    assert out.uniqueformat == input.uniqueformat
-    assert out.maxsize == input.maxsize
+    assert len(out) == len(input_tensor)
+    assert out.capacity == input_tensor.capacity
+    assert out.uniqueformat == input_tensor.uniqueformat
+    assert out.maxsize == input_tensor.maxsize
 
     stream = cvcuda.Stream()
 
-    out = util.clone_image_batch(input)
+    out = util.clone_image_batch(input_tensor)
     tmp = cvcuda.morphology_into(
-        src=input,
+        src=input_tensor,
         dst=out,
-        morphologyType=morphologyType,
+        morphologyType=morphology_type,
         masks=masks,
         anchors=anchors,
         iteration=iteration,
@@ -365,10 +368,10 @@ def test_op_morphology_varshape(
         workspace=workspace_param,
     )
     assert tmp is out
-    assert len(out) == len(input)
-    assert out.capacity == input.capacity
-    assert out.uniqueformat == input.uniqueformat
-    assert out.maxsize == input.maxsize
+    assert len(out) == len(input_tensor)
+    assert out.capacity == input_tensor.capacity
+    assert out.uniqueformat == input_tensor.uniqueformat
+    assert out.maxsize == input_tensor.maxsize
 
 
 def test_op_morphology_input_output():
@@ -391,30 +394,32 @@ def test_op_morphology_input_output():
 
     workspace = cvcuda.Tensor(image.shape, image.dtype, image.layout)
 
-    outDilate = cvcuda.morphology(image, cvcuda.MorphologyType.DILATE, [4, 4], [-1, -1])
-    outErode = cvcuda.morphology(image, cvcuda.MorphologyType.ERODE, [4, 4], [-1, -1])
+    out_dilate = cvcuda.morphology(
+        image, cvcuda.MorphologyType.DILATE, [4, 4], [-1, -1]
+    )
+    out_erode = cvcuda.morphology(image, cvcuda.MorphologyType.ERODE, [4, 4], [-1, -1])
 
-    outOpen = cvcuda.morphology(
+    out_open = cvcuda.morphology(
         image, cvcuda.MorphologyType.OPEN, [4, 4], [-1, -1], workspace=workspace
     )
-    outClose = cvcuda.morphology(
+    out_close = cvcuda.morphology(
         image, cvcuda.MorphologyType.CLOSE, [4, 4], [-1, -1], workspace=workspace
     )
 
-    outDilate = cupy.asarray(outDilate.cuda())
-    outErode = cupy.asarray(outErode.cuda())
-    outOpen = cupy.asarray(outOpen.cuda())
-    outClose = cupy.asarray(outClose.cuda())
+    out_dilate = cupy.asarray(out_dilate.cuda())
+    out_erode = cupy.asarray(out_erode.cuda())
+    out_open = cupy.asarray(out_open.cuda())
+    out_close = cupy.asarray(out_close.cuda())
 
-    expectedDilate = cupy.asarray(np.ones((number, height, width, 1), dtype=np.uint8))
-    expectedErode = cupy.asarray(np.zeros((number, height, width, 1), dtype=np.uint8))
-    expectedOpen = cupy.asarray(np.zeros((number, height, width, 1), dtype=np.uint8))
-    expectedClose = cupy.asarray(np.ones((number, height, width, 1), dtype=np.uint8))
+    expected_dilate = cupy.asarray(np.ones((number, height, width, 1), dtype=np.uint8))
+    expected_erode = cupy.asarray(np.zeros((number, height, width, 1), dtype=np.uint8))
+    expected_open = cupy.asarray(np.zeros((number, height, width, 1), dtype=np.uint8))
+    expected_close = cupy.asarray(np.ones((number, height, width, 1), dtype=np.uint8))
 
-    assert np.all(outDilate.get() == expectedDilate.get())
-    assert np.all(outErode.get() == expectedErode.get())
-    assert np.all(outOpen.get() == expectedOpen.get())
-    assert np.all(outClose.get() == expectedClose.get())
+    assert np.all(out_dilate.get() == expected_dilate.get())
+    assert np.all(out_erode.get() == expected_erode.get())
+    assert np.all(out_open.get() == expected_open.get())
+    assert np.all(out_close.get() == expected_close.get())
 
 
 def _morphology_params(dtype, layout, channels):

@@ -20,6 +20,7 @@
 #include "priv/EnumArg.hpp"
 #include "priv/Nvtx.hpp"
 #include "priv/OpPillowResize.hpp"
+#include "priv/PillowResizeMode.hpp"
 #include "priv/SymbolVersioning.hpp"
 
 #include <nvcv/Exception.hpp>
@@ -59,6 +60,57 @@ CVCUDA_DEFINE_API(0, 3, NVCVStatus, cvcudaPillowResizeCreate, (NVCVOperatorHandl
                                       "Pointer to NVCVOperator handle must not be NULL");
             }
             *handle = priv::CreateOperatorHandle<priv::PillowResize>();
+        });
+}
+
+CVCUDA_DEFINE_API(0, 20, NVCVStatus, cvcudaPillowResizeGetWorkspaceRequirementsEx,
+                  (NVCVOperatorHandle handle, int32_t batchSize, const NVCVSize2D *inputSizes,
+                   const NVCVSize2D *outputSizes, const NVCVPillowResizeParams *params, int32_t numParams,
+                   NVCVWorkspaceRequirements *requirements))
+{
+    if (!requirements)
+        return NVCV_ERROR_INVALID_ARGUMENT;
+    return nvcv::ProtectCall(
+        [&handle, &requirements, &batchSize, &inputSizes, &outputSizes, &params, &numParams]
+        {
+            priv::ToDynamicRef<priv::PillowResize>(handle);
+            *requirements = priv::pillow::Requirements(batchSize, inputSizes, outputSizes, params, numParams);
+        });
+}
+
+CVCUDA_DEFINE_API(0, 20, NVCVStatus, cvcudaPillowResizeSubmitEx,
+                  (NVCVOperatorHandle handle, cudaStream_t stream, const NVCVWorkspace *workspace,
+                   NVCVTensorHandle input, NVCVTensorHandle output, const NVCVPillowResizeParams *params,
+                   int32_t numParams))
+{
+    CVCUDA_NVTX_RANGE("cvcudaPillowResizeSubmitEx");
+    if (!workspace)
+        return NVCV_ERROR_INVALID_ARGUMENT;
+    return nvcv::ProtectCall(
+        [&handle, &input, &output, &stream, &workspace, &params, &numParams]
+        {
+            priv::ToDynamicRef<priv::PillowResize>(handle);
+            nvcv::TensorWrapHandle src(input);
+            nvcv::TensorWrapHandle dst(output);
+            priv::pillow::Submit(stream, *workspace, src.resource(), dst.resource(), params, numParams);
+        });
+}
+
+CVCUDA_DEFINE_API(0, 20, NVCVStatus, cvcudaPillowResizeVarShapeSubmitEx,
+                  (NVCVOperatorHandle handle, cudaStream_t stream, const NVCVWorkspace *workspace,
+                   NVCVImageBatchHandle input, NVCVImageBatchHandle output, const NVCVPillowResizeParams *params,
+                   int32_t numParams))
+{
+    CVCUDA_NVTX_RANGE("cvcudaPillowResizeVarShapeSubmitEx");
+    if (!workspace)
+        return NVCV_ERROR_INVALID_ARGUMENT;
+    return nvcv::ProtectCall(
+        [&handle, &input, &output, &stream, &workspace, &params, &numParams]
+        {
+            priv::ToDynamicRef<priv::PillowResize>(handle);
+            nvcv::ImageBatchVarShapeWrapHandle src(input);
+            nvcv::ImageBatchVarShapeWrapHandle dst(output);
+            priv::pillow::Submit(stream, *workspace, src.resource(), dst.resource(), params, numParams);
         });
 }
 

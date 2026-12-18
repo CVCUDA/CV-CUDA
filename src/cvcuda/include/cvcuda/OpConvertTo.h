@@ -78,6 +78,10 @@ CVCUDA_PUBLIC NVCVStatus cvcudaConvertToCreate(NVCVOperatorHandle *handle);
  *  beyond that, results may be off by the local float32 ULP.
  *
  *  Limitations:
+ *  - Tensor byte offsets may exceed 2 GiB and must fit in signed 64-bit arithmetic.
+ *    Unrepresentable input or output addresses are rejected before any kernel is launched.
+ *  - Spatial dimensions must fit in signed 32-bit integers. Batched planar tensors require
+ *    tightly packed channel planes and at most 65535 sample/channel pairs.
  *
  *  Input:
  *       Data Layout:    [kNHWC, kHWC, kNCHW, kCHW]
@@ -139,6 +143,7 @@ CVCUDA_PUBLIC NVCVStatus cvcudaConvertToCreate(NVCVOperatorHandle *handle);
  *
  * @retval #NVCV_ERROR_INVALID_ARGUMENT Some parameter is outside valid range.
  * @retval #NVCV_ERROR_INTERNAL         Internal error in the operator, invalid types passed in.
+ * @retval #NVCV_ERROR_OVERFLOW         Input or output byte offsets exceed signed 64-bit range.
  * @retval #NVCV_SUCCESS                Operation executed successfully.
  */
 CVCUDA_PUBLIC NVCVStatus cvcudaConvertToSubmit(NVCVOperatorHandle handle, cudaStream_t stream, NVCVTensorHandle in,

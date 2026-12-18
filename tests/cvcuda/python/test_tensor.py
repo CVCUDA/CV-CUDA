@@ -118,18 +118,18 @@ def _make_dlpack_capsule(cupy_array):
     """
     import ctypes
 
-    kDLCUDA = 2
-    kDLInt, kDLUInt, kDLFloat, kDLComplex = 0, 1, 2, 5
+    k_dl_cuda = 2
+    k_dl_int, k_dl_uint, k_dl_float, k_dl_complex = 0, 1, 2, 5
 
     dtype = cupy_array.dtype
     if dtype.kind == "u":
-        code = kDLUInt
+        code = k_dl_uint
     elif dtype.kind == "i":
-        code = kDLInt
+        code = k_dl_int
     elif dtype.kind == "f":
-        code = kDLFloat
+        code = k_dl_float
     elif dtype.kind == "c":
-        code = kDLComplex
+        code = k_dl_complex
     else:
         raise TypeError(f"Unsupported dtype: {dtype}")
 
@@ -173,7 +173,7 @@ def _make_dlpack_capsule(cupy_array):
 
     mt = _DLManagedTensor()
     mt.dl_tensor.data = ctypes.c_void_p(cupy_array.data.ptr)
-    mt.dl_tensor.device = _DLDevice(kDLCUDA, cupy_array.device.id)
+    mt.dl_tensor.device = _DLDevice(k_dl_cuda, cupy_array.device.id)
     mt.dl_tensor.ndim = ndim
     mt.dl_tensor.dtype = _DLDataType(code, dtype.itemsize * 8, 1)
     mt.dl_tensor.shape = ctypes.cast(shape_arr, ctypes.POINTER(ctypes.c_int64))
@@ -182,11 +182,11 @@ def _make_dlpack_capsule(cupy_array):
     mt.manager_ctx = None
     mt.deleter = _DELETER(0)
 
-    PyCapsule_New = ctypes.pythonapi.PyCapsule_New
-    PyCapsule_New.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p]
-    PyCapsule_New.restype = ctypes.py_object
+    py_capsule_new = ctypes.pythonapi.PyCapsule_New
+    py_capsule_new.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p]
+    py_capsule_new.restype = ctypes.py_object
 
-    capsule = PyCapsule_New(ctypes.addressof(mt), b"dltensor", None)
+    capsule = py_capsule_new(ctypes.addressof(mt), b"dltensor", None)
 
     # Return the capsule and the prevent-GC refs (caller must keep them alive)
     return capsule, (mt, shape_arr, strides_arr, cupy_array)
@@ -370,9 +370,9 @@ def test_wrap_cuda_buffer_dlpack_v0_deleter_receives_capsule_pointer():
         ("deleter", _DELETER),
     ]
 
-    PyCapsule_New = ctypes.pythonapi.PyCapsule_New
-    PyCapsule_New.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p]
-    PyCapsule_New.restype = ctypes.py_object
+    py_capsule_new = ctypes.pythonapi.PyCapsule_New
+    py_capsule_new.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p]
+    py_capsule_new.restype = ctypes.py_object
 
     cuda_buffer = cupy.zeros((4, 5), dtype=np.uint8)
     deleter_arguments = []
@@ -399,7 +399,7 @@ def test_wrap_cuda_buffer_dlpack_v0_deleter_receives_capsule_pointer():
             managed.deleter = record_deleter_argument
             keep_alive.append((managed, shape, strides))
             capsule_pointers.append(ctypes.addressof(managed))
-            return PyCapsule_New(capsule_pointers[-1], b"dltensor", None)
+            return py_capsule_new(capsule_pointers[-1], b"dltensor", None)
 
         def __dlpack_device__(self):
             return (2, cuda_buffer.device.id)  # kDLCUDA
@@ -532,18 +532,18 @@ export_cuda_buffer_params = [
 )
 def test_tensor_export_cuda_buffer(shape, dtype):
     rng = np.random.default_rng(0)
-    hostGold = rng.integers(0, 128, shape, dtype)
+    host_gold = rng.integers(0, 128, shape, dtype)
 
-    devGold = cupy.asarray(hostGold)
+    dev_gold = cupy.asarray(host_gold)
 
-    tensor = cvcuda.as_tensor(devGold)
+    tensor = cvcuda.as_tensor(dev_gold)
 
-    devMem = tensor.cuda()
-    assert devMem.dtype == dtype
-    assert devMem.shape == shape
+    dev_mem = tensor.cuda()
+    assert dev_mem.dtype == dtype
+    assert dev_mem.shape == shape
 
-    devMemWrapped = cupy.asarray(devMem)
-    assert (hostGold == devMemWrapped.get()).all()
+    dev_mem_wrapped = cupy.asarray(dev_mem)
+    assert (host_gold == dev_mem_wrapped.get()).all()
 
 
 @t.mark.parametrize(
@@ -552,19 +552,19 @@ def test_tensor_export_cuda_buffer(shape, dtype):
 )
 def test_tensor_export_cuda_buffer_dlpack(shape, dtype):
     rng = np.random.default_rng(0)
-    hostGold = rng.integers(0, 128, shape, dtype)
+    host_gold = rng.integers(0, 128, shape, dtype)
 
-    devGold = cupy.asarray(hostGold)
+    dev_gold = cupy.asarray(host_gold)
 
-    tensor = cvcuda.as_tensor(devGold)
+    tensor = cvcuda.as_tensor(dev_gold)
 
-    devMem = tensor.cuda()
-    assert devMem.dtype == dtype
-    assert devMem.shape == shape
+    dev_mem = tensor.cuda()
+    assert dev_mem.dtype == dtype
+    assert dev_mem.shape == shape
 
     # Use from_dlpack to import the DLPack tensor
-    devMemWrapped = cupy.from_dlpack(devMem)
-    assert (hostGold == devMemWrapped.get()).all()
+    dev_mem_wrapped = cupy.from_dlpack(dev_mem)
+    assert (host_gold == dev_mem_wrapped.get()).all()
 
 
 @t.mark.parametrize(
@@ -576,20 +576,20 @@ def test_tensor_export_cuda_buffer_dlpack_v0(shape, dtype):
     import ctypes
 
     rng = np.random.default_rng(0)
-    hostGold = rng.integers(0, 128, shape, dtype)
+    host_gold = rng.integers(0, 128, shape, dtype)
 
-    devGold = cupy.asarray(hostGold)
-    tensor = cvcuda.as_tensor(devGold)
-    devMem = tensor.cuda()
+    dev_gold = cupy.asarray(host_gold)
+    tensor = cvcuda.as_tensor(dev_gold)
+    dev_mem = tensor.cuda()
 
     # Call __dlpack__ without max_version to get a legacy v0 capsule
-    capsule = devMem.__dlpack__()
+    capsule = dev_mem.__dlpack__()
 
     # Verify it's a v0 capsule named "dltensor"
-    PyCapsule_IsValid = ctypes.pythonapi.PyCapsule_IsValid
-    PyCapsule_IsValid.argtypes = [ctypes.py_object, ctypes.c_char_p]
-    PyCapsule_IsValid.restype = ctypes.c_int
-    assert PyCapsule_IsValid(capsule, b"dltensor") or PyCapsule_IsValid(
+    py_capsule_is_valid = ctypes.pythonapi.PyCapsule_IsValid
+    py_capsule_is_valid.argtypes = [ctypes.py_object, ctypes.c_char_p]
+    py_capsule_is_valid.restype = ctypes.c_int
+    assert py_capsule_is_valid(capsule, b"dltensor") or py_capsule_is_valid(
         capsule, b"used_dltensor"
     )
 
@@ -598,13 +598,13 @@ def test_tensor_hold_reference_of_wrapped_buffer():
     cuda_buffer = cupy.asarray(np.ndarray([10], np.int8))
     ptr0 = cuda_buffer.data.ptr
 
-    cvtensor = cvcuda.as_tensor(cuda_buffer)  # noqa: F841 assigned but never used
+    _cvtensor = cvcuda.as_tensor(cuda_buffer)  # noqa: F841 assigned but never used
 
-    del cuda_buffer  # cvtensor must have held cuda_buffer object
+    del cuda_buffer  # _cvtensor must have held cuda_buffer object
 
     cuda_buffer = cupy.asarray(np.ndarray([10], np.int8))
 
-    # since "cvtensor" must have held the reference to the first "cuda_buffer",
+    # since "_cvtensor" must have held the reference to the first "cuda_buffer",
     # the second "cuda_buffer" must be a different buffer
     assert ptr0 != cuda_buffer.data.ptr
 
@@ -691,7 +691,7 @@ def test_tensor_reshape(orig_shape, orig_layout, dtype, shape_arg, layout_arg):
         # volume mismatch
         ((5, 23, 65, 3), "NHWC", np.int8, (100, 100), "AB"),
         # 0-dim tensors not supported
-        ((1,), "A", np.int8, tuple(), ""),
+        ((1,), "A", np.int8, (), ""),
     ],
 )
 def test_tensor_reshape_error(orig_shape, orig_layout, dtype, shape_arg, layout_arg):
@@ -883,6 +883,17 @@ def test_as_tensor_rejects_unsupported_cai_typestr(typestr):
         cvcuda.as_tensor(_FakeCAIBuffer(backing, typestr, (8, 8)))
 
 
+def _expected_cai_dtype(typestr, malformed):
+    if typestr in malformed:
+        expected = None
+    else:
+        try:
+            expected = cvcuda.Type(np.dtype(typestr))
+        except (TypeError, ValueError):
+            expected = None
+    return expected
+
+
 def test_as_tensor_cai_typestr_matches_dtype_conversion():
     byte_orders = ("", "|", "<", "=", ">")
     kinds = ("u", "i", "f", "c", "b", "V", "O", "S", "U")
@@ -931,14 +942,7 @@ def test_as_tensor_cai_typestr_matches_dtype_conversion():
     backing = cupy.zeros((64, 64), dtype=cupy.uint8)
     mismatches = []
     for typestr in typestrs:
-        if typestr in malformed:
-            expected = None
-        else:
-            try:
-                expected = cvcuda.Type(np.dtype(typestr))
-            except (TypeError, ValueError):
-                expected = None
-
+        expected = _expected_cai_dtype(typestr, malformed)
         try:
             tensor = cvcuda.as_tensor(_FakeCAIBuffer(backing, typestr, (8, 8)))
         except Exception as error:

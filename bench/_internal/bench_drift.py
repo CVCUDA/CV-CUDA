@@ -319,7 +319,9 @@ def cmd_report(args: argparse.Namespace) -> int:
             f"got {len(artifacts)}"
         )
 
-    index = load_config_index(args.config_dir / "operators")
+    index = load_config_index(
+        args.config_dir / "operators", sku_map_path=args.config_dir / "sku_map.json"
+    )
     # A window of past artifacts always contains rows the current config no
     # longer declares, because declared axis values change over time. Those are
     # skipped and counted; failing on them would make the report unusable on
@@ -405,7 +407,7 @@ Exit status:
         "--min-samples",
         type=int,
         default=DEFAULT_MIN_SAMPLES,
-        help=f"Observations each stretch needs " f"(default: {DEFAULT_MIN_SAMPLES}).",
+        help=f"Observations each stretch needs (default: {DEFAULT_MIN_SAMPLES}).",
     )
     p.add_argument(
         "--sigma",
@@ -418,7 +420,7 @@ Exit status:
         "--min-shift-pct",
         type=float,
         default=DEFAULT_MIN_SHIFT_PCT,
-        help=f"Smallest shift worth reporting " f"(default: {DEFAULT_MIN_SHIFT_PCT}).",
+        help=f"Smallest shift worth reporting (default: {DEFAULT_MIN_SHIFT_PCT}).",
     )
     p.add_argument(
         "--any-run-context",

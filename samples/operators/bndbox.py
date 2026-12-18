@@ -72,7 +72,7 @@ def main() -> None:
             ],
         ]
     )
-    # docs_tag: end_bndbox_setup
+    # End of the bndbox setup sample.
 
     # docs_tag: begin_bndbox
     # Draw the bounding boxes in-place on a copy of the source image.
@@ -82,7 +82,7 @@ def main() -> None:
     # Squeeze the batch dimension back to HWC so write_image can encode it.
     out_hwc: cvcuda.Tensor = out_nhwc.reshape(out_nhwc.shape[1:], "HWC")
     write_image(out_hwc, args.output)
-    # docs_tag: end_bndbox
+    # End of the bndbox sample.
     # docs_tag: end_main
 
 

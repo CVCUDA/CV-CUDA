@@ -41,31 +41,31 @@ import cvcuda_tools as cv_tools
     ],
 )
 def test_op_customcrop(input_args, rc, out_shape):
-    input = cvcuda.Tensor(*input_args)
-    out = cvcuda.customcrop(input, rc)
-    assert out.layout == input.layout
+    input_tensor = cvcuda.Tensor(*input_args)
+    out = cvcuda.customcrop(input_tensor, rc)
+    assert out.layout == input_tensor.layout
     assert out.shape == out_shape
-    assert out.dtype == input.dtype
+    assert out.dtype == input_tensor.dtype
 
-    out = cvcuda.Tensor(input.shape, input.dtype, input.layout)
-    tmp = cvcuda.customcrop_into(out, input, rc)
+    out = cvcuda.Tensor(input_tensor.shape, input_tensor.dtype, input_tensor.layout)
+    tmp = cvcuda.customcrop_into(out, input_tensor, rc)
     assert tmp is out
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    assert out.layout == input_tensor.layout
+    assert out.shape == input_tensor.shape
+    assert out.dtype == input_tensor.dtype
 
     stream = cvcuda.Stream()
-    out = cvcuda.customcrop(input, rect=rc, stream=stream)
-    assert out.layout == input.layout
+    out = cvcuda.customcrop(input_tensor, rect=rc, stream=stream)
+    assert out.layout == input_tensor.layout
     assert out.shape == out_shape
-    assert out.dtype == input.dtype
+    assert out.dtype == input_tensor.dtype
 
-    out = cvcuda.Tensor(input.shape, input.dtype, input.layout)
-    tmp = cvcuda.customcrop_into(dst=out, src=input, rect=rc, stream=stream)
+    out = cvcuda.Tensor(input_tensor.shape, input_tensor.dtype, input_tensor.layout)
+    tmp = cvcuda.customcrop_into(dst=out, src=input_tensor, rect=rc, stream=stream)
     assert tmp is out
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    assert out.layout == input_tensor.layout
+    assert out.shape == input_tensor.shape
+    assert out.dtype == input_tensor.dtype
 
 
 def _customcrop_params(dtype, layout, channels):

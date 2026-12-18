@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import cvcuda  # noqa: E402
 from python_bench_utils import (  # noqa: E402
+    get_layout,
     get_input_kind,
     parse_shape,
     get_dtype,
@@ -44,10 +45,7 @@ def composite(state):
     dtype = get_dtype(dtype_str)
     input_kind = get_input_kind(state.get_string("inputKind"))
     out_channels = state.get_int64("outChannels")
-    try:
-        layout = state.get_string("layout")
-    except (KeyError, RuntimeError):
-        layout = "NHWC"
+    layout = get_layout(state)
     device_id = state.get_device()
 
     num_channels = get_num_channels(dtype_str)
@@ -205,8 +203,8 @@ def composite(state):
                 inter_dst, inter_fg, inter_bg, inter_mask, stream=stream
             )
             cvcuda.reformat_into(dst, inter_dst, stream=stream)
-        else:
-            cvcuda.composite_into(dst, fg, bg, mask, stream=stream)
+            return
+        cvcuda.composite_into(dst, fg, bg, mask, stream=stream)
 
     return run
 

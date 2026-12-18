@@ -32,6 +32,7 @@
 #include <nvcv/TensorData.hpp>       // for TensorDataStridedCuda, etc.
 #include <nvcv/TensorDataAccess.hpp> // for TensorDataAccessStridedImagePlanar, etc.
 
+#include <array>
 #include <cassert>
 #include <type_traits>
 
@@ -241,8 +242,11 @@ public:
 
     static_assert(kNumDimensions == sizeof...(ActiveDimensions));
 
-    static constexpr bool kActiveDimensions[]  = {ActiveDimensions...}; // NOSONAR: device metadata.
-    static constexpr int  kNumActiveDimensions = ((ActiveDimensions ? 1 : 0) + ...);
+    static constexpr std::array kActiveDimensions    = {ActiveDimensions...}; // NOSONAR: device metadata.
+    static constexpr int        kNumActiveDimensions = ((ActiveDimensions ? 1 : 0) + ...);
+
+    template<std::size_t I>
+    static constexpr bool IsActiveDimension = std::get<I>(kActiveDimensions);
 
     struct ActiveMap
     {
@@ -472,7 +476,7 @@ private:
     template<typename... Args, std::size_t... Is>
     inline __host__ __device__ ValueType *doGetPtr(std::index_sequence<Is...>, Args... c) const
     {
-        return Base::tensorWrap().ptr(GetIndexWithBorder<kBorderType, kActiveDimensions[Is]>(
+        return Base::tensorWrap().ptr(GetIndexWithBorder<kBorderType, Base::template IsActiveDimension<Is>>(
             static_cast<StrideType>(c), Base::tensorShape()[kMap.from[Is]])...);
     }
 };
@@ -643,7 +647,9 @@ private:
     template<typename... Args, std::size_t... Is>
     inline __host__ __device__ ValueType *doGetPtr(std::index_sequence<Is...>, Args... c) const
     {
-        if ((IsOutside<kActiveDimensions[Is]>(static_cast<StrideType>(c), Base::tensorShape()[kMap.from[Is]]) || ...))
+        if ((IsOutside<Base::template IsActiveDimension<Is>>(static_cast<StrideType>(c),
+                                                             Base::tensorShape()[kMap.from[Is]])
+             || ...))
         {
             return nullptr;
         }

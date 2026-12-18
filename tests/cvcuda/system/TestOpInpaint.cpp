@@ -39,10 +39,10 @@
 
 using namespace std;
 
-constexpr uint8_t KNOWN  = 0; // known outside narrow band
-constexpr uint8_t BAND   = 1; // narrow band (known)
-constexpr uint8_t INSIDE = 2; // unknown
-constexpr uint8_t CHANGE = 3; // service
+constexpr uint8_t                  KNOWN  = 0; // known outside narrow band
+constexpr uint8_t                  BAND   = 1; // narrow band (known)
+constexpr uint8_t                  INSIDE = 2; // unknown
+[[maybe_unused]] constexpr uint8_t CHANGE = 3; // service
 
 namespace {
 
@@ -1355,7 +1355,7 @@ TEST_P(OpInpaint, tensor_correct_output)
     //Generate input and mask
     std::vector<std::vector<uint8_t>> srcVec(batch);
     std::vector<std::vector<uint8_t>> maskVec(batch);
-    std::default_random_engine        randEng;
+    std::default_random_engine        randEng; // NOSONAR: test data only.
     int                               rowStride = width * nvcv::FMT_U8.planePixelStrideBytes(0);
 
     for (int i = 0; i < batch; i++)
@@ -1424,7 +1424,7 @@ TEST_P(OpInpaint, varshape_correct_shape)
     nvcv::ImageFormat fmt = nvcv::FMT_U8;
 
     // Create input and output
-    std::default_random_engine    randEng;
+    std::default_random_engine    randEng; // NOSONAR: test data only.
     std::uniform_int_distribution rndWidth(ScaleDimension(width, 0.8), ScaleDimension(width, 1.1));
     std::uniform_int_distribution rndHeight(ScaleDimension(height, 0.8), ScaleDimension(height, 1.1));
 
@@ -2348,7 +2348,7 @@ TEST(OpInpaint_Negative, tensor_batch_exceeds_maxBatch)
     nvcv::Tensor imgOut  = nvcv::util::CreateTensor(batch, width, height, nvcv::FMT_U8);
 
     cvcuda::Inpaint op(maxBatch, nvcv::Size2D{width, height});
-    EXPECT_EQ(NVCV_ERROR_INVALID_ARGUMENT, nvcv::ProtectCall([&op, &stream, &imgIn, &imgMask, &imgOut, &inpaintRadius]
+    EXPECT_EQ(NVCV_ERROR_INVALID_ARGUMENT, nvcv::ProtectCall([&op, &stream, &imgIn, &imgMask, &imgOut]
                                                              { op(stream, imgIn, imgMask, imgOut, inpaintRadius); }));
 
     EXPECT_EQ(cudaSuccess, cudaStreamDestroy(stream));
@@ -2409,7 +2409,7 @@ TEST(OpInpaint_Negative, varshape_batch_exceeds_maxBatch)
 
     cvcuda::Inpaint op(maxBatch, nvcv::Size2D{width, height});
     EXPECT_EQ(NVCV_ERROR_INVALID_ARGUMENT,
-              nvcv::ProtectCall([&op, &stream, &batchSrc, &batchMask, &batchDst, &inpaintRadius]
+              nvcv::ProtectCall([&op, &stream, &batchSrc, &batchMask, &batchDst]
                                 { op(stream, batchSrc, batchMask, batchDst, inpaintRadius); }));
 
     EXPECT_EQ(cudaSuccess, cudaStreamDestroy(stream));

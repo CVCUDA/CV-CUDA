@@ -53,7 +53,7 @@ def test_enum_docs_include_ordered_members():
         "neighbourhood area minus C."
     )
     assert cvcuda.ThreadScope.__doc__ == (
-        "Members:\n\n" "  GLOBAL : Global scope.\n\n" "  LOCAL : Thread-local scope."
+        "Members:\n\n  GLOBAL : Global scope.\n\n  LOCAL : Thread-local scope."
     )
 
 
@@ -165,7 +165,7 @@ def test_arithmetic_enum_matches_pybind_integer_operations():
     assert bool(binary)
 
     with pytest.raises(TypeError):
-        binary + 1
+        operator.add(binary, 1)
 
 
 @pytest.mark.parametrize(

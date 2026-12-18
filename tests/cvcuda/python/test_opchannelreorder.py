@@ -74,33 +74,37 @@ def test_op_channelreorder_tensor_negative():
 
 def test_op_channelreorder_varshape():
 
-    input = util.create_image_batch(10, cvcuda.Format.RGB8, size=(123, 321), rng=RNG)
+    input_batch = util.create_image_batch(
+        10, cvcuda.Format.RGB8, size=(123, 321), rng=RNG
+    )
     order = util.create_tensor((10, 3), np.int32, "NC", max_random=(2, 2, 2), rng=RNG)
 
-    out = cvcuda.channelreorder(input, order)
-    assert len(out) == len(input)
-    assert out.capacity == input.capacity
-    assert out.uniqueformat == input.uniqueformat
-    assert out.maxsize == input.maxsize
+    out = cvcuda.channelreorder(input_batch, order)
+    assert len(out) == len(input_batch)
+    assert out.capacity == input_batch.capacity
+    assert out.uniqueformat == input_batch.uniqueformat
+    assert out.maxsize == input_batch.maxsize
 
     order = util.create_tensor(
         (10, 4), np.int32, "NC", max_random=(3, 3, 3, 3), rng=RNG
     )
-    out = cvcuda.channelreorder(input, order, format=cvcuda.Format.BGRA8)
+    out = cvcuda.channelreorder(input_batch, order, format=cvcuda.Format.BGRA8)
 
-    assert len(out) == len(input)
-    assert out.capacity == input.capacity
+    assert len(out) == len(input_batch)
+    assert out.capacity == input_batch.capacity
     assert out.uniqueformat == cvcuda.Format.BGRA8
-    assert out.maxsize == input.maxsize
+    assert out.maxsize == input_batch.maxsize
 
     stream = cvcuda.Stream()
-    out = util.clone_image_batch(input)
-    tmp = cvcuda.channelreorder_into(src=input, dst=out, orders=order, stream=stream)
+    out = util.clone_image_batch(input_batch)
+    tmp = cvcuda.channelreorder_into(
+        src=input_batch, dst=out, orders=order, stream=stream
+    )
     assert tmp is out
-    assert len(out) == len(input)
-    assert out.capacity == input.capacity
-    assert out.uniqueformat == input.uniqueformat
-    assert out.maxsize == input.maxsize
+    assert len(out) == len(input_batch)
+    assert out.capacity == input_batch.capacity
+    assert out.uniqueformat == input_batch.uniqueformat
+    assert out.maxsize == input_batch.maxsize
 
 
 def _channelreorder(data: cvcuda.ImageBatchVarShape) -> cvcuda.ImageBatchVarShape:

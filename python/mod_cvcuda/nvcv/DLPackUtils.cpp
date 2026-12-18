@@ -125,7 +125,7 @@ DLPackTensor::DLPackTensor(const py::buffer_info &info, const DLDevice &dev)
     }
 }
 
-DLPackTensor::DLPackTensor(const nvcv::TensorDataStrided &tensorData)
+DLPackTensor::DLPackTensor(const nvcv::TensorDataStrided &tensorData, std::optional<int> owningDevice)
     : m_tensor{}
 {
     m_tensor.deleter = DeleteShapeAndStrides;
@@ -138,7 +138,7 @@ DLPackTensor::DLPackTensor(const nvcv::TensorDataStrided &tensorData)
         if (tensorData.IsCompatible<nvcv::TensorDataStridedCuda>())
         {
             tensor.device.device_type = kDLCUDA;
-            tensor.device.device_id   = GetOwningDevice(tensorData.basePtr());
+            tensor.device.device_id   = owningDevice ? *owningDevice : GetOwningDevice(tensorData.basePtr());
         }
         else
         {
@@ -313,6 +313,11 @@ nvcv::DataType ToNVCVDataType(const DLDataType &dtype)
     case kDLComplex:
         kind = nvcv::DataKind::COMPLEX;
         break;
+    case kDLBfloat:
+        if (dtype.bits != 16)
+            throw DLPackError("BFloat requires 16 bits per lane");
+        kind = nvcv::DataKind::BFLOAT;
+        break;
     case kDLFloat:
         kind = nvcv::DataKind::FLOAT;
         break;
@@ -336,6 +341,11 @@ DLDataType ToDLDataType(nvcv::DataKind kind, int bits, int lanes)
         break;
     case nvcv::DataKind::SIGNED:
         dt.code = kDLInt;
+        break;
+    case nvcv::DataKind::BFLOAT:
+        if (bits != 0 && bits != 16)
+            throw DLPackError("BFLOAT requires 16 bits per lane");
+        dt.code = kDLBfloat;
         break;
     case nvcv::DataKind::FLOAT:
         dt.code = kDLFloat;

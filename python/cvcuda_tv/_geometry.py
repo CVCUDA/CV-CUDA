@@ -18,7 +18,6 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-import functools
 import math
 from typing import TypeAlias
 
@@ -810,41 +809,6 @@ def perspective(
     )
 
 
-def _linspace(size: int) -> NDArray[np.float32]:
-    """``torch.linspace((1 - size) / size, (size - 1) / size, size)`` in float32,
-    bit for bit: Torch steps from the start for the first half and from the end
-    for the second."""
-    start = np.float32((1 - size) / size)
-    end = np.float32((size - 1) / size)
-    step = np.float64((end - start) / np.float32(max(size - 1, 1)))
-    index = np.arange(size)
-    return np.where(
-        index < size // 2, start + step * index, end - step * (size - 1 - index)
-    ).astype(np.float32)
-
-
-def _device_tensor(array: NDArray[np.float32]) -> cvcuda.Tensor:
-    """Upload a float32 ``(H, W)`` array as an ``NCHW`` ``(1, 1, H, W)`` tensor."""
-    return cvcuda.as_tensor(cvcuda.Image(array[..., None], cvcuda.Format.F32))
-
-
-@functools.lru_cache(maxsize=16)
-def _identity_grid(
-    height: int, width: int, device: int
-) -> tuple[cvcuda.Tensor, cvcuda.Tensor]:
-    """torchvision's identity sampling grid, negated and flattened to
-    ``(1, 1, H, 2W)``, plus a unit scale, so ``cvcuda.normalize`` adds it to a
-    displacement on the device. ``normalize`` takes 1, 3 or 4 channels, hence
-    the ``(x, y)`` pairs fused into the row."""
-    grid = np.empty((height, width, 2), np.float32)
-    grid[..., 0] = -_linspace(width)
-    grid[..., 1] = -_linspace(height)[:, None]
-    return (
-        _device_tensor(grid.reshape(height, 2 * width)),
-        _device_tensor(np.ones((1, 1), np.float32)),
-    )
-
-
 def elastic(
     inpt: cvcuda.Tensor,
     displacement: cvcuda.Tensor,
@@ -877,8 +841,7 @@ def elastic(
         ValueError: If ``displacement`` is not of shape ``(1, H, W, 2)``.
 
     """
-    interp = interp_from(interpolation)
-    value = _fill_value(fill)
+    interp = interp_from(interpolation, WARP_INTERP_MODES)
 
     _, height, width, _ = dims(inpt)
     expected = (1, height, width, 2)
@@ -887,31 +850,7 @@ def elastic(
             f"Argument displacement shape should be {expected}, "
             f"but given {tuple(displacement.shape)}"
         )
-    # remap wants a float32 map whatever the image dtype; a caller handing us a
-    # half-precision grid would otherwise be rejected deep inside the operator.
-    if displacement.dtype != cvcuda.Type.F32:
-        displacement = cvcuda.convertto(displacement, cvcuda.Type.F32, stream=stream)
-
-    identity, one = _identity_grid(height, width, inpt.cuda().__dlpack_device__()[1])
-    flat = cvcuda.reshape(displacement, (1, 1, height, 2 * width), "NCHW")
-    grid = cvcuda.normalize(flat, identity, one, stream=stream)
-    # remap requires the map's batch rank to match the input.
-    if "N" in str(inpt.layout):
-        grid = cvcuda.reshape(grid, expected, "NHWC")
-    else:
-        grid = cvcuda.reshape(grid, expected[1:], "HWC")
-
-    return cvcuda.remap(
-        inpt,
-        grid,
-        src_interp=interp,
-        map_interp=cvcuda.Interp.NEAREST,
-        map_type=cvcuda.Remap.ABSOLUTE_NORMALIZED,
-        align_corners=False,
-        border=_fill_border(fill),
-        border_value=value,
-        stream=stream,
-    )
+    return cvcuda.elastic(inpt, displacement, interp, fill, stream=stream)
 
 
 def _crop_size(size: _Size) -> tuple[int, int]:

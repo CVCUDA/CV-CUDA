@@ -86,7 +86,7 @@ def main() -> None:
     output_image = normalize_to_uint8(output_image)
 
     write_image(output_image, args.output)
-    # docs_tag: end_laplacian
+    # End of the laplacian sample.
     # docs_tag: end_main
 
 

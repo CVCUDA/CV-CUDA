@@ -89,10 +89,10 @@ def test_threshold_matches_cpp_midrange(monkeypatch, dtype_str, expected_thresho
             return 0
 
         def add_global_memory_reads(self, _bytes):
-            pass
+            """The CPU-only fixture does not collect benchmark memory counters."""
 
         def add_global_memory_writes(self, _bytes):
-            pass
+            """The CPU-only fixture does not collect benchmark memory counters."""
 
     run = bench_solarize.solarize(State())
     run(object())
@@ -106,4 +106,4 @@ def test_solarize_f64_alignment_pair():
     ]
     case = configs["solarize_f64_alignment_advanced"]
     assert case["dtypes"] == ["float64"]
-    assert case["string_axes"]["shape"] == ["8x1080x1920", "8x1080x1919"]
+    assert case["string_axes"]["shape"] == ["16x2160x3360", "16x2160x3359"]

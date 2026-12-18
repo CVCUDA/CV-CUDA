@@ -747,7 +747,10 @@ auto Zip(ValueList<TT...> a, TAIL &&...tail)
 
     if (a.size() == rest.size())
     {
-        for (auto ita = a.begin(), itr = rest.begin(); ita != a.end(); ++ita, ++itr)
+        // Separate declarations: a single 'auto' cannot deduce two different
+        // iterator types, which the two containers have.
+        auto itr = rest.begin();
+        for (auto ita = a.begin(); ita != a.end(); ++ita, ++itr)
         {
             r.push_back(detail::JoinTuple(*ita, *itr));
         }

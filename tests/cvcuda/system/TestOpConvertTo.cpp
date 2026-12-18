@@ -28,7 +28,10 @@
 #include <nvcv/Tensor.hpp>
 #include <nvcv/TensorDataAccess.hpp>
 
+#include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <iostream>
 #include <limits>
@@ -600,8 +603,8 @@ DstT ConvertToGoldElement(SrcT src, float alpha, float beta, NVCVRoundMode round
     }
 }
 
-// Distinct, exactly-representable source values. The cycle lengths are odd and coprime with every
-// tested row length, so neighbouring rows and channels never repeat a value at the same position;
+// Distinct, exactly-representable source values. Outside the exhaustive signed-16 sweep, cycles are
+// odd and coprime with tested row lengths, so rows and channels do not repeat values at the same position;
 // float sources are quarter-integers spanning negatives so signed handling is covered.
 template<typename SrcT>
 SrcT GoldSourceValue(int64_t i)
@@ -609,6 +612,10 @@ SrcT GoldSourceValue(int64_t i)
     if constexpr (std::is_floating_point_v<SrcT>)
     {
         return static_cast<SrcT>((static_cast<double>(i % 509) - 254.0) * 0.25);
+    }
+    else if constexpr (std::is_same_v<SrcT, int16_t>)
+    {
+        return static_cast<SrcT>(static_cast<int32_t>(i % 65536) - 32768);
     }
     else if constexpr (std::is_signed_v<SrcT>)
     {
@@ -832,9 +839,9 @@ void RunPlanarU8F32BulkGoldCase(int batch, int channels, int width, int height, 
         {
             for (int column = 0; column < width; ++column)
             {
-                const uint8_t value = ((plane * height + row) * width + column) * 73 + 19;
+                const auto value = static_cast<uint8_t>(((plane * height + row) * width + column) * 73 + 19);
                 hostSource[sourceOffset + plane * sourcePlane + row * sourceRow + column] = value;
-                const float gold
+                const auto gold
                     = std::fma(static_cast<float>(alpha), static_cast<float>(value), static_cast<float>(beta));
                 std::memcpy(expected.data() + destinationOffset + plane * destinationPlane + row * destinationRow
                                 + column * sizeof(float),
@@ -859,7 +866,719 @@ void RunPlanarU8F32BulkGoldCase(int batch, int channels, int width, int height, 
     EXPECT_EQ(hostSource, sourceAfter);
 }
 
+uint8_t LimitedRangeRgb8InputValue(int pattern, int sample, int row, int column, int channel, int width, int height,
+                                   const std::vector<uint32_t> &randomValues)
+{
+    if (pattern == 1)
+    {
+        return (column + row + sample + channel) % 2 ? 255 : 0;
+    }
+    if (pattern == 2)
+    {
+        return static_cast<uint8_t>(randomValues[((sample * height + row) * width + column) * 3 + channel]);
+    }
+    return static_cast<uint8_t>(column * 73 + row * 11 + sample * 17 + channel * 61);
+}
+
+void RunLimitedRangeRgb8GoldCase(int batch, int width, int height, bool unbatched, int sourceOffset,
+                                 int destinationOffset, int sourceRowPadding, int destinationRowPadding,
+                                 int sourceSamplePadding, int destinationSamplePadding, int pattern = 0,
+                                 bool inPlace = false, NVCVRoundMode roundMode = NVCV_ROUND_NEAREST)
+{
+    SCOPED_TRACE(testing::Message() << "N=" << batch << " W=" << width << " H=" << height << " unbatched=" << unbatched
+                                    << " sourceOffset=" << sourceOffset << " destinationOffset=" << destinationOffset
+                                    << " pattern=" << pattern << " inPlace=" << inPlace << " roundMode=" << roundMode);
+    ASSERT_TRUE(!unbatched || batch == 1);
+    const int sourceRow          = width * 3 + sourceRowPadding;
+    const int sourceSample       = sourceRow * height + sourceSamplePadding;
+    const int destinationRow     = inPlace ? sourceRow : width * 3 + destinationRowPadding;
+    const int destinationSample  = inPlace ? sourceSample : destinationRow * height + destinationSamplePadding;
+    destinationOffset            = inPlace ? sourceOffset : destinationOffset;
+    const int sourceBytes        = sourceOffset + batch * sourceSample + 32;
+    const int destinationBytes   = destinationOffset + batch * destinationSample + 32;
+    auto      sourceStorage      = nvcv::util::CreateTensor(1, sourceBytes, 1, nvcv::FMT_U8);
+    auto      destinationStorage = nvcv::util::CreateTensor(1, destinationBytes, 1, nvcv::FMT_U8);
+    auto      sourceData         = sourceStorage.exportData<nvcv::TensorDataStridedCuda>();
+    auto destinationData = (inPlace ? sourceStorage : destinationStorage).exportData<nvcv::TensorDataStridedCuda>();
+    ASSERT_TRUE(sourceData && destinationData);
+    auto wrap = [&](nvcv::Byte *pointer, int rowStride, int sampleStride)
+    {
+        nvcv::TensorDataStridedCuda::Buffer buffer{};
+        buffer.basePtr = reinterpret_cast<NVCVByte *>(pointer);
+        if (unbatched)
+        {
+            buffer.strides[0] = rowStride;
+            buffer.strides[1] = 3;
+            buffer.strides[2] = 1;
+            return nvcv::TensorWrapData(nvcv::TensorDataStridedCuda{
+                nvcv::TensorShape{{height, width, 3}, "HWC"},
+                nvcv::TYPE_U8, buffer
+            });
+        }
+        buffer.strides[0] = sampleStride;
+        buffer.strides[1] = rowStride;
+        buffer.strides[2] = 3;
+        buffer.strides[3] = 1;
+        return nvcv::TensorWrapData(nvcv::TensorDataStridedCuda{
+            nvcv::TensorShape{{batch, height, width, 3}, "NHWC"},
+            nvcv::TYPE_U8, buffer
+        });
+    };
+    auto source      = wrap(sourceData->basePtr() + sourceOffset, sourceRow, sourceSample);
+    auto destination = wrap(destinationData->basePtr() + destinationOffset, destinationRow, destinationSample);
+    std::vector<uint8_t>  hostSource(sourceBytes, kGoldSentinel);
+    std::vector<uint8_t>  expected(destinationBytes, kGoldSentinel);
+    std::vector<uint8_t>  actual(destinationBytes);
+    std::vector<uint32_t> randomValues(batch * height * width * 3);
+    std::seed_seq         seed{20261103};
+    seed.generate(randomValues.begin(), randomValues.end());
+    const bool truncate = roundMode == NVCV_ROUND_TRUNCATE || roundMode == NVCV_ROUND_TRUNCATE_WRAP;
+    for (int sample = 0; sample < batch; ++sample)
+    {
+        for (int row = 0; row < height; ++row)
+        {
+            for (int element = 0; element < width * 3; ++element)
+            {
+                const int  column  = element / 3;
+                const int  channel = element % 3;
+                const auto value
+                    = LimitedRangeRgb8InputValue(pattern, sample, row, column, channel, width, height, randomValues);
+                hostSource[sourceOffset + sample * sourceSample + row * sourceRow + element] = value;
+                expected[destinationOffset + sample * destinationSample + row * destinationRow + element]
+                    = static_cast<uint8_t>(16 + (219 * static_cast<int>(value) + (truncate ? 0 : 127)) / 255);
+            }
+        }
+    }
+    test::StreamGuard streamGuard;
+    cudaStream_t      stream = streamGuard.get();
+    ASSERT_NE(nullptr, stream);
+    ASSERT_EQ(cudaSuccess,
+              cudaMemcpyAsync(sourceData->basePtr(), hostSource.data(), sourceBytes, cudaMemcpyHostToDevice, stream));
+    if (!inPlace)
+    {
+        ASSERT_EQ(cudaSuccess, cudaMemsetAsync(destinationData->basePtr(), kGoldSentinel, destinationBytes, stream));
+    }
+    cvcuda::ConvertTo op;
+    EXPECT_NO_THROW(op(stream, source, destination, 219.0 / 255.0, 16.0, roundMode));
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream));
+    ASSERT_EQ(cudaSuccess,
+              cudaMemcpy(actual.data(), destinationData->basePtr(), destinationBytes, cudaMemcpyDeviceToHost));
+    EXPECT_EQ(expected, actual);
+    if (!inPlace)
+    {
+        std::vector<uint8_t> sourceAfter(sourceBytes);
+        ASSERT_EQ(cudaSuccess,
+                  cudaMemcpy(sourceAfter.data(), sourceData->basePtr(), sourceBytes, cudaMemcpyDeviceToHost));
+        EXPECT_EQ(hostSource, sourceAfter);
+    }
+}
+
+void RunMediumByteStreamGoldCase(int width, int sourceOffset, int destinationOffset, bool unbatched, bool inPlace,
+                                 NVCVRoundMode roundMode)
+{
+    constexpr int   kChannels   = 3;
+    constexpr int   kGuardBytes = 64;
+    constexpr float kAlpha      = 1.5f;
+    constexpr float kBeta       = -64.5f;
+    const int       runBytes    = width * kChannels;
+    const int       sourceBytes = sourceOffset + runBytes + kGuardBytes;
+    destinationOffset           = inPlace ? sourceOffset : destinationOffset;
+    const int destinationBytes  = destinationOffset + runBytes + kGuardBytes;
+    ASSERT_GT(runBytes, 1024 * 1024);
+    ASSERT_LE(runBytes, 8 * 1024 * 1024);
+
+    auto sourceStorage      = nvcv::util::CreateTensor(1, sourceBytes, 1, nvcv::FMT_U8);
+    auto destinationStorage = inPlace ? sourceStorage : nvcv::util::CreateTensor(1, destinationBytes, 1, nvcv::FMT_U8);
+    auto sourceData         = sourceStorage.exportData<nvcv::TensorDataStridedCuda>();
+    auto destinationData    = destinationStorage.exportData<nvcv::TensorDataStridedCuda>();
+    ASSERT_TRUE(sourceData && destinationData);
+    const auto wrap = [&](nvcv::Byte *pointer)
+    {
+        nvcv::TensorDataStridedCuda::Buffer buffer{};
+        buffer.basePtr = reinterpret_cast<NVCVByte *>(pointer);
+        if (unbatched)
+        {
+            buffer.strides[0] = runBytes;
+            buffer.strides[1] = kChannels;
+            buffer.strides[2] = 1;
+            return nvcv::TensorWrapData(nvcv::TensorDataStridedCuda{
+                nvcv::TensorShape{{1, width, kChannels}, "HWC"},
+                nvcv::TYPE_U8, buffer
+            });
+        }
+        buffer.strides[0] = runBytes;
+        buffer.strides[1] = runBytes;
+        buffer.strides[2] = kChannels;
+        buffer.strides[3] = 1;
+        return nvcv::TensorWrapData(nvcv::TensorDataStridedCuda{
+            nvcv::TensorShape{{1, 1, width, kChannels}, "NHWC"},
+            nvcv::TYPE_U8, buffer
+        });
+    };
+    auto source      = wrap(sourceData->basePtr() + sourceOffset);
+    auto destination = wrap(destinationData->basePtr() + destinationOffset);
+    ASSERT_EQ(static_cast<uintptr_t>(sourceOffset % 16),
+              reinterpret_cast<uintptr_t>(sourceData->basePtr() + sourceOffset) % 16);
+    ASSERT_EQ(static_cast<uintptr_t>(destinationOffset % 16),
+              reinterpret_cast<uintptr_t>(destinationData->basePtr() + destinationOffset) % 16);
+
+    std::vector<uint8_t> goldTable(256);
+    for (int value = 0; value < 256; ++value)
+    {
+        goldTable[value]
+            = ConvertToGoldElement<uint8_t, uint8_t>(static_cast<uint8_t>(value), kAlpha, kBeta, roundMode);
+    }
+    const bool truncate = roundMode == NVCV_ROUND_TRUNCATE || roundMode == NVCV_ROUND_TRUNCATE_WRAP;
+    const bool wrapMode = roundMode == NVCV_ROUND_NEAREST_WRAP || roundMode == NVCV_ROUND_TRUNCATE_WRAP;
+    ASSERT_EQ(0, goldTable[0]);
+    ASSERT_EQ(truncate ? 1 : 2, goldTable[44]);
+    ASSERT_EQ(4, goldTable[46]);
+    ASSERT_EQ(wrapMode ? 0 : 255, goldTable[214]);
+    ASSERT_EQ(wrapMode ? 62 : 255, goldTable[255]);
+
+    std::vector<uint8_t> hostSource(sourceBytes, kGoldSentinel);
+    std::vector<uint8_t> expected(destinationBytes, kGoldSentinel);
+    std::vector<uint8_t> actual(destinationBytes);
+    const uint8_t        tailValues[] = {0, 44, 46, 214, 255};
+    const int            tailBegin    = runBytes - runBytes % 16;
+    for (int byte = 0; byte < runBytes; ++byte)
+    {
+        const auto value = byte < tailBegin ? static_cast<uint8_t>(byte % 256) : tailValues[(byte - tailBegin) % 5];
+        hostSource[sourceOffset + byte]    = value;
+        expected[destinationOffset + byte] = goldTable[value];
+    }
+
+    test::StreamGuard streamGuard;
+    cudaStream_t      stream = streamGuard.get();
+    ASSERT_NE(nullptr, stream);
+    ASSERT_EQ(cudaSuccess,
+              cudaMemcpyAsync(sourceData->basePtr(), hostSource.data(), sourceBytes, cudaMemcpyHostToDevice, stream));
+    if (!inPlace)
+    {
+        ASSERT_EQ(cudaSuccess, cudaMemsetAsync(destinationData->basePtr(), kGoldSentinel, destinationBytes, stream));
+    }
+    cvcuda::ConvertTo op;
+    EXPECT_NO_THROW(op(stream, source, destination, kAlpha, kBeta, roundMode));
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream));
+    ASSERT_EQ(cudaSuccess,
+              cudaMemcpy(actual.data(), destinationData->basePtr(), destinationBytes, cudaMemcpyDeviceToHost));
+    EXPECT_EQ(expected, actual);
+    if (!inPlace)
+    {
+        std::vector<uint8_t> sourceAfter(sourceBytes);
+        ASSERT_EQ(cudaSuccess,
+                  cudaMemcpy(sourceAfter.data(), sourceData->basePtr(), sourceBytes, cudaMemcpyDeviceToHost));
+        EXPECT_EQ(hostSource, sourceAfter);
+    }
+}
+
 } // namespace
+
+TEST(OpConvertTo, medium_run_graph_capture)
+{
+    constexpr int kWidth    = 1024;
+    constexpr int kHeight   = 400;
+    constexpr int kChannels = 3;
+    constexpr int kRowBytes = kWidth * kChannels;
+    constexpr int kBytes    = kRowBytes * kHeight;
+
+    nvcv::Tensor source      = nvcv::util::CreateTensor(1, kWidth, kHeight, nvcv::FMT_RGB8);
+    nvcv::Tensor destination = nvcv::util::CreateTensor(1, kWidth, kHeight, nvcv::FMT_RGB8);
+    auto         sourceData  = source.exportData<nvcv::TensorDataStridedCuda>();
+    auto         outputData  = destination.exportData<nvcv::TensorDataStridedCuda>();
+    ASSERT_TRUE(sourceData && outputData);
+    auto sourceAccess = nvcv::TensorDataAccessStridedImagePlanar::Create(*sourceData);
+    auto outputAccess = nvcv::TensorDataAccessStridedImagePlanar::Create(*outputData);
+    ASSERT_TRUE(sourceAccess && outputAccess);
+    ASSERT_EQ(kRowBytes, sourceAccess->rowStride());
+    ASSERT_EQ(kRowBytes, outputAccess->rowStride());
+
+    std::vector<uint8_t> input(kBytes), expected(kBytes), actual(kBytes);
+    for (int index = 0; index < kBytes; ++index)
+    {
+        input[index]    = static_cast<uint8_t>(index % 256);
+        expected[index] = static_cast<uint8_t>(std::min(255, 2 * static_cast<int>(input[index]) + 3));
+    }
+
+    test::StreamGuard streamGuard;
+    cudaStream_t      stream = streamGuard.get();
+    ASSERT_NE(nullptr, stream);
+    ASSERT_EQ(cudaSuccess,
+              cudaMemcpyAsync(sourceData->basePtr(), input.data(), kBytes, cudaMemcpyHostToDevice, stream));
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream));
+
+    cvcuda::ConvertTo op;
+    cudaGraph_t       graph{};
+    cudaGraphExec_t   executable{};
+    ASSERT_EQ(cudaSuccess, cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+    EXPECT_NO_THROW(op(stream, source, destination, 2.0, 3.0));
+    ASSERT_EQ(cudaSuccess, cudaStreamEndCapture(stream, &graph));
+    ASSERT_EQ(cudaSuccess, cudaGraphInstantiateWithFlags(&executable, graph, 0));
+    for (int replay = 0; replay < 2; ++replay)
+    {
+        SCOPED_TRACE(replay);
+        ASSERT_EQ(cudaSuccess, cudaMemsetAsync(outputData->basePtr(), 0xff, kBytes, stream));
+        ASSERT_EQ(cudaSuccess, cudaGraphLaunch(executable, stream));
+        ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream));
+        ASSERT_EQ(cudaSuccess, cudaMemcpy(actual.data(), outputData->basePtr(), kBytes, cudaMemcpyDeviceToHost));
+        EXPECT_EQ(expected, actual);
+    }
+    EXPECT_EQ(cudaSuccess, cudaGraphExecDestroy(executable));
+    EXPECT_EQ(cudaSuccess, cudaGraphDestroy(graph));
+}
+
+NVCV_TEST_SUITE_P(OpConvertToMediumRunTailGold, test::ValueList<NVCVRoundMode, bool>{
+                                                    {      NVCV_ROUND_NEAREST, false},
+                                                    {      NVCV_ROUND_NEAREST,  true},
+                                                    {     NVCV_ROUND_TRUNCATE, false},
+                                                    {     NVCV_ROUND_TRUNCATE,  true},
+                                                    { NVCV_ROUND_NEAREST_WRAP, false},
+                                                    { NVCV_ROUND_NEAREST_WRAP,  true},
+                                                    {NVCV_ROUND_TRUNCATE_WRAP, false},
+                                                    {NVCV_ROUND_TRUNCATE_WRAP,  true}
+});
+
+TEST_P(OpConvertToMediumRunTailGold, all_tail_residues_and_eight_byte_fallback)
+{
+    const auto roundMode = GetParamValue<0>();
+    const bool inPlace   = GetParamValue<1>();
+    for (bool unbatched : {false, true})
+    {
+        for (int width = 349528; width < 349544; ++width)
+        {
+            SCOPED_TRACE(testing::Message() << "width=" << width << " roundMode=" << roundMode << " inPlace=" << inPlace
+                                            << " unbatched=" << unbatched);
+            RunMediumByteStreamGoldCase(width, 16, 32, unbatched, inPlace, roundMode);
+        }
+        if (inPlace)
+        {
+            RunMediumByteStreamGoldCase(349533, 8, 8, unbatched, true, roundMode);
+        }
+        else
+        {
+            RunMediumByteStreamGoldCase(349533, 8, 32, unbatched, false, roundMode);
+            RunMediumByteStreamGoldCase(349533, 16, 8, unbatched, false, roundMode);
+            RunMediumByteStreamGoldCase(349533, 8, 24, unbatched, false, roundMode);
+        }
+    }
+}
+
+NVCV_TEST_SUITE_P(OpConvertToPackedRunOddTailGold, test::ValueList<NVCVRoundMode, bool>{
+                                                       {      NVCV_ROUND_NEAREST, false},
+                                                       {      NVCV_ROUND_NEAREST,  true},
+                                                       {     NVCV_ROUND_TRUNCATE, false},
+                                                       {     NVCV_ROUND_TRUNCATE,  true},
+                                                       { NVCV_ROUND_NEAREST_WRAP, false},
+                                                       { NVCV_ROUND_NEAREST_WRAP,  true},
+                                                       {NVCV_ROUND_TRUNCATE_WRAP, false},
+                                                       {NVCV_ROUND_TRUNCATE_WRAP,  true}
+});
+
+TEST_P(OpConvertToPackedRunOddTailGold, packed_rgb_u8_to_u8)
+{
+    const auto roundMode = GetParamValue<0>();
+    const bool inPlace   = GetParamValue<1>();
+    SCOPED_TRACE(testing::Message() << "roundMode=" << roundMode << " inPlace=" << inPlace);
+
+    constexpr int   kHeight       = 1081;
+    constexpr int   kWidth        = 4097;
+    constexpr int   kChannels     = 3;
+    constexpr int   kRowStride    = kWidth * kChannels;
+    constexpr int   kRunBytes     = kHeight * kRowStride;
+    constexpr int   kSampleStride = (kRunBytes + 15) / 16 * 16;
+    constexpr int   kSourceOffset = 16;
+    constexpr int   kGuardBytes   = 64;
+    constexpr float kAlpha        = 1.5f;
+    constexpr float kBeta         = -64.5f;
+    static_assert(kRowStride == 12291 && kSampleStride == 13286576);
+    static_assert(kRunBytes == 13286571 && kRunBytes / 16 == 830410 && kRunBytes % 16 == 11);
+
+    const int destinationOffset = inPlace ? kSourceOffset : 32;
+    const int sourceBytes       = kSourceOffset + kSampleStride + kGuardBytes;
+    const int destinationBytes  = destinationOffset + kSampleStride + kGuardBytes;
+    auto      sourceStorage     = nvcv::util::CreateTensor(1, sourceBytes, 1, nvcv::FMT_U8);
+    auto destinationStorage = inPlace ? sourceStorage : nvcv::util::CreateTensor(1, destinationBytes, 1, nvcv::FMT_U8);
+    auto sourceData         = sourceStorage.exportData<nvcv::TensorDataStridedCuda>();
+    auto destinationData    = destinationStorage.exportData<nvcv::TensorDataStridedCuda>();
+    ASSERT_TRUE(sourceData && destinationData);
+    const auto wrap = [&](nvcv::Byte *pointer)
+    {
+        nvcv::TensorDataStridedCuda::Buffer buffer{};
+        buffer.basePtr    = reinterpret_cast<NVCVByte *>(pointer);
+        buffer.strides[0] = kSampleStride;
+        buffer.strides[1] = kRowStride;
+        buffer.strides[2] = kChannels;
+        buffer.strides[3] = 1;
+        return nvcv::TensorWrapData(nvcv::TensorDataStridedCuda{
+            nvcv::TensorShape{{1, kHeight, kWidth, kChannels}, "NHWC"},
+            nvcv::TYPE_U8, buffer
+        });
+    };
+    auto source                 = wrap(sourceData->basePtr() + kSourceOffset);
+    auto destination            = wrap(destinationData->basePtr() + destinationOffset);
+    auto wrappedSourceData      = source.exportData<nvcv::TensorDataStridedCuda>();
+    auto wrappedDestinationData = destination.exportData<nvcv::TensorDataStridedCuda>();
+    ASSERT_TRUE(wrappedSourceData && wrappedDestinationData);
+    ASSERT_EQ(sourceData->basePtr() + kSourceOffset, wrappedSourceData->basePtr());
+    ASSERT_EQ(destinationData->basePtr() + destinationOffset, wrappedDestinationData->basePtr());
+    ASSERT_EQ(uintptr_t{0}, reinterpret_cast<uintptr_t>(wrappedSourceData->basePtr()) % 16);
+    ASSERT_EQ(uintptr_t{0}, reinterpret_cast<uintptr_t>(wrappedDestinationData->basePtr()) % 16);
+    const int64_t strides[] = {kSampleStride, kRowStride, kChannels, 1};
+    for (int dimension = 0; dimension < 4; ++dimension)
+    {
+        ASSERT_EQ(strides[dimension], wrappedSourceData->stride(dimension));
+        ASSERT_EQ(strides[dimension], wrappedDestinationData->stride(dimension));
+    }
+
+    std::vector<uint8_t> goldTable(256);
+    for (int value = 0; value < 256; ++value)
+    {
+        goldTable[value]
+            = ConvertToGoldElement<uint8_t, uint8_t>(static_cast<uint8_t>(value), kAlpha, kBeta, roundMode);
+    }
+    const bool truncate = roundMode == NVCV_ROUND_TRUNCATE || roundMode == NVCV_ROUND_TRUNCATE_WRAP;
+    const bool wrapMode = roundMode == NVCV_ROUND_NEAREST_WRAP || roundMode == NVCV_ROUND_TRUNCATE_WRAP;
+    ASSERT_EQ(0, goldTable[0]);
+    ASSERT_EQ(truncate ? 1 : 2, goldTable[44]);
+    ASSERT_EQ(4, goldTable[46]);
+    ASSERT_EQ(wrapMode ? 0 : 255, goldTable[214]);
+    ASSERT_EQ(wrapMode ? 62 : 255, goldTable[255]);
+
+    std::vector<uint8_t> hostSource(sourceBytes, kGoldSentinel);
+    std::vector<uint8_t> expected(destinationBytes, kGoldSentinel);
+    std::vector<uint8_t> actual(destinationBytes);
+    for (int byte = 0; byte < kRunBytes; ++byte)
+    {
+        const auto value                   = static_cast<uint8_t>(byte % 256);
+        hostSource[kSourceOffset + byte]   = value;
+        expected[destinationOffset + byte] = goldTable[value];
+    }
+
+    test::StreamGuard streamGuard;
+    cudaStream_t      stream = streamGuard.get();
+    ASSERT_NE(nullptr, stream);
+    ASSERT_EQ(cudaSuccess,
+              cudaMemcpyAsync(sourceData->basePtr(), hostSource.data(), sourceBytes, cudaMemcpyHostToDevice, stream));
+    if (!inPlace)
+    {
+        ASSERT_EQ(cudaSuccess, cudaMemsetAsync(destinationData->basePtr(), kGoldSentinel, destinationBytes, stream));
+    }
+    cvcuda::ConvertTo op;
+    EXPECT_NO_THROW(op(stream, source, destination, kAlpha, kBeta, roundMode));
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream));
+    ASSERT_EQ(cudaSuccess,
+              cudaMemcpy(actual.data(), destinationData->basePtr(), destinationBytes, cudaMemcpyDeviceToHost));
+    EXPECT_EQ(expected, actual);
+    if (!inPlace)
+    {
+        std::vector<uint8_t> sourceAfter(sourceBytes);
+        ASSERT_EQ(cudaSuccess,
+                  cudaMemcpy(sourceAfter.data(), sourceData->basePtr(), sourceBytes, cudaMemcpyDeviceToHost));
+        EXPECT_EQ(hostSource, sourceAfter);
+    }
+}
+
+static void RunU8AffineFamilyGoldCase(int channels, const char *layout, int batch, int width, int height, double alpha,
+                                      double beta, NVCVRoundMode roundMode, bool inPlace = false, int sourceOffset = 0,
+                                      int destinationOffset = 0, int rowPadding = 0, int planePadding = 0,
+                                      int samplePadding = 0, bool expectRejection = false)
+{
+    SCOPED_TRACE(testing::Message() << "C=" << channels << " layout=" << layout << " N=" << batch << " W=" << width
+                                    << " H=" << height << " alpha=" << alpha << " beta=" << beta
+                                    << " mode=" << roundMode << " inPlace=" << inPlace << " offset=" << sourceOffset);
+    const bool planar    = std::string_view(layout) == "NCHW" || std::string_view(layout) == "CHW";
+    const bool unbatched = std::string_view(layout) == "HWC" || std::string_view(layout) == "CHW";
+    ASSERT_TRUE(!unbatched || batch == 1);
+    const int rowStride          = width * (planar ? 1 : channels) + rowPadding;
+    const int planeStride        = rowStride * height + planePadding;
+    const int sampleStride       = planeStride * (planar ? channels : 1) + samplePadding;
+    destinationOffset            = inPlace ? sourceOffset : destinationOffset;
+    const int sourceBytes        = sourceOffset + sampleStride * batch + 32;
+    const int destinationBytes   = destinationOffset + sampleStride * batch + 32;
+    auto      sourceStorage      = nvcv::util::CreateTensor(1, sourceBytes, 1, nvcv::FMT_U8);
+    auto      destinationStorage = nvcv::util::CreateTensor(1, destinationBytes, 1, nvcv::FMT_U8);
+    auto      sourceData         = sourceStorage.exportData<nvcv::TensorDataStridedCuda>();
+    auto destinationData = (inPlace ? sourceStorage : destinationStorage).exportData<nvcv::TensorDataStridedCuda>();
+    ASSERT_TRUE(sourceData && destinationData);
+    auto wrap = [&](nvcv::Byte *pointer)
+    {
+        nvcv::TensorDataStridedCuda::Buffer buffer{};
+        buffer.basePtr = reinterpret_cast<NVCVByte *>(pointer);
+        if (planar && unbatched)
+        {
+            buffer.strides[0] = planeStride;
+            buffer.strides[1] = rowStride;
+            buffer.strides[2] = 1;
+            return nvcv::TensorWrapData(nvcv::TensorDataStridedCuda{
+                nvcv::TensorShape{{channels, height, width}, "CHW"},
+                nvcv::TYPE_U8, buffer
+            });
+        }
+        if (planar)
+        {
+            buffer.strides[0] = sampleStride;
+            buffer.strides[1] = planeStride;
+            buffer.strides[2] = rowStride;
+            buffer.strides[3] = 1;
+            return nvcv::TensorWrapData(nvcv::TensorDataStridedCuda{
+                nvcv::TensorShape{{batch, channels, height, width}, "NCHW"},
+                nvcv::TYPE_U8, buffer
+            });
+        }
+        if (unbatched)
+        {
+            buffer.strides[0] = rowStride;
+            buffer.strides[1] = channels;
+            buffer.strides[2] = 1;
+            return nvcv::TensorWrapData(nvcv::TensorDataStridedCuda{
+                nvcv::TensorShape{{height, width, channels}, "HWC"},
+                nvcv::TYPE_U8, buffer
+            });
+        }
+        buffer.strides[0] = sampleStride;
+        buffer.strides[1] = rowStride;
+        buffer.strides[2] = channels;
+        buffer.strides[3] = 1;
+        return nvcv::TensorWrapData(nvcv::TensorDataStridedCuda{
+            nvcv::TensorShape{{batch, height, width, channels}, "NHWC"},
+            nvcv::TYPE_U8, buffer
+        });
+    };
+    auto source            = wrap(sourceData->basePtr() + sourceOffset);
+    auto destination       = wrap(destinationData->basePtr() + destinationOffset);
+    auto wrappedSourceData = source.exportData<nvcv::TensorDataStridedCuda>();
+    ASSERT_TRUE(wrappedSourceData);
+    const auto           geometry = MakeGoldElementLayout(*wrappedSourceData);
+    std::vector<uint8_t> input(sourceBytes, kGoldSentinel), expected(destinationBytes, kGoldSentinel);
+    std::vector<uint8_t> actual(destinationBytes);
+    const float          alphaFloat = static_cast<float>(alpha);
+    const float          betaFloat  = static_cast<float>(beta);
+    for (int64_t index = 0; index < geometry.numSamples * geometry.numPlanes * geometry.numRows * geometry.elemsPerLine;
+         ++index)
+    {
+        const auto  value            = static_cast<uint8_t>((index * 73 + 17) & 255);
+        const auto  offset           = geometry.offset(index);
+        const float work             = alphaFloat * value + betaFloat;
+        input[sourceOffset + offset] = value;
+        expected[destinationOffset + offset]
+            = std::isnan(work) ? uint8_t{0}
+                               : ConvertToGoldElement<uint8_t, uint8_t>(value, alphaFloat, betaFloat, roundMode);
+    }
+    test::StreamGuard streamGuard;
+    cudaStream_t      stream = streamGuard.get();
+    ASSERT_EQ(cudaSuccess,
+              cudaMemcpyAsync(sourceData->basePtr(), input.data(), sourceBytes, cudaMemcpyHostToDevice, stream));
+    if (!inPlace)
+    {
+        ASSERT_EQ(cudaSuccess, cudaMemsetAsync(destinationData->basePtr(), kGoldSentinel, destinationBytes, stream));
+    }
+    cvcuda::ConvertTo op;
+    if (expectRejection)
+    {
+        EXPECT_EQ(NVCV_ERROR_INVALID_ARGUMENT,
+                  nvcv::ProtectCall([&] { op(stream, source, destination, alpha, beta, roundMode); }));
+        expected = inPlace ? input : std::vector<uint8_t>(destinationBytes, kGoldSentinel);
+    }
+    else
+    {
+        EXPECT_NO_THROW(op(stream, source, destination, alpha, beta, roundMode));
+    }
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream));
+    ASSERT_EQ(cudaSuccess,
+              cudaMemcpy(actual.data(), destinationData->basePtr(), destinationBytes, cudaMemcpyDeviceToHost));
+    EXPECT_EQ(expected, actual);
+    if (!inPlace)
+    {
+        std::vector<uint8_t> sourceAfter(sourceBytes);
+        ASSERT_EQ(cudaSuccess,
+                  cudaMemcpy(sourceAfter.data(), sourceData->basePtr(), sourceBytes, cudaMemcpyDeviceToHost));
+        EXPECT_EQ(input, sourceAfter);
+    }
+}
+
+static void RunU8AffineLayoutTailRoundingCases(int channels, const char *layout, int width)
+{
+    for (auto mode : {NVCV_ROUND_NEAREST, NVCV_ROUND_NEAREST_WRAP})
+        RunU8AffineFamilyGoldCase(channels, layout, std::string_view(layout).size() == 4 ? 2 : 1, width, 3,
+                                  -219.0 / 255.0, 235.0, mode);
+}
+
+static void RunU8AffinePitchedOffsetAliasCases(int channels, const char *layout, int offset)
+{
+    for (bool inPlace : {false, true})
+        RunU8AffineFamilyGoldCase(channels, layout, std::string_view(layout).size() == 4 ? 2 : 1, 257, 3,
+                                  -219.0 / 255.0, 235.0, NVCV_ROUND_NEAREST, inPlace, offset, offset ? offset + 4 : 0,
+                                  offset ? 5 : 0, 7, std::string_view(layout) == "NCHW" ? 0 : 13);
+}
+
+static void RunU8AffinePlanarBulkBoundaryCases(const char *layout, int channels, int byteBudget)
+{
+    for (int side : {-1, 1})
+        for (int offset : {0, 1})
+            for (bool inPlace : {false, true})
+            {
+                const int batch = std::string_view(layout) == "NCHW" ? 2 : 1;
+                const int width = byteBudget / channels / batch + side;
+                RunU8AffineFamilyGoldCase(channels, layout, batch, width, 1, -219.0 / 255.0, 235.0, NVCV_ROUND_NEAREST,
+                                          inPlace, offset, offset);
+            }
+}
+
+TEST(OpConvertToGold, packed_u8_affine_coefficient_family)
+{
+    for (int beta : {0, 1, 16, 127, 128, 254, 255})
+        for (int endpoint = 0; endpoint <= 255; ++endpoint)
+            for (auto mode : {NVCV_ROUND_NEAREST, NVCV_ROUND_NEAREST_WRAP})
+                RunU8AffineFamilyGoldCase(1, "NHWC", 1, 257, 1, (endpoint - beta) / 255.0, beta, mode);
+}
+
+TEST(OpConvertToGold, packed_u8_affine_layouts_channels_and_tails)
+{
+    for (const char *layout : {"NHWC", "NCHW", "HWC", "CHW"})
+        for (int channels : {1, 2, 3, 4})
+            for (int width : {1, 3, 4, 5, 15, 16, 17, 255, 256, 257})
+                RunU8AffineLayoutTailRoundingCases(channels, layout, width);
+}
+
+TEST(OpConvertToGold, packed_u8_affine_pitched_offset_and_inplace)
+{
+    for (const char *layout : {"NHWC", "NCHW", "HWC", "CHW"})
+        for (int channels : {1, 2, 3, 4})
+            for (int offset : {0, 1, 4, 8}) RunU8AffinePitchedOffsetAliasCases(channels, layout, offset);
+}
+
+TEST(OpConvertToGold, packed_u8_affine_preserves_batched_planar_rejections)
+{
+    for (int channels : {1, 2, 3, 4})
+        for (bool inPlace : {false, true})
+            RunU8AffineFamilyGoldCase(channels, "NCHW", 2, 257, 3, -219.0 / 255.0, 235.0, NVCV_ROUND_NEAREST, inPlace,
+                                      1, 1, 5, 7, 13, true);
+}
+
+TEST(OpConvertToGold, packed_u8_affine_bulk_cutoffs_and_alignment)
+{
+    for (int width : {349525, 349526, 2796202, 2796203})
+        for (int offset : {0, 4, 8})
+            for (bool inPlace : {false, true})
+                RunU8AffineFamilyGoldCase(3, "NHWC", 1, width, 1, -31.0 / 255.0, 31.0, NVCV_ROUND_NEAREST, inPlace,
+                                          offset, offset);
+}
+
+TEST(OpConvertToGold, packed_u8_affine_planar_bulk_boundaries)
+{
+    for (const char *layout : {"NCHW", "CHW"})
+        for (int channels : {1, 2, 3, 4})
+            for (int byteBudget : {1024 * 1024, 8 * 1024 * 1024})
+                RunU8AffinePlanarBulkBoundaryCases(layout, channels, byteBudget);
+}
+
+static void RunU8AffineAlignedWideCarrierCases(int width, int offset, bool inPlace)
+{
+    const int alignment = offset == 0 ? 16 : 8;
+    const int padding   = (alignment - width % alignment) % alignment;
+    for (double alpha : {219.0 / 255.0, -219.0 / 255.0})
+        RunU8AffineFamilyGoldCase(1, "NHWC", 1, width, 1, alpha, alpha > 0 ? 16.0 : 235.0, NVCV_ROUND_NEAREST, inPlace,
+                                  offset, offset, 0, 0, padding);
+}
+
+TEST(OpConvertToGold, packed_u8_affine_aligned_wide_carriers_and_tail)
+{
+    for (int width : {1048577, 2097151, 2097152, 2097153})
+        for (int offset : {0, 8})
+            for (bool inPlace : {false, true}) RunU8AffineAlignedWideCarrierCases(width, offset, inPlace);
+}
+
+TEST(OpConvertToGold, packed_u8_affine_guard_fallbacks)
+{
+    const float                     familyAlpha    = static_cast<float>(219.0 / 255.0);
+    const std::pair<double, double> coefficients[] = {
+        {                       0.5,                 15.5},
+        {                       1.5,                -64.5},
+        {            -219.0 / 255.0,                 16.0},
+        {             219.0 / 255.0,                 64.0},
+        {std::nextafter(familyAlpha,                0.0F),16.0},
+        {std::nextafter(familyAlpha,                1.0F),                    16.0},
+        {             219.0 / 255.0, std::nextafter(16.0F,                      17.0F)},
+        {                       2.0,                  0.0},
+        {                      -2.0,                255.0}
+    };
+    for (auto coefficient : coefficients)
+        for (auto mode : {NVCV_ROUND_NEAREST, NVCV_ROUND_TRUNCATE, NVCV_ROUND_NEAREST_WRAP, NVCV_ROUND_TRUNCATE_WRAP})
+            RunU8AffineFamilyGoldCase(3, "NHWC", 2, 257, 3, coefficient.first, coefficient.second, mode);
+    for (auto mode : {NVCV_ROUND_TRUNCATE, NVCV_ROUND_TRUNCATE_WRAP})
+        RunU8AffineFamilyGoldCase(3, "NHWC", 2, 257, 3, 219.0 / 255.0, 16.0, mode);
+    for (auto coefficient : {
+             std::pair<double, double>{std::numeric_limits<double>::quiet_NaN(),                                     16.0},
+             { std::numeric_limits<double>::infinity(),                                     16.0},
+             {-std::numeric_limits<double>::infinity(),                                     16.0},
+             {                                     1.0, std::numeric_limits<double>::quiet_NaN()},
+             {                                     1.0,  std::numeric_limits<double>::infinity()}
+    })
+        RunU8AffineFamilyGoldCase(3, "NHWC", 1, 257, 3, coefficient.first, coefficient.second, NVCV_ROUND_NEAREST);
+}
+
+TEST(OpConvertToGold, limited_range_rgb8_vector_tails_and_layouts)
+{
+    for (int width : {1, 3, 4, 5, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 255, 256, 257, 4095, 4096, 4097})
+    {
+        RunLimitedRangeRgb8GoldCase(2, width, 3, false, 0, 0, 0, 0, 0, 0);
+        RunLimitedRangeRgb8GoldCase(1, width, 3, true, 0, 0, 0, 0, 0, 0);
+    }
+}
+
+TEST(OpConvertToGold, limited_range_rgb8_pitched_offset_buffers)
+{
+    for (int width : {1, 15, 16, 17, 255, 256, 257, 4097})
+    {
+        for (int pattern : {0, 1, 2})
+        {
+            RunLimitedRangeRgb8GoldCase(2, width, 3, false, 1, 3, 5, 11, 13, 19, pattern);
+            RunLimitedRangeRgb8GoldCase(1, width, 3, true, 1, 3, 5, 11, 13, 19, pattern);
+        }
+    }
+}
+
+TEST(OpConvertToGold, limited_range_rgb8_inplace)
+{
+    for (int width : {16, 17, 256, 257})
+    {
+        RunLimitedRangeRgb8GoldCase(2, width, 3, false, 0, 0, 0, 0, 0, 0, 0, true);
+        RunLimitedRangeRgb8GoldCase(2, width, 3, false, 1, 1, 5, 5, 13, 13, 0, true);
+    }
+}
+
+TEST(OpConvertToGold, limited_range_rgb8_round_modes)
+{
+    for (auto mode : {NVCV_ROUND_NEAREST, NVCV_ROUND_TRUNCATE, NVCV_ROUND_NEAREST_WRAP, NVCV_ROUND_TRUNCATE_WRAP})
+    {
+        RunLimitedRangeRgb8GoldCase(2, 257, 3, false, 0, 0, 0, 0, 0, 0, 0, false, mode);
+    }
+}
+
+TEST(OpConvertToGold, limited_range_rgb8_launch_cutoff)
+{
+    for (int width : {349525, 349526, 2796202, 2796203})
+    {
+        for (auto mode : {NVCV_ROUND_NEAREST, NVCV_ROUND_TRUNCATE, NVCV_ROUND_NEAREST_WRAP, NVCV_ROUND_TRUNCATE_WRAP})
+        {
+            RunLimitedRangeRgb8GoldCase(1, width, 1, false, 0, 0, 0, 0, 0, 0, 0, false, mode);
+            RunLimitedRangeRgb8GoldCase(1, width, 1, true, 0, 0, 0, 0, 0, 0, 0, false, mode);
+        }
+        RunLimitedRangeRgb8GoldCase(1, width, 1, false, 0, 0, 0, 0, 0, 0, 0, true);
+    }
+}
+
+TEST(OpConvertToGold, byte_stream_medium_batches_channels_and_layouts)
+{
+    for (auto format : {nvcv::FMT_U8, nvcv::FMT_2U8, nvcv::FMT_RGB8, nvcv::FMT_RGBA8, nvcv::FMT_2U8p, nvcv::FMT_RGB8p,
+                        nvcv::FMT_RGBA8p})
+    {
+        for (auto mode : {NVCV_ROUND_NEAREST, NVCV_ROUND_TRUNCATE, NVCV_ROUND_NEAREST_WRAP, NVCV_ROUND_TRUNCATE_WRAP})
+        {
+            RunConvertToGoldCase<uint8_t, uint8_t>(format, format, 2, 262144, 3, 1.5, -64.25, mode);
+        }
+    }
+}
 
 TEST(OpConvertToGold, planar_u8_to_f32_bulk_tiles)
 {
@@ -882,6 +1601,35 @@ TEST(OpConvertToGold, planar_u8_to_f32_bulk_fallbacks)
     RunPlanarU8F32BulkGoldCase(2, 3, 256, 8, 0, 4, 0, 0, 0.123, 0.456);
     RunPlanarU8F32BulkGoldCase(2, 3, 256, 8, 0, 0, 17, 0, 0.123, 0.456);
     RunPlanarU8F32BulkGoldCase(2, 3, 256, 8, 0, 0, 0, 19, 0.123, 0.456);
+}
+
+TEST(OpConvertToGold, large_planar_u8_to_f32_scale_and_tile_boundaries)
+{
+    for (double alpha : {1.0, 1.0 / 255.0})
+    {
+        RunPlanarU8F32BulkGoldCase(32, 3, 448, 448, 0, 0, 0, 0, alpha, 0.0);
+        for (int width : {2796202, 2796203, 2796544, 2796545})
+            RunPlanarU8F32BulkGoldCase(1, 3, width, 1, 0, 0, 0, 0, alpha, 0.0);
+        RunPlanarU8F32BulkGoldCase(32, 3, 448, 448, 1, 0, 0, 0, alpha, 0.0);
+        RunPlanarU8F32BulkGoldCase(32, 3, 448, 448, 0, 4, 0, 0, alpha, 0.0);
+        RunPlanarU8F32BulkGoldCase(32, 3, 448, 448, 0, 0, 1, 0, alpha, 0.0);
+    }
+    for (const auto &[alpha, beta] : {
+             std::pair{0.123, 0.456},
+             std::pair{-1.75, 300.5},
+             std::pair{  0.0,  -4.0}
+    })
+        RunPlanarU8F32BulkGoldCase(1, 3, 2796545, 1, 0, 0, 0, 0, alpha, beta);
+}
+
+TEST(OpConvertToGold, large_planar_u8_to_f32_affine_and_round_modes)
+{
+    RunPlanarU8F32BulkGoldCase(1, 3, 2796206, 1, 0, 0, 0, 0, 0.123, 0.456, NVCV_ROUND_TRUNCATE);
+    RunPlanarU8F32BulkGoldCase(1, 3, 2796545, 1, 0, 0, 0, 0, std::numeric_limits<float>::denorm_min(), -0.0,
+                               NVCV_ROUND_NEAREST_WRAP);
+    RunPlanarU8F32BulkGoldCase(1, 3, 2796203, 1, 0, 0, 0, 0, std::numeric_limits<float>::max(),
+                               -std::numeric_limits<float>::max(), NVCV_ROUND_TRUNCATE_WRAP);
+    RunPlanarU8F32BulkGoldCase(1, 3, 2796544, 1, 0, 0, 0, 0, -0.0, -0.0, NVCV_ROUND_NEAREST);
 }
 
 TEST(OpConvertToGold, classical_rgb_u8_layout_and_destination_controls)
@@ -951,6 +1699,28 @@ TEST(OpConvertToGold, interleaved_f32_to_f32)
 {
     RunConvertToGoldCase<float, float>(nvcv::FMT_F32, nvcv::FMT_F32, 3, 64, 5, 0.123, 0.456, NVCV_ROUND_NEAREST, 1e-4);
     RunConvertToGoldCase<float, float>(nvcv::FMT_F32, nvcv::FMT_F32, 2, 37, 3, 0.123, 0.456, NVCV_ROUND_NEAREST, 1e-4);
+}
+
+TEST(OpConvertToGold, interleaved_s16_to_f32)
+{
+    for (auto mode : {NVCV_ROUND_NEAREST, NVCV_ROUND_TRUNCATE, NVCV_ROUND_NEAREST_WRAP, NVCV_ROUND_TRUNCATE_WRAP})
+    {
+        RunConvertToGoldCase<int16_t, float>(nvcv::FMT_2S16, nvcv::FMT_2F32, 1, 32768, 1, 0.125, 0.5, mode);
+        RunConvertToGoldCase<int16_t, float>(nvcv::FMT_2S16, nvcv::FMT_2F32, 2, 257, 3, -1.75, 300.5, mode);
+    }
+}
+
+TEST(OpConvertToGold, planar_s16_to_f32)
+{
+    const nvcv::ImageFormat inputFormat{nvcv::MemLayout::PITCH_LINEAR, nvcv::DataKind::SIGNED, nvcv::Swizzle::S_XY00,
+                                        nvcv::Packing::X16, nvcv::Packing::X16};
+    const nvcv::ImageFormat outputFormat{nvcv::MemLayout::PITCH_LINEAR, nvcv::DataKind::FLOAT, nvcv::Swizzle::S_XY00,
+                                         nvcv::Packing::X32, nvcv::Packing::X32};
+    for (auto mode : {NVCV_ROUND_NEAREST, NVCV_ROUND_TRUNCATE, NVCV_ROUND_NEAREST_WRAP, NVCV_ROUND_TRUNCATE_WRAP})
+    {
+        RunConvertToGoldCase<int16_t, float>(inputFormat, outputFormat, 1, 32768, 1, 0.125, 0.5, mode);
+        RunConvertToGoldCase<int16_t, float>(inputFormat, outputFormat, 2, 257, 3, -1.75, 300.5, mode);
+    }
 }
 
 TEST(OpConvertToGold, interleaved_rgb8_to_rgb8)
@@ -1399,4 +2169,301 @@ TEST(OpConvertTo_Wrap, float_output_wrap_is_inert)
 {
     testConvertTo<float, float>(nvcv::FMT_F32, nvcv::FMT_F32, 1, 4, 4, 1.0, 0.0, 2.7f, 2.7f, NVCV_ROUND_NEAREST_WRAP);
     testConvertTo<float, float>(nvcv::FMT_F32, nvcv::FMT_F32, 1, 4, 4, 1.0, 0.0, 2.7f, 2.7f, NVCV_ROUND_TRUNCATE_WRAP);
+}
+
+namespace {
+
+struct ConvertToLargeLayout
+{
+    nvcv::TensorShape                   shape;
+    nvcv::TensorDataStridedCuda::Buffer buffer{};
+    std::vector<int64_t>                rows;
+    int                                 elements;
+    int64_t                             bytes;
+};
+
+ConvertToLargeLayout MakeConvertToLargeLayout(int layout, int elementBytes, bool wide, int interleavedChannels = 3,
+                                              bool scalarAlignedWide = false)
+{
+    const int64_t        kWideStride  = (int64_t{1} << 31) + (scalarAlignedWide ? elementBytes : 256);
+    const int            channels     = layout < 2 ? interleavedChannels : 1;
+    const int64_t        rowBytes     = 5 * channels * elementBytes;
+    const int64_t        rowStride    = layout == 1 && wide ? kWideStride : rowBytes + 32;
+    const int64_t        regionStride = wide && layout != 1 ? kWideStride : 2 * rowStride;
+    ConvertToLargeLayout result;
+    result.elements = 5 * channels;
+    if (layout == 0)
+    {
+        result.shape = nvcv::TensorShape{
+            {2, 2, 5, channels},
+            "NHWC"
+        };
+        result.buffer.strides[0] = regionStride;
+        result.buffer.strides[1] = rowStride;
+        result.buffer.strides[2] = channels * elementBytes;
+        result.buffer.strides[3] = elementBytes;
+    }
+    else if (layout == 1)
+    {
+        result.shape = nvcv::TensorShape{
+            {2, 5, channels},
+            "HWC"
+        };
+        result.buffer.strides[0] = rowStride;
+        result.buffer.strides[1] = channels * elementBytes;
+        result.buffer.strides[2] = elementBytes;
+    }
+    else if (layout == 2)
+    {
+        result.shape = nvcv::TensorShape{
+            {1, 2, 2, 5},
+            "NCHW"
+        };
+        result.buffer.strides[0] = 2 * regionStride;
+        result.buffer.strides[1] = regionStride;
+        result.buffer.strides[2] = rowStride;
+        result.buffer.strides[3] = elementBytes;
+    }
+    else
+    {
+        result.shape = nvcv::TensorShape{
+            {2, 2, 5},
+            "CHW"
+        };
+        result.buffer.strides[0] = regionStride;
+        result.buffer.strides[1] = rowStride;
+        result.buffer.strides[2] = elementBytes;
+    }
+    for (int region = 0; region < (layout == 1 ? 1 : 2); ++region)
+    {
+        for (int row = 0; row < 2; ++row)
+        {
+            result.rows.push_back(region * regionStride + row * rowStride);
+        }
+    }
+    result.bytes = result.rows.back() + rowBytes + 32;
+    return result;
+}
+
+template<typename Source, typename Destination>
+void RunConvertToLargeAddress(int layout, bool sourceWide, NVCVRoundMode roundMode, nvcv::DataType sourceType,
+                              nvcv::DataType destinationType, int interleavedChannels = 3,
+                              bool scalarAlignedWide = false)
+{
+    auto sourceLayout
+        = MakeConvertToLargeLayout(layout, sizeof(Source), sourceWide, interleavedChannels, scalarAlignedWide);
+    auto destinationLayout
+        = MakeConvertToLargeLayout(layout, sizeof(Destination), !sourceWide, interleavedChannels, scalarAlignedWide);
+    ASSERT_GT(sourceWide ? sourceLayout.rows.back() : destinationLayout.rows.back(), INT32_MAX);
+    test::DeviceBuffer<NVCVByte> sourceStorage(sourceLayout.bytes);
+    test::DeviceBuffer<NVCVByte> destinationStorage(destinationLayout.bytes);
+    ASSERT_NE(sourceStorage.get(), nullptr) << "source backing bytes " << sourceLayout.bytes;
+    ASSERT_NE(destinationStorage.get(), nullptr) << "destination backing bytes " << destinationLayout.bytes;
+    sourceLayout.buffer.basePtr      = sourceStorage.get() + 16;
+    destinationLayout.buffer.basePtr = destinationStorage.get() + 16;
+    auto source
+        = nvcv::TensorWrapData(nvcv::TensorDataStridedCuda{sourceLayout.shape, sourceType, sourceLayout.buffer});
+    auto destination = nvcv::TensorWrapData(
+        nvcv::TensorDataStridedCuda{destinationLayout.shape, destinationType, destinationLayout.buffer});
+    test::StreamGuard stream;
+    ASSERT_NE(stream.get(), nullptr);
+    std::vector<std::vector<uint8_t>> gold;
+    for (size_t row = 0; row < sourceLayout.rows.size(); ++row)
+    {
+        std::vector<uint8_t> input(sourceLayout.elements * sizeof(Source) + 32, 0xA7);
+        std::vector<uint8_t> output(destinationLayout.elements * sizeof(Destination) + 32, 0x5B);
+        for (int element = 0; element < sourceLayout.elements; ++element)
+        {
+            const auto value       = static_cast<float>(2 * (row * 17 + element));
+            const auto sourceValue = static_cast<Source>(value);
+            float      expected    = 0.5F * value + 3.5F;
+            if constexpr (std::is_integral_v<Destination>)
+            {
+                expected = roundMode == NVCV_ROUND_TRUNCATE || roundMode == NVCV_ROUND_TRUNCATE_WRAP
+                             ? std::trunc(expected)
+                             : std::nearbyint(expected);
+            }
+            const auto destinationValue = static_cast<Destination>(expected);
+            std::memcpy(input.data() + 16 + element * sizeof(Source), &sourceValue, sizeof(Source));
+            std::memcpy(output.data() + 16 + element * sizeof(Destination), &destinationValue, sizeof(Destination));
+        }
+        ASSERT_EQ(cudaSuccess, cudaMemcpyAsync(sourceLayout.buffer.basePtr + sourceLayout.rows[row] - 16, input.data(),
+                                               input.size(), cudaMemcpyHostToDevice, stream.get()));
+        std::vector<uint8_t> initial(output.size(), 0x5B);
+        ASSERT_EQ(cudaSuccess, cudaMemcpyAsync(destinationLayout.buffer.basePtr + destinationLayout.rows[row] - 16,
+                                               initial.data(), initial.size(), cudaMemcpyHostToDevice, stream.get()));
+        ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream.get()));
+        gold.push_back(std::move(output));
+    }
+    cvcuda::ConvertTo operation;
+    ASSERT_EQ(NVCV_SUCCESS,
+              nvcv::ProtectCall([&] { operation(stream.get(), source, destination, 0.5, 3.5, roundMode); }));
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream.get()));
+    for (size_t row = 0; row < gold.size(); ++row)
+    {
+        std::vector<uint8_t> actual(gold[row].size());
+        ASSERT_EQ(cudaSuccess,
+                  cudaMemcpy(actual.data(), destinationLayout.buffer.basePtr + destinationLayout.rows[row] - 16,
+                             actual.size(), cudaMemcpyDeviceToHost));
+        EXPECT_EQ(actual, gold[row]) << "row " << row;
+    }
+}
+
+} // namespace
+
+NVCV_TEST_SUITE_P(OpConvertToLargeAddress,
+                  test::ValueList<int>{0, 1, 2, 3} * test::ValueList<bool>{false, true}
+                      * test::ValueList<int>{0, 1, 2, 3}
+                      * test::ValueList<NVCVRoundMode>{NVCV_ROUND_NEAREST, NVCV_ROUND_TRUNCATE, NVCV_ROUND_NEAREST_WRAP,
+                                                       NVCV_ROUND_TRUNCATE_WRAP});
+
+TEST_P(OpConvertToLargeAddress, backed_source_or_destination_beyond_two_gib)
+{
+    const int  layout     = GetParamValue<0>();
+    const bool sourceWide = GetParamValue<1>();
+    const int  pair       = GetParamValue<2>();
+    const auto roundMode  = GetParamValue<3>();
+    if (pair == 0)
+        RunConvertToLargeAddress<uint8_t, float>(layout, sourceWide, roundMode, nvcv::TYPE_U8, nvcv::TYPE_F32);
+    else if (pair == 1)
+        RunConvertToLargeAddress<float, uint8_t>(layout, sourceWide, roundMode, nvcv::TYPE_F32, nvcv::TYPE_U8);
+    else if (pair == 2)
+        RunConvertToLargeAddress<__half, __half>(layout, sourceWide, roundMode, nvcv::TYPE_F16, nvcv::TYPE_F16);
+    else
+        RunConvertToLargeAddress<double, double>(layout, sourceWide, roundMode, nvcv::TYPE_F64, nvcv::TYPE_F64);
+}
+
+NVCV_TEST_SUITE_P(OpConvertToLargeAddressAlignment, test::ValueList<int>{2, 4} * test::ValueList<bool>{false, true});
+
+TEST_P(OpConvertToLargeAddressAlignment, backed_scalar_aligned_vector_pixels_beyond_two_gib)
+{
+    const int  channels   = GetParamValue<0>();
+    const bool sourceWide = GetParamValue<1>();
+    RunConvertToLargeAddress<float, float>(1, sourceWide, NVCV_ROUND_NEAREST, nvcv::TYPE_F32, nvcv::TYPE_F32, channels,
+                                           true);
+}
+
+NVCV_TEST_SUITE_P(OpConvertToLargeAddressNegative,
+                  test::ValueList<bool>{false, true} * test::ValueList<bool>{false, true});
+
+TEST_P(OpConvertToLargeAddressNegative, signed64_source_or_destination_overflow_before_capture_launch)
+{
+    const bool                   sourceWide = GetParamValue<0>();
+    const bool                   planar     = GetParamValue<1>();
+    test::DeviceBuffer<NVCVByte> sourceStorage(256);
+    test::DeviceBuffer<NVCVByte> destinationStorage(256);
+    ASSERT_NE(sourceStorage.get(), nullptr);
+    ASSERT_NE(destinationStorage.get(), nullptr);
+    auto wrap = [&](NVCVByte *pointer, bool wide)
+    {
+        nvcv::TensorDataStridedCuda::Buffer buffer{};
+        buffer.basePtr    = pointer;
+        buffer.strides[0] = wide ? int64_t{1} << 62 : 16;
+        buffer.strides[1] = 16;
+        buffer.strides[2] = 4;
+        buffer.strides[3] = 4;
+        if (planar)
+        {
+            buffer.strides[0] = wide ? int64_t{1} << 62 : 16;
+            buffer.strides[1] = 4;
+            buffer.strides[2] = 4;
+        }
+        return nvcv::TensorWrapData(nvcv::TensorDataStridedCuda{
+            planar ? nvcv::TensorShape{   {3, 1, 1},  "CHW"}
+              : nvcv::TensorShape{{3, 1, 4, 1}, "NHWC"},
+              nvcv::TYPE_F32,
+            buffer
+        });
+    };
+    auto              source      = wrap(sourceStorage.get(), sourceWide);
+    auto              destination = wrap(destinationStorage.get(), !sourceWide);
+    test::StreamGuard stream;
+    ASSERT_NE(stream.get(), nullptr);
+    cvcuda::ConvertTo operation;
+    ASSERT_EQ(cudaSuccess, cudaStreamBeginCapture(stream.get(), cudaStreamCaptureModeThreadLocal));
+    EXPECT_EQ(NVCV_ERROR_OVERFLOW, nvcv::ProtectCall([&] { operation(stream.get(), source, destination, 1.0, 0.0); }));
+    cudaGraph_t graph = nullptr;
+    ASSERT_EQ(cudaSuccess, cudaStreamEndCapture(stream.get(), &graph));
+    ASSERT_NE(graph, nullptr);
+    size_t nodes = 0;
+    EXPECT_EQ(cudaSuccess, cudaGraphGetNodes(graph, nullptr, &nodes));
+    EXPECT_EQ(nodes, 0);
+    EXPECT_EQ(cudaSuccess, cudaGraphDestroy(graph));
+}
+
+NVCV_TEST_SUITE_P(OpConvertToUnusedStride, test::ValueList<int>{0, 1, 2, 3});
+
+TEST_P(OpConvertToUnusedStride, signed64_singleton_strides_capture_and_replay)
+{
+    const int                    layout = GetParam();
+    test::DeviceBuffer<NVCVByte> sourceStorage(128);
+    test::DeviceBuffer<NVCVByte> destinationStorage(128);
+    ASSERT_NE(sourceStorage.get(), nullptr);
+    ASSERT_NE(destinationStorage.get(), nullptr);
+    auto wrap = [&](NVCVByte *pointer)
+    {
+        nvcv::TensorDataStridedCuda::Buffer buffer{};
+        buffer.basePtr    = pointer + 16;
+        buffer.strides[0] = INT64_MAX;
+        buffer.strides[1] = layout == 1 ? 4 : INT64_MAX;
+        buffer.strides[2] = layout == 2 ? INT64_MAX : 4;
+        buffer.strides[3] = 4;
+        auto shape        = nvcv::TensorShape{
+            {1, 1, 5},
+            "CHW"
+        };
+        if (layout == 0)
+        {
+            shape = nvcv::TensorShape{
+                {1, 1, 5, 1},
+                "NHWC"
+            };
+        }
+        else if (layout == 1)
+        {
+            shape = nvcv::TensorShape{
+                {1, 5, 1},
+                "HWC"
+            };
+        }
+        else if (layout == 2)
+        {
+            shape = nvcv::TensorShape{
+                {1, 1, 1, 5},
+                "NCHW"
+            };
+        }
+        return nvcv::TensorWrapData(nvcv::TensorDataStridedCuda{shape, nvcv::TYPE_F32, buffer});
+    };
+    auto                       source      = wrap(sourceStorage.get());
+    auto                       destination = wrap(destinationStorage.get());
+    const std::array<float, 5> values{2, 4, 8, 16, 32};
+    const std::array<float, 5> expected{3, 4, 6, 10, 18};
+    std::vector<uint8_t>       input(52, 0xA7);
+    std::vector<uint8_t>       gold(52, 0x5B);
+    std::memcpy(input.data() + 16, values.data(), values.size() * sizeof(values[0]));
+    std::memcpy(gold.data() + 16, expected.data(), expected.size() * sizeof(expected[0]));
+    ASSERT_EQ(cudaSuccess, cudaMemcpy(sourceStorage.get(), input.data(), input.size(), cudaMemcpyHostToDevice));
+    test::StreamGuard stream;
+    ASSERT_NE(stream.get(), nullptr);
+    cvcuda::ConvertTo operation;
+    ASSERT_EQ(cudaSuccess, cudaStreamBeginCapture(stream.get(), cudaStreamCaptureModeThreadLocal));
+    EXPECT_EQ(NVCV_SUCCESS, nvcv::ProtectCall([&] { operation(stream.get(), source, destination, 0.5, 2.0); }));
+    cudaGraph_t graph = nullptr;
+    ASSERT_EQ(cudaSuccess, cudaStreamEndCapture(stream.get(), &graph));
+    ASSERT_NE(graph, nullptr);
+    cudaGraphExec_t executable = nullptr;
+    ASSERT_EQ(cudaSuccess, cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0));
+    for (int replay = 0; replay < 2; ++replay)
+    {
+        ASSERT_EQ(cudaSuccess, cudaMemsetAsync(destinationStorage.get(), 0x5B, gold.size(), stream.get()));
+        ASSERT_EQ(cudaSuccess, cudaGraphLaunch(executable, stream.get()));
+        ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream.get()));
+        std::vector<uint8_t> actual(gold.size());
+        ASSERT_EQ(cudaSuccess,
+                  cudaMemcpy(actual.data(), destinationStorage.get(), actual.size(), cudaMemcpyDeviceToHost));
+        EXPECT_EQ(actual, gold);
+    }
+    EXPECT_EQ(cudaSuccess, cudaGraphExecDestroy(executable));
+    EXPECT_EQ(cudaSuccess, cudaGraphDestroy(graph));
 }

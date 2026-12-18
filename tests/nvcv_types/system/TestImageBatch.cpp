@@ -312,7 +312,7 @@ TEST(ImageBatchVarShape, smoke_sync)
 
     nvcv::ImageBatchVarShape batch(10000);
 
-    std::mt19937                  rng(123);
+    std::mt19937                  rng(123); // NOSONAR: test data only.
     std::uniform_int_distribution rnd(1, 4);
 
     std::list<nvcv::Image> vec0;
@@ -362,7 +362,7 @@ TEST(ImageBatchVarShape, push_exceed_capacity)
 {
     nvcv::ImageBatchVarShape batch(32);
 
-    std::mt19937                  rng(123);
+    std::mt19937                  rng(123); // NOSONAR: test data only.
     std::uniform_int_distribution rnd(1, 4);
 
     std::list<nvcv::Image>       vec1;
@@ -446,7 +446,7 @@ TEST(ImageBatchVarShape, pop_negative_num_iamges)
 {
     nvcv::ImageBatchVarShape batch(32);
 
-    std::mt19937                  rng(123);
+    std::mt19937                  rng(123); // NOSONAR: test data only.
     std::uniform_int_distribution rnd(1, 4);
 
     std::list<nvcv::Image>       vec1;
@@ -465,7 +465,7 @@ TEST(ImageBatchVarShape, pop_exceed_max_images)
 {
     nvcv::ImageBatchVarShape batch(32);
 
-    std::mt19937                  rng(123);
+    std::mt19937                  rng(123); // NOSONAR: test data only.
     std::uniform_int_distribution rnd(1, 4);
 
     std::list<nvcv::Image>       vec1;
@@ -485,7 +485,7 @@ TEST(ImageBatchVarShape, get_null_images)
 {
     nvcv::ImageBatchVarShape batch(32);
 
-    std::mt19937                  rng(123);
+    std::mt19937                  rng(123); // NOSONAR: test data only.
     std::uniform_int_distribution rnd(1, 4);
 
     std::list<nvcv::Image>       vec1;
@@ -508,7 +508,7 @@ TEST(ImageBatchVarShape, get_negative_index)
     nvcv::ImageBatchVarShape     batch(32);
     std::vector<NVCVImageHandle> outputHandles(32);
 
-    std::mt19937                  rng(123);
+    std::mt19937                  rng(123); // NOSONAR: test data only.
     std::uniform_int_distribution rnd(1, 4);
 
     std::list<nvcv::Image>       vec1;
@@ -531,7 +531,7 @@ TEST(ImageBatchVarShape, get_overflow_index_in_handle)
     nvcv::ImageBatchVarShape     batch(32);
     std::vector<NVCVImageHandle> outputHandles(32);
 
-    std::mt19937                  rng(123);
+    std::mt19937                  rng(123); // NOSONAR: test data only.
     std::uniform_int_distribution rnd(1, 4);
 
     std::list<nvcv::Image>       vec1;

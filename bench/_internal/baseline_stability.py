@@ -65,6 +65,8 @@ from _internal.quality import (  # noqa: E402
     exceeds_limit,
 )
 
+NONE_TEXT = "None."
+
 MAX_REPORT_ROWS = 100
 REVISION_RE = re.compile(
     r"^bench-burnin-\d+-(?:cu\d+-)?[A-Za-z0-9_.-]+-\d+-([0-9a-fA-F]{8})\.json$"
@@ -146,6 +148,33 @@ def committed_metric(
     )
 
 
+def _expected_baseline_languages(policy, tier):
+    if policy is not None:
+        if isinstance(tier, str) and tier not in policy.tiers:
+            return ()
+        languages = policy.languages
+    else:
+        languages = LANGUAGES
+    return languages
+
+
+def _collect_expected_config_rows(ref, operators, skus, policies, rows):
+    if operators is not None and ref.benchmark not in operators:
+        return
+    tier = ref.entry.get("tier")
+    for sku in skus:
+        for case_key in expected_case_keys_for_entry(
+            ref.key, ref.entry, sku=sku, sku_map_path=ref.sku_map_path
+        ):
+            policy = (policies or {}).get(sku)
+            # A SKU restricted to some tiers owes rows for those alone, and only
+            # for the languages it measures. Without this a Jetson wave reads as
+            # missing thousands of advanced-tier and C++ rows it will never have.
+            languages = _expected_baseline_languages(policy, tier)
+            for language in languages:
+                rows.add((ref.key, case_key, sku, language))
+
+
 def expected_rows(
     index: ConfigIndex,
     skus: Set[str],
@@ -154,23 +183,7 @@ def expected_rows(
 ) -> Set[RowKey]:
     rows: Set[RowKey] = set()
     for ref in index.refs_by_key.values():
-        if operators is not None and ref.benchmark not in operators:
-            continue
-        tier = ref.entry.get("tier")
-        for case_key in expected_case_keys_for_entry(ref.key, ref.entry):
-            for sku in skus:
-                policy = (policies or {}).get(sku)
-                # A SKU restricted to some tiers owes rows for those alone, and only
-                # for the languages it measures. Without this a Jetson wave reads as
-                # missing thousands of advanced-tier and C++ rows it will never have.
-                if policy is not None:
-                    if isinstance(tier, str) and tier not in policy.tiers:
-                        continue
-                    languages = policy.languages
-                else:
-                    languages = LANGUAGES
-                for language in languages:
-                    rows.add((ref.key, case_key, sku, language))
+        _collect_expected_config_rows(ref, operators, skus, policies, rows)
     return rows
 
 
@@ -303,6 +316,185 @@ def _stable_cluster_sources(
     return None
 
 
+def _artifact_provenance_metadata(
+    artifact,
+    required_metadata,
+    explicit_required_metadata,
+    explicit_skus,
+    issues,
+    refs,
+    revisions,
+):
+    metadata = artifact.run_metadata
+    artifact_skus = {
+        sku
+        for case_payload in artifact.baselines.values()
+        if isinstance(case_payload, dict)
+        for sku in case_payload
+    }
+    is_explicit = len(artifact_skus) == 1 and artifact_skus <= explicit_skus
+    missing = [
+        key
+        for key in (explicit_required_metadata if is_explicit else required_metadata)
+        if not metadata.get(key)
+    ]
+    if missing:
+        issues.append(f"{artifact.path.name}: missing metadata {missing}")
+    if not is_explicit and metadata.get("sm_clock_device_verified") is not True:
+        # The device-code clock probe is a CUDA-GPU mechanism; an Orin locks its
+        # clocks through nvpmodel/jetson_clocks and cannot report through it.
+        issues.append(f"{artifact.path.name}: SM clock was not device-verified")
+    if metadata.get("git_ref"):
+        refs.add(str(metadata["git_ref"]))
+    has_metadata_revision, metadata_revision, filename_revision = artifact_revisions(
+        artifact.path, metadata
+    )
+    if has_metadata_revision and metadata_revision is None:
+        issues.append(
+            f"{artifact.path.name}: metadata git_sha is not an 8-40 digit "
+            "hex revision"
+        )
+    if (
+        metadata_revision
+        and filename_revision
+        and not metadata_revision.startswith(filename_revision)
+    ):
+        issues.append(
+            f"{artifact.path.name}: metadata revision {metadata_revision} does not "
+            f"match filename revision {filename_revision}"
+        )
+    revision = metadata_revision if has_metadata_revision else filename_revision
+    if revision:
+        revisions.add(revision)
+    else:
+        issues.append(f"{artifact.path.name}: missing revision identity")
+    return metadata
+
+
+def _record_artifact_sku_provenance(
+    artifact,
+    payload_skus,
+    metadata,
+    sku_map,
+    explicit_skus,
+    counts,
+    outputs,
+    sku_map_path,
+):
+    provenance, issues = outputs
+    claimed_sku = resolve_sku_from_metadata(
+        metadata, sku_map, sku_map_path=sku_map_path
+    )
+    if claimed_sku is None and "jetson" not in metadata and len(payload_skus) == 1:
+        # Legacy explicit-route archives have no platform observations. Keep
+        # their existing attribution, but never hide conflicting measured
+        # platform metadata behind the declared stem.
+        declared = next(iter(payload_skus))
+        if declared in explicit_skus:
+            claimed_sku = declared
+    if len(payload_skus) != 1 or claimed_sku not in payload_skus:
+        issues.append(
+            f"{artifact.path.name}: payload SKU {sorted(payload_skus)} does not "
+            f"match metadata SKU {claimed_sku!r}"
+        )
+    else:
+        counts[claimed_sku] += 1
+        for category, metadata_key in (
+            ("nodes", "k8s_node_name"),
+            ("drivers", "driver_version"),
+            ("vbios", "vbios_version"),
+        ):
+            value = metadata.get(metadata_key)
+            if value:
+                provenance[claimed_sku][category].add(str(value))
+
+
+def _check_duplicate_artifact(artifact, digests, issues):
+    canonical = json.dumps(artifact.baselines, sort_keys=True, separators=(",", ":"))
+    digest = hashlib.sha256(canonical.encode()).hexdigest()
+    if digest in digests:
+        issues.append(f"{artifact.path}: duplicates artifact {digests[digest]}")
+    else:
+        digests[digest] = str(artifact.path)
+
+
+def _collect_artifact_samples(artifact, selected_updates, issues, grouped):
+    non_raw = sorted(
+        {update.n_runs for update in selected_updates if update.n_runs != 1}
+    )
+    if non_raw:
+        issues.append(
+            f"{artifact.path.name}: stability analysis requires raw per-run "
+            f"artifacts with n_runs=1, found {non_raw}"
+        )
+
+    for update in selected_updates:
+        for language, metric in update.language_metrics.items():
+            key = (update.config_key, update.case_key, update.sku, language)
+            grouped.setdefault(key, []).append(
+                (
+                    metric.gpu_time_us,
+                    update,
+                    str(artifact.path.resolve()),
+                )
+            )
+
+
+def _analysis_provenance_errors(counts, expected_runs, revisions, refs, issues):
+    for sku, count in counts.items():
+        if count != expected_runs:
+            suffix = (
+                "; remove superseded artifacts before analysis"
+                if count > expected_runs
+                else ""
+            )
+            issues.append(
+                f"{sku}: expected {expected_runs} artifacts exactly, found "
+                f"{count}{suffix}"
+            )
+    full_revisions = {revision for revision in revisions if len(revision) == 40}
+    if len(full_revisions) == 1:
+        full_revision = next(iter(full_revisions))
+        if all(full_revision.startswith(revision) for revision in revisions):
+            revisions = {full_revision}
+    if len(revisions) != 1:
+        issues.append(f"expected one revision identity, found {sorted(revisions)}")
+    if len(refs) != 1:
+        issues.append(f"expected one git ref, found {sorted(refs)}")
+    return revisions
+
+
+def _select_entry_cluster(
+    entry_key,
+    grouped,
+    expected_runs,
+    minimum_cluster_runs,
+    complete_entries,
+    selected_samples,
+):
+    per_language = {
+        language: grouped.get((*entry_key, language), []) for language in LANGUAGES
+    }
+    source_sets = [
+        {sample[2] for sample in samples} for samples in per_language.values()
+    ]
+    if all(len(sources) == expected_runs for sources in source_sets) and all(
+        sources == source_sets[0] for sources in source_sets[1:]
+    ):
+        complete_entries.add(entry_key)
+    selected_sources = _stable_cluster_sources(
+        per_language,
+        expected_runs=expected_runs,
+        minimum_cluster_runs=minimum_cluster_runs,
+    )
+    if selected_sources is None:
+        return
+    for language, samples in per_language.items():
+        selected_samples[(*entry_key, language)] = [
+            sample for sample in samples if sample[2] in selected_sources
+        ]
+
+
 def analyse_artifacts(
     artifacts: Sequence[BenchmarkArtifact],
     *,
@@ -333,7 +525,7 @@ def analyse_artifacts(
             raise BaselineError(f"unknown --sku value(s): {unknown}")
         skus = set(sku_scope)
     grouped: Dict[RowKey, List[Sample]] = {}
-    counts = {sku: 0 for sku in sorted(skus)}
+    counts = dict.fromkeys(sorted(skus), 0)
     provenance = {
         sku: {"nodes": set(), "drivers": set(), "vbios": set()} for sku in skus
     }
@@ -342,7 +534,7 @@ def analyse_artifacts(
     refs: Set[str] = set()
     revisions: Set[str] = set()
     digests: Dict[str, str] = {}
-    validated_case_keys: Set[str] = set()
+    validated_case_keys: Set[Tuple[str, str]] = set()
 
     required_metadata = (
         "git_ref",
@@ -363,60 +555,17 @@ def analyse_artifacts(
     # still rejected.
     explicit_required_metadata = ("git_ref", "run_context", "cuda_major")
     for artifact in artifacts:
-        canonical = json.dumps(
-            artifact.baselines, sort_keys=True, separators=(",", ":")
-        )
-        digest = hashlib.sha256(canonical.encode()).hexdigest()
-        if digest in digests:
-            issues.append(f"{artifact.path}: duplicates artifact {digests[digest]}")
-        else:
-            digests[digest] = str(artifact.path)
+        _check_duplicate_artifact(artifact, digests, issues)
 
-        metadata = artifact.run_metadata
-        artifact_skus = {
-            sku
-            for case_payload in artifact.baselines.values()
-            if isinstance(case_payload, dict)
-            for sku in case_payload
-        }
-        is_explicit = len(artifact_skus) == 1 and artifact_skus <= explicit_skus
-        missing = [
-            key
-            for key in (
-                explicit_required_metadata if is_explicit else required_metadata
-            )
-            if not metadata.get(key)
-        ]
-        if missing:
-            issues.append(f"{artifact.path.name}: missing metadata {missing}")
-        if not is_explicit and metadata.get("sm_clock_device_verified") is not True:
-            # The device-code clock probe is a CUDA-GPU mechanism; an Orin locks its
-            # clocks through nvpmodel/jetson_clocks and cannot report through it.
-            issues.append(f"{artifact.path.name}: SM clock was not device-verified")
-        if metadata.get("git_ref"):
-            refs.add(str(metadata["git_ref"]))
-        has_metadata_revision, metadata_revision, filename_revision = (
-            artifact_revisions(artifact.path, metadata)
+        metadata = _artifact_provenance_metadata(
+            artifact,
+            required_metadata,
+            explicit_required_metadata,
+            explicit_skus,
+            issues,
+            refs,
+            revisions,
         )
-        if has_metadata_revision and metadata_revision is None:
-            issues.append(
-                f"{artifact.path.name}: metadata git_sha is not an 8-40 digit "
-                "hex revision"
-            )
-        if (
-            metadata_revision
-            and filename_revision
-            and not metadata_revision.startswith(filename_revision)
-        ):
-            issues.append(
-                f"{artifact.path.name}: metadata revision {metadata_revision} does not "
-                f"match filename revision {filename_revision}"
-            )
-        revision = metadata_revision if has_metadata_revision else filename_revision
-        if revision:
-            revisions.add(revision)
-        else:
-            issues.append(f"{artifact.path.name}: missing revision identity")
 
         updates = baseline_updates_from_payload(
             artifact.baselines,
@@ -431,71 +580,22 @@ def analyse_artifacts(
             for update in updates
             if operators is None or update.benchmark in operators
         ]
-        claimed_sku = resolve_sku_from_metadata(metadata, sku_map)
-        if claimed_sku is None and len(payload_skus) == 1:
-            # An explicit-routing SKU is named by the run, not discovered, so there
-            # is no device metadata to confirm it against. Accept the declared stem
-            # when it is one we know; anything else still falls through as a
-            # mismatch, so an unrouted payload cannot invent a SKU.
-            declared = next(iter(payload_skus))
-            if declared in explicit_skus:
-                claimed_sku = declared
-        if len(payload_skus) != 1 or claimed_sku not in payload_skus:
-            issues.append(
-                f"{artifact.path.name}: payload SKU {sorted(payload_skus)} does not "
-                f"match metadata SKU {claimed_sku!r}"
-            )
-        else:
-            counts[claimed_sku] += 1
-            for category, metadata_key in (
-                ("nodes", "k8s_node_name"),
-                ("drivers", "driver_version"),
-                ("vbios", "vbios_version"),
-            ):
-                value = metadata.get(metadata_key)
-                if value:
-                    provenance[claimed_sku][category].add(str(value))
-
-        non_raw = sorted(
-            {update.n_runs for update in selected_updates if update.n_runs != 1}
+        _record_artifact_sku_provenance(
+            artifact,
+            payload_skus,
+            metadata,
+            sku_map,
+            explicit_skus,
+            counts,
+            (provenance, issues),
+            sku_map_path,
         )
-        if non_raw:
-            issues.append(
-                f"{artifact.path.name}: stability analysis requires raw per-run "
-                f"artifacts with n_runs=1, found {non_raw}"
-            )
 
-        for update in selected_updates:
-            for language, metric in update.language_metrics.items():
-                key = (update.config_key, update.case_key, update.sku, language)
-                grouped.setdefault(key, []).append(
-                    (
-                        metric.gpu_time_us,
-                        update,
-                        str(artifact.path.resolve()),
-                    )
-                )
+        _collect_artifact_samples(artifact, selected_updates, issues, grouped)
 
-    for sku, count in counts.items():
-        if count != expected_runs:
-            suffix = (
-                "; remove superseded artifacts before analysis"
-                if count > expected_runs
-                else ""
-            )
-            issues.append(
-                f"{sku}: expected {expected_runs} artifacts exactly, found "
-                f"{count}{suffix}"
-            )
-    full_revisions = {revision for revision in revisions if len(revision) == 40}
-    if len(full_revisions) == 1:
-        full_revision = next(iter(full_revisions))
-        if all(full_revision.startswith(revision) for revision in revisions):
-            revisions = {full_revision}
-    if len(revisions) != 1:
-        issues.append(f"expected one revision identity, found {sorted(revisions)}")
-    if len(refs) != 1:
-        issues.append(f"expected one git ref, found {sorted(refs)}")
+    revisions = _analysis_provenance_errors(
+        counts, expected_runs, revisions, refs, issues
+    )
 
     sku_policies = load_sku_policies(sku_map_path, strict=True)
     missing_rows = expected_rows(index, skus, operators, sku_policies) - set(grouped)
@@ -512,27 +612,14 @@ def analyse_artifacts(
     selected_samples = dict(grouped)
     complete_entries: Set[Tuple[str, str, str]] = set()
     for entry_key in sorted({key[:3] for key in grouped}):
-        per_language = {
-            language: grouped.get((*entry_key, language), []) for language in LANGUAGES
-        }
-        source_sets = [
-            {sample[2] for sample in samples} for samples in per_language.values()
-        ]
-        if all(len(sources) == expected_runs for sources in source_sets) and all(
-            sources == source_sets[0] for sources in source_sets[1:]
-        ):
-            complete_entries.add(entry_key)
-        selected_sources = _stable_cluster_sources(
-            per_language,
-            expected_runs=expected_runs,
-            minimum_cluster_runs=minimum_cluster_runs,
+        _select_entry_cluster(
+            entry_key,
+            grouped,
+            expected_runs,
+            minimum_cluster_runs,
+            complete_entries,
+            selected_samples,
         )
-        if selected_sources is None:
-            continue
-        for language, samples in per_language.items():
-            selected_samples[(*entry_key, language)] = [
-                sample for sample in samples if sample[2] in selected_sources
-            ]
 
     rows = [
         row_stats(
@@ -583,7 +670,10 @@ def analyse(
 ) -> StabilityReport:
     return analyse_artifacts(
         load_artifacts(paths),
-        index=load_config_index(config_dir / "operators"),
+        index=load_config_index(
+            config_dir / "operators",
+            sku_map_path=sku_map_path or (config_dir / "sku_map.json"),
+        ),
         sku_map_path=sku_map_path or (config_dir / "sku_map.json"),
         operators=operators,
         clustered=clustered,
@@ -701,11 +791,11 @@ def format_report(report: StabilityReport) -> str:
         lines += ["", "## Coverage issues", ""]
         lines.extend(f"- {issue}" for issue in report.row_issues)
     lines += ["", "## Optimistic committed baselines", ""]
-    lines += format_rows(optimistic, label="optimistic") if optimistic else ["None."]
+    lines += format_rows(optimistic, label="optimistic") if optimistic else [NONE_TEXT]
     lines += ["", "## Under-sampled committed rows", ""]
-    lines += format_under_sampled_rows(under_sampled) if under_sampled else ["None."]
+    lines += format_under_sampled_rows(under_sampled) if under_sampled else [NONE_TEXT]
     lines += ["", "## Unstable rows", ""]
-    lines += format_rows(unstable, label="unstable") if unstable else ["None."]
+    lines += format_rows(unstable, label="unstable") if unstable else [NONE_TEXT]
     lines.append("")
     return "\n".join(lines)
 

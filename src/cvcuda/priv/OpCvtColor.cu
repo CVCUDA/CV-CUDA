@@ -24,6 +24,7 @@
 #include "OpCvtColor.hpp"
 #include "TensorAccessValidation.hpp"
 
+#include "Bt601LimitedColorConversion.cuh"
 #include "ElementStreamCommon.cuh"
 #include "LabColorConversion.cuh"
 #include "PhotometricBound.cuh"
@@ -48,7 +49,9 @@
 #include <cassert>
 #include <cfloat>
 #include <cstdint>
+#include <limits>
 #include <type_traits>
+#include <vector>
 
 namespace cuda        = nvcv::cuda;
 namespace elem_stream = cvcuda::priv::elem_stream;
@@ -216,6 +219,135 @@ inline void WithTensorWrapsNCHW(bool wide, const nvcv::TensorDataStridedCuda &in
 }
 
 namespace tensor {
+
+using AlphaTensorWrap      = cuda::TensorWrap<uchar, -1, -1, -1, -1>;
+using ConstAlphaTensorWrap = cuda::TensorWrap<const uchar, -1, -1, -1, -1>;
+
+inline bool IsAlphaConversion(NVCVColorConversionCode code)
+{
+    return code == NVCV_COLOR_RGBA2mRGBA || code == NVCV_COLOR_mRGBA2RGBA || code == NVCV_COLOR_LA2mLA
+        || code == NVCV_COLOR_mLA2LA;
+}
+
+inline bool IsPremultiply(NVCVColorConversionCode code)
+{
+    return code == NVCV_COLOR_RGBA2mRGBA || code == NVCV_COLOR_LA2mLA;
+}
+
+inline int AlphaChannels(NVCVColorConversionCode code)
+{
+    return code == NVCV_COLOR_LA2mLA || code == NVCV_COLOR_mLA2LA ? 2 : 4;
+}
+
+inline __device__ uchar ConvertAlphaComponent(uchar color, uchar alpha, bool premultiply)
+{
+    if (premultiply)
+        return static_cast<uchar>((static_cast<unsigned>(color) * alpha + 127) / 255);
+    if (alpha == 0 || alpha == 255)
+        return color;
+    return static_cast<uchar>(min(255u, static_cast<unsigned>(color) * 255 / alpha));
+}
+
+template<class Value>
+inline __device__ Value *AlphaPtr(const cuda::TensorWrap<Value, -1, -1, -1, -1> &data, int sample, int row, int col,
+                                  int channel, int, bool)
+{
+    return data.ptr(sample, row, col, channel);
+}
+
+template<class Value>
+inline __device__ Value *AlphaPtr(const cuda::ImageBatchVarShapeWrap<Value> &images, int sample, int row, int col,
+                                  int channel, int channels, bool planar)
+{
+    const int     plane  = planar ? channel : 0;
+    const int64_t offset = static_cast<int64_t>(row) * images.rowStride(sample, plane)
+                         + (planar ? col : static_cast<int64_t>(col) * channels + channel);
+    return images.ptr(sample, plane, 0, 0) + offset;
+}
+
+template<int Channels, class SrcWrap, class DstWrap>
+__global__ void AlphaKernel(SrcWrap src, DstWrap dst, bool premultiply, int width = 0, int height = 0,
+                            bool planar = false)
+{
+    const int col    = blockIdx.x * blockDim.x * 2 + threadIdx.x;
+    const int row    = blockIdx.y * blockDim.y + threadIdx.y;
+    const int sample = blockIdx.z;
+    if constexpr (!std::is_same_v<SrcWrap, ConstAlphaTensorWrap>)
+    {
+        width  = src.width(sample);
+        height = src.height(sample);
+    }
+    if (col >= width || row >= height)
+        return;
+    for (int pixel = 0; pixel < 2; ++pixel)
+    {
+        if (pixel * blockDim.x >= width - col)
+            return;
+        const int   pixelCol = col + pixel * blockDim.x;
+        const uchar alpha    = *AlphaPtr(src, sample, row, pixelCol, Channels - 1, Channels, planar);
+        for (int channel = 0; channel < Channels - 1; ++channel)
+            *AlphaPtr(dst, sample, row, pixelCol, channel, Channels, planar) = ConvertAlphaComponent(
+                *AlphaPtr(src, sample, row, pixelCol, channel, Channels, planar), alpha, premultiply);
+        *AlphaPtr(dst, sample, row, pixelCol, Channels - 1, Channels, planar) = alpha;
+    }
+}
+
+inline uint64_t AlphaTensorSpan(const nvcv::TensorDataStridedCuda &data)
+{
+    uint64_t span = 1;
+    for (int axis = data.rank() - 1; axis >= 0; --axis)
+    {
+        const int64_t extent = data.shape(axis), stride = data.stride(axis);
+        if (extent == 1)
+            continue;
+        if (stride <= 0
+            || static_cast<uint64_t>(extent - 1)
+                   > (static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) - span) / stride)
+            throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT, "Invalid alpha conversion tensor strides");
+        span += static_cast<uint64_t>(extent - 1) * stride;
+    }
+    if (span > std::numeric_limits<uintptr_t>::max() - reinterpret_cast<uintptr_t>(data.basePtr()))
+        throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT, "Alpha conversion tensor address overflow");
+    return span;
+}
+
+inline void AlphaConvert(const nvcv::TensorDataStridedCuda &inData, const nvcv::TensorDataStridedCuda &outData,
+                         NVCVColorConversionCode code, cudaStream_t stream)
+{
+    if (inData.layout() != outData.layout() || inData.shape() != outData.shape())
+        throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT,
+                              "Alpha conversion tensor shapes and layouts must match");
+    for (int axis = 0; axis < inData.rank(); ++axis)
+        if (inData.shape(axis) <= 0 || inData.shape(axis) > std::numeric_limits<int>::max())
+            throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT,
+                                  "Alpha conversion tensor dimensions must fit positive int32");
+    const auto input    = nvcv::TensorDataAccessStridedImagePlanar::Create(inData);
+    const auto output   = nvcv::TensorDataAccessStridedImagePlanar::Create(outData);
+    const int  channels = AlphaChannels(code);
+    if (!input || !output || inData.dtype() != nvcv::TYPE_U8 || outData.dtype() != nvcv::TYPE_U8
+        || input->numChannels() != channels || input->numSamples() > 65535)
+        throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT,
+                              "Alpha conversion requires matching U8 LA/RGBA tensors");
+    const uint64_t  inputSpan = AlphaTensorSpan(inData), outputSpan = AlphaTensorSpan(outData);
+    const uintptr_t inputBase  = reinterpret_cast<uintptr_t>(inData.basePtr());
+    const uintptr_t outputBase = reinterpret_cast<uintptr_t>(outData.basePtr());
+    if (inputBase < outputBase + outputSpan && outputBase < inputBase + inputSpan)
+        throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT,
+                              "Alpha conversion input/output storage must not overlap");
+    ConstAlphaTensorWrap src{inData.basePtr(), input->sampleStride(), input->rowStride(), input->colStride(),
+                             input->chStride()};
+    AlphaTensorWrap      dst{outData.basePtr(), output->sampleStride(), output->rowStride(), output->colStride(),
+                        output->chStride()};
+    const dim3           block{32, 8};
+    const dim3           grid{static_cast<unsigned>(util::DivUp(static_cast<int64_t>(input->numCols()), 64)),
+                    static_cast<unsigned>(util::DivUp(input->numRows(), 8)),
+                    static_cast<unsigned>(input->numSamples())};
+    if (channels == 2)
+        AlphaKernel<2><<<grid, block, 0, stream>>>(src, dst, IsPremultiply(code), input->numCols(), input->numRows());
+    else
+        AlphaKernel<4><<<grid, block, 0, stream>>>(src, dst, IsPremultiply(code), input->numCols(), input->numRows());
+    NVCV_CHECK_THROW(cudaGetLastError());
+}
 
 template<typename T, typename StrideT>
 using TensorWrap3D = nvcv::cuda::Tensor3DWrap<T, StrideT>;
@@ -2892,8 +3024,8 @@ inline void Infer(const nvcv::TensorDataStridedCuda &inData, const nvcv::TensorD
         YUV422_to_BGR, // CV_YUV2GRAY_YUY2 = 124, CV_YUV2GRAY_YVYU, CV_YUV2GRAY_YUYV, CV_YUV2GRAY_YUNV
 
         //! alpha premultiplication
-        nullptr, //RGBA_to_mBGRA,         // CV_RGBA2mRGBA = 125,
-        nullptr, // CV_mRGBA2RGBA = 126,
+        AlphaConvert,
+        AlphaConvert,
 
         //! RGB to YUV 4:2:0 family (three plane YUV)
         BGR_to_YUV420xp, // CV_RGB2YUV_I420  = 127, CV_RGB2YUV_IYUV
@@ -2929,7 +3061,9 @@ inline void Infer(const nvcv::TensorDataStridedCuda &inData, const nvcv::TensorD
         BGR_to_GRAY, // NVCV_COLOR_BGR2GRAY_TV  = 149
         BGR_to_GRAY, // NVCV_COLOR_RGBA2GRAY_TV = 150
         BGR_to_GRAY, // NVCV_COLOR_BGRA2GRAY_TV = 151
-        nullptr,     // NVCV_COLORCVT_MAX       = 152
+        AlphaConvert,
+        AlphaConvert,
+        nullptr,
     };
 
     if (code < 0 || static_cast<size_t>(code) >= sizeof(funcs) / sizeof(funcs[0]))
@@ -2952,6 +3086,28 @@ inline void Infer(const nvcv::TensorDataStridedCuda &inData, const nvcv::TensorD
 namespace varshape {
 
 using tensor::TorchVisionGray;
+
+inline void AlphaConvert(const nvcv::ImageBatchVarShapeDataStridedCuda &inData,
+                         const nvcv::ImageBatchVarShapeDataStridedCuda &outData, NVCVColorConversionCode code,
+                         cudaStream_t stream)
+{
+    if (inData.numImages() == 0)
+        return;
+    const bool planar   = inData.uniqueFormat().numPlanes() > 1;
+    const int  channels = tensor::AlphaChannels(code);
+    const dim3 block{32, 8};
+    const dim3 grid{static_cast<unsigned>(util::DivUp(static_cast<int64_t>(inData.maxSize().w), 64)),
+                    static_cast<unsigned>(util::DivUp(inData.maxSize().h, 8)),
+                    static_cast<unsigned>(inData.numImages())};
+
+    const cuda::ImageBatchVarShapeWrap<const uchar> src{inData};
+    const cuda::ImageBatchVarShapeWrap<uchar>       dst{outData};
+    if (channels == 2)
+        tensor::AlphaKernel<2><<<grid, block, 0, stream>>>(src, dst, tensor::IsPremultiply(code), 0, 0, planar);
+    else
+        tensor::AlphaKernel<4><<<grid, block, 0, stream>>>(src, dst, tensor::IsPremultiply(code), 0, 0, planar);
+    NVCV_CHECK_THROW(cudaGetLastError());
+}
 
 // Only used in assert() — omit from release builds to avoid NVCC warning #177-D
 // ("declared but never referenced" on device functions absent from non-debug paths).
@@ -3062,29 +3218,32 @@ DEVICE_INLINE int image_channels(const cuda::ImageBatchVarShapeWrap<T> &, int ch
 template<class T, class SrcWrapper, class DstWrapper>
 __global__ void rgb_to_bgr(SrcWrapper src, DstWrapper dst, int bidx, int srcChannels = 0, int dstChannels = 0)
 {
-    int       dst_x     = blockIdx.x * blockDim.x + threadIdx.x;
-    int       dst_y     = blockIdx.y * blockDim.y + threadIdx.y;
-    const int batch_idx = blockIdx.z;
-    if (dst_x >= image_width(dst, batch_idx) || dst_y >= image_height(dst, batch_idx))
+    constexpr int pixels    = sizeof(T) <= 2 ? 2 : 1;
+    const int     dst_x0    = blockIdx.x * blockDim.x * pixels + threadIdx.x;
+    int           dst_y     = blockIdx.y * blockDim.y + threadIdx.y;
+    const int     batch_idx = blockIdx.z;
+    const int     dst_width = image_width(dst, batch_idx);
+    if (dst_x0 >= dst_width || dst_y >= image_height(dst, batch_idx))
         return;
 
-    T b = *pixel_ptr(src, batch_idx, dst_y, dst_x, bidx);
-    T g = *pixel_ptr(src, batch_idx, dst_y, dst_x, 1);
-    T r = *pixel_ptr(src, batch_idx, dst_y, dst_x, bidx ^ 2);
-
-    T alpha;
-    if constexpr (std::is_same_v<SrcWrapper, cuda::ImageBatchVarShapeWrap<T>>)
-        alpha = srcChannels == 4 ? *pixel_ptr(src, batch_idx, dst_y, dst_x, 3) : Alpha<T>();
-
-    *pixel_ptr(dst, batch_idx, dst_y, dst_x, 0) = b;
-    *pixel_ptr(dst, batch_idx, dst_y, dst_x, 1) = g;
-    *pixel_ptr(dst, batch_idx, dst_y, dst_x, 2) = r;
-
-    if (image_channels(dst, dstChannels) == 4)
+    for (int pixel = 0; pixel < pixels; ++pixel)
     {
-        if constexpr (!std::is_same_v<SrcWrapper, cuda::ImageBatchVarShapeWrap<T>>)
-            alpha = image_channels(src, srcChannels) == 4 ? *pixel_ptr(src, batch_idx, dst_y, dst_x, 3) : Alpha<T>();
-        *pixel_ptr(dst, batch_idx, dst_y, dst_x, 3) = alpha;
+        if (pixel * blockDim.x >= dst_width - dst_x0)
+            return;
+        const int dst_x = dst_x0 + pixel * blockDim.x;
+        T         b     = *pixel_ptr(src, batch_idx, dst_y, dst_x, bidx);
+        T         g     = *pixel_ptr(src, batch_idx, dst_y, dst_x, 1);
+        T         r     = *pixel_ptr(src, batch_idx, dst_y, dst_x, bidx ^ 2);
+
+        *pixel_ptr(dst, batch_idx, dst_y, dst_x, 0) = b;
+        *pixel_ptr(dst, batch_idx, dst_y, dst_x, 1) = g;
+        *pixel_ptr(dst, batch_idx, dst_y, dst_x, 2) = r;
+
+        if (image_channels(dst, dstChannels) == 4)
+        {
+            T alpha = image_channels(src, srcChannels) == 4 ? *pixel_ptr(src, batch_idx, dst_y, dst_x, 3) : Alpha<T>();
+            *pixel_ptr(dst, batch_idx, dst_y, dst_x, 3) = alpha;
+        }
     }
 }
 
@@ -3590,7 +3749,7 @@ __global__ void bgr_to_yuv420_char_nhwc(cuda::ImageBatchVarShapeWrapNHWC<T> src,
             const int h4 = src_rows / 4;         // Height (# of rows) of each subsampled U and V plane.
 
             // Compute x position that combines two subsampled rows into one.
-            const int uv_x = (src_x / 2) + ((src_rows / 2) & -((src_y / 2) & 1));
+            const int uv_x = (src_x / 2) + ((src_cols / 2) & -((src_y / 2) & 1));
 
             *dst.ptr(batch_idx, by + h4 * uidx, uv_x)       = U; // Some formats swap the U and V "planes" (as indicated
             *dst.ptr(batch_idx, by + h4 * (uidx ^ 1), uv_x) = V; //   by the uidx parameter).
@@ -3806,18 +3965,19 @@ inline void BGR_to_RGB(const nvcv::ImageBatchVarShapeDataStridedCuda &inData,
     }
 
     dim3 blockSize(BLOCK, BLOCK / 4, 1);
-    dim3 gridSize(util::DivUp(max_width, static_cast<int>(blockSize.x)),
-                  util::DivUp(max_height, static_cast<int>(blockSize.y)), batch_size);
 
-#define CVCUDA_RUN_BGR2RGB(T)                                                                                         \
-    do                                                                                                                \
-    {                                                                                                                 \
-        WithVarShapeWraps<T>(isPlanar, inData, outData, sch, dch,                                                     \
-                             [&](auto src_ptr, auto dst_ptr) {                                                        \
-                                 rgb_to_bgr<T><<<gridSize, blockSize, 0, stream>>>(src_ptr, dst_ptr, bidx, sch, dch); \
-                             });                                                                                      \
-        NVCV_CHECK_THROW(cudaGetLastError());                                                                         \
-    }                                                                                                                 \
+#define CVCUDA_RUN_BGR2RGB(T)                                                                                            \
+    do                                                                                                                   \
+    {                                                                                                                    \
+        constexpr int pixels = sizeof(T) <= 2 ? 2 : 1;                                                                   \
+        dim3          gridSize(util::DivUp(static_cast<int64_t>(max_width), static_cast<int64_t>(blockSize.x * pixels)), \
+                               util::DivUp(max_height, static_cast<int>(blockSize.y)), batch_size);                      \
+        WithVarShapeWraps<T>(isPlanar, inData, outData, sch, dch,                                                        \
+                             [&](auto src_ptr, auto dst_ptr) {                                                           \
+                                 rgb_to_bgr<T><<<gridSize, blockSize, 0, stream>>>(src_ptr, dst_ptr, bidx, sch, dch);    \
+                             });                                                                                         \
+        NVCV_CHECK_THROW(cudaGetLastError());                                                                            \
+    }                                                                                                                    \
     while (0)
 
     switch (data_type)
@@ -4868,6 +5028,11 @@ inline void Infer(const nvcv::ImageBatchVarShapeDataStridedCuda &inData,
                   const nvcv::ImageBatchVarShapeDataStridedCuda &outData, NVCVColorConversionCode code,
                   cudaStream_t stream)
 {
+    if (tensor::IsAlphaConversion(code))
+    {
+        AlphaConvert(inData, outData, code, stream);
+        return;
+    }
     if (!inData.uniqueFormat())
     {
         throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT,
@@ -5064,8 +5229,8 @@ inline void Infer(const nvcv::ImageBatchVarShapeDataStridedCuda &inData,
         YUV422_to_BGR, // CV_YUV2GRAY_YUY2 = 124, CV_YUV2GRAY_YVYU, CV_YUV2GRAY_YUYV, CV_YUV2GRAY_YUNV
 
         //! alpha premultiplication
-        nullptr, //RGBA_to_mBGRA,         // CV_RGBA2mRGBA = 125,
-        nullptr, // CV_mRGBA2RGBA = 126,
+        nullptr,
+        nullptr,
 
         //! RGB to YUV 4:2:0 family (three plane YUV)
         BGR_to_YUV420xp, // CV_RGB2YUV_I420  = 127, CV_RGB2YUV_IYUV
@@ -5101,7 +5266,9 @@ inline void Infer(const nvcv::ImageBatchVarShapeDataStridedCuda &inData,
         BGR_to_GRAY, // NVCV_COLOR_BGR2GRAY_TV  = 149
         BGR_to_GRAY, // NVCV_COLOR_RGBA2GRAY_TV = 150
         BGR_to_GRAY, // NVCV_COLOR_BGRA2GRAY_TV = 151
-        nullptr,     // NVCV_COLORCVT_MAX       = 152
+        nullptr,
+        nullptr,
+        nullptr,
     };
 
     if (code < 0 || static_cast<size_t>(code) >= sizeof(funcs) / sizeof(funcs[0]))
@@ -5125,10 +5292,104 @@ inline void Infer(const nvcv::ImageBatchVarShapeDataStridedCuda &inData,
 
 namespace cvcuda::priv {
 
+static void ValidateAlphaImages(const nvcv::ImageBatchVarShape &in, const nvcv::ImageBatchVarShape &out,
+                                NVCVColorConversionCode code)
+{
+    if (in.numImages() != out.numImages() || in.numImages() > 65535)
+        throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT,
+                              "Alpha conversion batch sizes must match and fit grid.z");
+    if (in.numImages() == 0)
+        return;
+    const auto inputFormat = in.uniqueFormat(), outputFormat = out.uniqueFormat();
+    if (!inputFormat || !outputFormat || inputFormat.numPlanes() != outputFormat.numPlanes()
+        || inputFormat.swizzle() != outputFormat.swizzle())
+        throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT,
+                              "Alpha conversion requires uniform matching image storage");
+    const int channels = tensor::AlphaChannels(code);
+    for (const auto &format : {inputFormat, outputFormat})
+    {
+        NVCVExtraChannelInfo extra{};
+        format.extraChannelInfo(&extra);
+        const int  planes  = format.numPlanes();
+        const auto swizzle = format.swizzle();
+        if (format.numChannels() != channels || (planes != 1 && planes != channels) || extra.numChannels != 0
+            || (channels == 4 && swizzle != nvcv::Swizzle::S_XYZW && swizzle != nvcv::Swizzle::S_ZYXW)
+            || (channels == 2 && swizzle != nvcv::Swizzle::S_XXXY && swizzle != nvcv::Swizzle::S_XY00))
+            throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT, "Unsupported alpha conversion image format");
+        for (int plane = 0; plane < planes; ++plane)
+        {
+            const auto type          = format.planeDataType(plane);
+            const int  planeChannels = planes == 1 ? channels : 1;
+            if (type.numChannels() != planeChannels || format.planePixelStrideBytes(plane) != planeChannels)
+                throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT,
+                                      "Alpha conversion requires packed U8 planes");
+            for (int channel = 0; channel < planeChannels; ++channel)
+                if (type.channelType(channel) != nvcv::TYPE_U8)
+                    throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT,
+                                          "Alpha conversion requires U8 in every channel");
+        }
+    }
+
+    struct Span
+    {
+        uintptr_t begin;
+        uintptr_t end;
+        bool      write;
+    };
+
+    std::vector<Span> spans;
+    for (int sample = 0; sample < in.numImages(); ++sample)
+    {
+        const auto src = in[sample], dst = out[sample];
+        if (src.size() != dst.size())
+            throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT, "Alpha conversion image sizes must match");
+        for (const auto &entry : {
+                 std::pair{src, false},
+                 std::pair{dst,  true}
+        })
+        {
+            const int  planes = inputFormat.numPlanes();
+            const auto data   = entry.first.exportData<nvcv::ImageDataStridedCuda>().value();
+            for (int plane = 0; plane < planes; ++plane)
+            {
+                const auto    &buffer        = data.plane(plane);
+                const int      planeChannels = planes == 1 ? channels : 1;
+                const uint64_t rowBytes      = static_cast<uint64_t>(src.size().w) * planeChannels;
+                if (buffer.width != src.size().w || buffer.height != src.size().h)
+                    throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT,
+                                          "Alpha conversion requires full-resolution packed U8 planes");
+                const uintptr_t base = reinterpret_cast<uintptr_t>(buffer.basePtr);
+                const uint64_t  span = static_cast<uint64_t>(buffer.height - 1) * buffer.rowStride + rowBytes;
+                if (span > std::numeric_limits<uintptr_t>::max() - base)
+                    throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT,
+                                          "Alpha conversion image address overflow");
+                spans.push_back({base, base + span, entry.second});
+            }
+        }
+    }
+    std::sort(spans.begin(), spans.end(), [](const Span &left, const Span &right) { return left.begin < right.begin; });
+    uintptr_t readEnd = 0, writeEnd = 0;
+    for (const auto &span : spans)
+    {
+        if (span.begin < writeEnd || (span.write && span.begin < readEnd))
+            throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT,
+                                  "Alpha conversion writable image storage must not overlap");
+        if (span.write)
+            writeEnd = std::max(writeEnd, span.end);
+        else
+            readEnd = std::max(readEnd, span.end);
+    }
+}
+
 void CvtColor::operator()(cudaStream_t stream, const nvcv::Tensor &in, const nvcv::Tensor &out,
                           NVCVColorConversionCode code) const
 {
     CVCUDA_NVTX_RANGE("cvcuda::CvtColor::operator()[Tensor]");
+    if (bt601limited::IsConversion(code))
+    {
+        bt601limited::Submit(stream, in, out, code);
+        return;
+    }
     auto inData  = RequireCudaTensor(in, "Input");
     auto outData = RequireCudaTensor(out, "Output");
 
@@ -5139,6 +5400,13 @@ void CvtColor::operator()(cudaStream_t stream, const nvcv::ImageBatchVarShape &i
                           NVCVColorConversionCode code) const
 {
     CVCUDA_NVTX_RANGE("cvcuda::CvtColor::operator()[ImageBatchVarShape]");
+    if (bt601limited::IsConversion(code))
+    {
+        bt601limited::Submit(stream, in, out, code);
+        return;
+    }
+    if (tensor::IsAlphaConversion(code))
+        ValidateAlphaImages(in, out, code);
     auto inData  = RequireCudaVarShape(in, stream, "Input");
     auto outData = RequireCudaVarShape(out, stream, "Output");
 

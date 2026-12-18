@@ -111,25 +111,24 @@ def generate_data(shape, dtype, max_random=None, rng=None):
         numpy.array: The generated data
     """
     if rng is None:
-        data = np.zeros(shape, dtype=dtype)
-    else:
-        if max_random is not None and type(max_random) in {tuple, list}:
-            assert len(max_random) == shape[-1]
-        if issubclass(dtype, numbers.Integral):
-            if max_random is None:
-                max_random = [np.iinfo(dtype).max for _ in range(shape[-1])]
-            data = rng.integers(max_random, size=shape, dtype=dtype)
-        elif issubclass(dtype, numbers.Real):
-            if max_random is None:
-                max_random = [1.0 for _ in range(shape[-1])]
-            # rng.random only supports float32/float64; draw narrower floats
-            # (e.g. float16) in float32 and cast.
-            gen_dtype = dtype if dtype in (np.float32, np.float64) else np.float32
-            data = np.multiply(
-                rng.random(size=shape, dtype=gen_dtype),
-                np.array(max_random),
-                out=np.empty(shape, dtype=dtype),
-            )
+        return np.zeros(shape, dtype=dtype)
+    if max_random is not None and type(max_random) in {tuple, list}:
+        assert len(max_random) == shape[-1]
+    if issubclass(dtype, numbers.Integral):
+        if max_random is None:
+            max_random = [np.iinfo(dtype).max for _ in range(shape[-1])]
+        data = rng.integers(max_random, size=shape, dtype=dtype)
+    elif issubclass(dtype, numbers.Real):
+        if max_random is None:
+            max_random = [1.0 for _ in range(shape[-1])]
+        # rng.random only supports float32/float64; draw narrower floats
+        # (e.g. float16) in float32 and cast.
+        gen_dtype = dtype if dtype in (np.float32, np.float64) else np.float32
+        data = np.multiply(
+            rng.random(size=shape, dtype=gen_dtype),
+            np.array(max_random),
+            out=np.empty(shape, dtype=dtype),
+        )
     return data
 
 
@@ -202,29 +201,6 @@ def create_tensor(shape, dtype, layout, max_random=None, rng=None, transform_dis
     return to_cvcuda_tensor(h_data, layout)
 
 
-def create_tensor_batch(
-    shape, dtype, layout, count=2, max_random=None, rng=None, transform_dist=None
-):
-    """Create a list of tensors with identical shapes.
-
-    Args:
-        shape (tuple or list): Tensor shape
-        dtype (numpy dtype): Tensor data type (e.g. np.uint8)
-        layout (string): Tensor layout (e.g. NC, HWC, NHWC)
-        count (int): Number of tensors to create (default: 2)
-        max_random (number or tuple or list): Maximum random value
-        rng (numpy random Generator): To fill tensor with random values
-        transform_dist (function): To transform random values
-
-    Returns:
-        list[cvcuda.Tensor]: List of created tensors
-    """
-    return [
-        create_tensor(shape, dtype, layout, max_random, rng, transform_dist)
-        for _ in range(count)
-    ]
-
-
 def to_cvcuda_image(host_data):
     """Convert an image in host data to cvcuda.Image
 
@@ -268,6 +244,20 @@ def create_image(size, img_format, max_random=None, rng=None):
     return cvcuda.as_image(to_cuda_buffer(h_data), img_format)
 
 
+def _create_pattern_pixel(hsv, color_order, img_format, dtype):
+    if color_order == "hsv":
+        pixel = hsv * 255
+    else:
+        rgb = np.array(colorsys.hsv_to_rgb(hsv[0], hsv[1], hsv[2]))
+        if color_order == "rgb":
+            pixel = rgb * 255
+        elif color_order == "bgr":
+            pixel = rgb[::-1] * 255
+    if img_format.channels == 4:
+        pixel = np.concatenate((pixel, np.array([255])))
+    return pixel.astype(dtype)
+
+
 def create_image_pattern(
     size, img_format=cvcuda.Format.RGB8, bands=10, saturation=0.96, value=0.82
 ):
@@ -291,11 +281,11 @@ def create_image_pattern(
     if max_r == 0:
         raise ValueError("Invalid image size")
     if img_format in {cvcuda.Format.RGBA8, cvcuda.Format.RGB8, cvcuda.Format.RGBf32}:
-        format = "rgb"
+        color_order = "rgb"
     elif img_format in {cvcuda.Format.BGRA8, cvcuda.Format.BGR8}:
-        format = "bgr"
+        color_order = "bgr"
     elif img_format in {cvcuda.Format.HSV8}:
-        format = "hsv"
+        color_order = "hsv"
     else:
         raise ValueError("Invalid image format")
     for i in range(shape[0]):
@@ -303,17 +293,7 @@ def create_image_pattern(
             r = math.sqrt((i - ci) ** 2 + (j - cj) ** 2)
             norm_r = round((r / max_r) * bands) / bands
             hsv = np.array([norm_r, saturation, value])
-            if format == "hsv":
-                pixel = hsv * 255
-            else:
-                rgb = np.array(colorsys.hsv_to_rgb(hsv[0], hsv[1], hsv[2]))
-                if format == "rgb":
-                    pixel = rgb * 255
-                elif format == "bgr":
-                    pixel = rgb[::-1] * 255
-            if img_format.channels == 4:
-                pixel = np.concatenate((pixel, np.array([255])))
-            image[i, j, :] = pixel.astype(dtype)
+            image[i, j, :] = _create_pattern_pixel(hsv, color_order, img_format, dtype)
     return image
 
 
@@ -336,7 +316,7 @@ def create_image_batch(
     if size[0] == 0 or size[1] == 0:
         assert rng is not None
     image_batch = cvcuda.ImageBatchVarShape(num_images)
-    for i in range(num_images):
+    for _ in range(num_images):
         w = (
             rng.integers(1, max_size[0] + 1)
             if rng is not None and size[0] == 0

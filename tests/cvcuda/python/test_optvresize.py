@@ -33,7 +33,7 @@ DTYPES = [np.uint8, np.uint16, np.int16, np.float16, np.float32]
 
 
 def _shape(layout, h, w, c=3, n=2):
-    extents = dict(N=n, H=h, W=w, C=c)
+    extents = {"N": n, "H": h, "W": w, "C": c}
     return tuple(extents[axis] for axis in layout)
 
 
@@ -112,6 +112,48 @@ def test_op_tvresize_varshape_api(interp, aa, fmt):
     dst = _batch([(3, 7), (6, 2), (1, 4)], fmt)
     assert cvcuda.tvresize_into(dst, src, interp, aa, stream=stream) is dst
     stream.sync()
+
+
+@pytest.mark.parametrize("interp,aa", FAMILIES)
+@pytest.mark.parametrize("fmt", [cvcuda.Format.U16, cvcuda.Format.F32])
+def test_op_tvresize_varshape_live_extent_changes(interp, aa, fmt):
+    src = cvcuda.ImageBatchVarShape(3)
+    dst = cvcuda.ImageBatchVarShape(3)
+    stream = cvcuda.Stream()
+    for sizes, output_sizes in [
+        ([(23, 31), (23, 31)], [(17, 19), (17, 19)]),
+        ([(29, 37)], [(19, 23)]),
+        ([], []),
+        ([(31, 29), (17, 23), (29, 37)], [(19, 17), (23, 17), (29, 37)]),
+    ]:
+        src.clear()
+        dst.clear()
+        for index, ((height, width), (out_height, out_width)) in enumerate(
+            zip(sizes, output_sizes)
+        ):
+            image = cvcuda.Image((width, height), fmt)
+            pixels = cp.asarray(image.cuda())
+            pixels[...] = (
+                cp.arange(pixels.size, dtype=cp.float32).reshape(pixels.shape)
+                + index * 37
+            ).astype(pixels.dtype)
+            src.pushback(image)
+            dst.pushback(cvcuda.Image((out_width, out_height), fmt))
+        cp.cuda.get_current_stream().synchronize()
+        assert cvcuda.tvresize_into(dst, src, interp, aa, stream=stream) is dst
+        stream.sync()
+        for image, output_image in zip(src, dst):
+            single_src = cvcuda.ImageBatchVarShape(1)
+            single_src.pushback(image)
+            single_dst = cvcuda.ImageBatchVarShape(1)
+            single_output = cvcuda.Image(output_image.size, fmt)
+            single_dst.pushback(single_output)
+            cvcuda.tvresize_into(single_dst, single_src, interp, aa, stream=stream)
+            stream.sync()
+            np.testing.assert_array_equal(
+                cp.asnumpy(cp.asarray(output_image.cuda())),
+                cp.asnumpy(cp.asarray(single_output.cuda())),
+            )
 
 
 @pytest.mark.parametrize(
@@ -241,7 +283,7 @@ def test_op_tvresize_varshape_rejection(fault):
 
 @pytest.mark.parametrize(
     "source_type,destination_type",
-    [(np.uint8, np.float32), (np.float32, np.uint8), (np.uint16, np.int16)],
+    [(np.float32, np.uint8), (np.uint16, np.int16), (np.uint8, np.float16)],
 )
 @pytest.mark.parametrize(
     "interp,aa",
@@ -268,6 +310,40 @@ def test_op_tvresize_dtype_mismatch_preserves_destination(
         cvcuda.tvresize_into(dst, src, interp, aa)
     cvcuda.Stream.current.sync()
     np.testing.assert_array_equal(cp.asnumpy(storage), before)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("layout", ["HWC", "NHWC", "CHW", "NCHW"])
+@pytest.mark.parametrize("interp,aa", FAMILIES)
+@pytest.mark.parametrize("target", [(7, 9), (19, 23), (11, 17), (1, 9)])
+def test_op_tvresize_float_output(dtype, layout, interp, aa, target):
+    values = (
+        (np.arange(np.prod(_shape(layout, 11, 17))) % 251)
+        .reshape(_shape(layout, 11, 17))
+        .astype(dtype)
+    )
+    source = cp.asarray(values)
+    reference_source = source.astype(cp.float32)
+    shape = _shape(layout, *target)
+    # Slice an oversized allocation to exercise a padded destination and its guards.
+    storage = cp.full(_shape(layout, target[0] + 2, target[1] + 2), -12345, cp.float32)
+    slices = tuple(slice(1, -1) if axis in "HW" else slice(None) for axis in layout)
+    output = storage[slices]
+    cp.cuda.get_current_stream().synchronize()
+    dst = cvcuda.as_tensor(output, layout)
+    assert (
+        cvcuda.tvresize_into(dst, cvcuda.as_tensor(source, layout), interp, aa) is dst
+    )
+    expected = cvcuda.tvresize(
+        cvcuda.as_tensor(reference_source, layout), target, interp, None, aa
+    )
+    actual = _host(dst)
+    np.testing.assert_allclose(actual, _host(expected), rtol=1e-6, atol=1e-4)
+    assert actual.shape == shape
+    assert actual.dtype == np.float32
+    guards = cp.asnumpy(storage)
+    guards[slices] = -12345
+    np.testing.assert_array_equal(guards, -12345)
 
 
 @pytest.mark.parametrize(

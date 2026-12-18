@@ -113,6 +113,7 @@ def test_medianblur_f16_uses_normalized_half_input(monkeypatch):
     fake_utils = types.ModuleType("python_bench_utils")
     fake_utils.get_input_kind = lambda value: value
     fake_utils.parse_shape = lambda _shape: (1, 2, 4)
+    fake_utils.get_layout = lambda state: state.get_string("layout")
     fake_utils.get_dtype = lambda _dtype: f16
     fake_utils.get_num_channels = lambda _dtype: 3
     fake_utils.get_dtype_size = lambda _dtype: 6
@@ -139,12 +140,13 @@ def test_medianblur_f16_uses_normalized_half_input(monkeypatch):
             return 0
 
         def add_global_memory_reads(self, _bytes):
-            pass
+            """The CPU-only fixture does not collect benchmark memory counters."""
 
         def add_global_memory_writes(self, _bytes):
-            pass
+            """The CPU-only fixture does not collect benchmark memory counters."""
 
     assert callable(benchmark.medianblur(State()))
+    assert arrays
     assert arrays[0].dtype == np.float16
     assert arrays[0].max() <= 1
 

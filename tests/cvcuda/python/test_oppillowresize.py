@@ -119,32 +119,32 @@ RNG = np.random.default_rng(0)
     ],
 )
 def test_op_pillowresize(input_args, out_shape, interp, fmt):
-    input = cvcuda.Tensor(*input_args)
+    input_data = cvcuda.Tensor(*input_args)
 
-    out = cvcuda.pillowresize(input, out_shape, fmt, interp)
-    assert out.layout == input.layout
+    out = cvcuda.pillowresize(input_data, out_shape, fmt, interp)
+    assert out.layout == input_data.layout
     assert out.shape == out_shape
-    assert out.dtype == input.dtype
+    assert out.dtype == input_data.dtype
 
-    out = cvcuda.Tensor(out_shape, input.dtype, input.layout)
-    tmp = cvcuda.pillowresize_into(out, input, fmt, interp)
+    out = cvcuda.Tensor(out_shape, input_data.dtype, input_data.layout)
+    tmp = cvcuda.pillowresize_into(out, input_data, fmt, interp)
     assert tmp is out
-    assert out.layout == input.layout
+    assert out.layout == input_data.layout
     assert out.shape == out_shape
-    assert out.dtype == input.dtype
+    assert out.dtype == input_data.dtype
 
     stream = cvcuda.Stream()
     tmp = cvcuda.pillowresize_into(
-        src=input,
+        src=input_data,
         dst=out,
         format=fmt,
         interp=interp,
         stream=stream,
     )
     assert tmp is out
-    assert out.layout == input.layout
+    assert out.layout == input_data.layout
     assert out.shape == out_shape
-    assert out.dtype == input.dtype
+    assert out.dtype == input_data.dtype
 
 
 @pytest.mark.parametrize(
@@ -181,7 +181,7 @@ def test_op_pillowresizevarshape(
     interp,
 ):
 
-    input = util.create_image_batch(
+    input_data = util.create_image_batch(
         nimages, format, max_size=max_size, max_random=max_pixel, rng=RNG
     )
 
@@ -193,35 +193,35 @@ def test_op_pillowresizevarshape(
     for image in base_output:
         sizes.append([image.width, image.height])
 
-    out = cvcuda.pillowresize(input, sizes)
-    assert len(out) == len(input)
-    assert out.capacity == input.capacity
-    assert out.uniqueformat == input.uniqueformat
+    out = cvcuda.pillowresize(input_data, sizes)
+    assert len(out) == len(input_data)
+    assert out.capacity == input_data.capacity
+    assert out.uniqueformat == input_data.uniqueformat
     assert out.maxsize == base_output.maxsize
 
     out = cvcuda.pillowresize(
-        input,
+        input_data,
         sizes,
         interp,
     )
-    assert len(out) == len(input)
-    assert out.capacity == input.capacity
-    assert out.uniqueformat == input.uniqueformat
+    assert len(out) == len(input_data)
+    assert out.capacity == input_data.capacity
+    assert out.uniqueformat == input_data.uniqueformat
     assert out.maxsize == base_output.maxsize
 
     stream = cvcuda.Stream()
 
     tmp = cvcuda.pillowresize_into(
-        src=input,
+        src=input_data,
         dst=base_output,
         interp=interp,
         stream=stream,
     )
     assert tmp is base_output
-    assert len(base_output) == len(input)
-    assert base_output.capacity == input.capacity
-    assert base_output.uniqueformat == input.uniqueformat
-    assert base_output.maxsize == base_output.maxsize
+    assert len(base_output) == len(input_data)
+    assert base_output.capacity == input_data.capacity
+    assert base_output.uniqueformat == input_data.uniqueformat
+    assert base_output.maxsize == out.maxsize
 
 
 def test_op_pillowresize_reused_from_cache():
@@ -311,7 +311,7 @@ def test_op_pillowresize_user_stream_with_image_batch(batch_size):
     with stream:
         dst = cvcuda.pillowresize(src, dst_sizes, cvcuda.Interp.BOX)
         assert len(dst) == len(src)
-        assert dst.uniqueformat == dst.uniqueformat
+        assert dst.uniqueformat == src.uniqueformat
         assert dst.maxsize == dst_sizes[0]
 
 

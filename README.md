@@ -15,7 +15,7 @@
 
 # CV-CUDA
 
-![Version](https://img.shields.io/badge/Version-v0.19.0-blue)
+![Version](https://img.shields.io/badge/Version-v0.20.0-blue)
 [![PyPI](https://img.shields.io/badge/PyPI-available-blue?logo=pypi&logoColor=white)](https://pypi.org/search/?q=cvcuda)
 [![License](https://img.shields.io/badge/License-Apache_2.0-yellogreen.svg)](https://opensource.org/licenses/Apache-2.0)
 
@@ -75,17 +75,18 @@ See [Installation](https://cvcuda.github.io/CV-CUDA/installation.html) for compl
 
 |CV-CUDA Build|Platform|CUDA Version|CUDA Compute Capability|Hardware Architectures|Nvidia Driver|Python Versions|Supported Compilers (build from source and API compatiblity)|API compatibility with prebuilt binaries|OS/Linux distributions tested with prebuilt packages|
 |-|-|-|-|-|-|-|-|-|-|
-|x86_64_cu12|x86_64|≥12.2|≥SM7.5|Turing, Ampere, Ada Lovelace, Hopper, Blackwell|≥r525**|3.10 - 3.14, 3.14t|gcc≥10*|gcc≥10 <br> clang≥11|ManyLinux2014-compliant, Ubuntu≥22.04<br>WSL2/Ubuntu≥22.04|
-|x86_64_cu13|x86_64|≥13.0|≥SM7.5|Turing, Ampere, Ada Lovelace, Hopper, Blackwell|≥r580**|3.10 - 3.14, 3.14t|gcc≥10*|gcc≥10 <br> clang≥11|ManyLinux2014-compliant, Ubuntu≥22.04<br>WSL2/Ubuntu≥22.04|
-|aarch64_cu12|aarch64 SBSA***|≥12.2|≥SM7.5|ARM SBSA (incl. Grace): Turing, Ampere, Ada Lovelace, Hopper, Blackwell|≥r525**|3.10 - 3.14, 3.14t|gcc≥10*|gcc≥10 <br> clang≥11|ManyLinux2014-compliant, Ubuntu≥22.04|
-|aarch64_cu12|aarch64 Jetson***|12.2|≥SM7.5|Jetson AGX Orin, IGX Orin + Ampere RTX6000, IGX Orin + ADA RTX6000|JetPack 6.0 DP, r535 (IGX OS v0.6)|3.10|gcc≥10*|gcc≥10 <br> clang≥11|Jetson Linux 36.2<br> IGX OS v0.6|
-|aarch64_cu13|aarch64 SBSA and Jetson Thor***|≥13.0|≥SM7.5|ARM SBSA (incl. Grace): Turing, Ampere, Ada Lovelace, Hopper, Blackwell, Jetson Thor|≥r580**|3.10 - 3.14, 3.14t|gcc≥10*|gcc≥10 <br> clang≥11|ManyLinux2014-compliant, Ubuntu≥22.04|
+|x86_64_cu12|x86_64|≥12.2|≥SM7.5|Turing, Ampere, Ada Lovelace, Hopper, Blackwell|≥r525**|3.10 - 3.14, 3.14t|clang¹ (default) / gcc≥10*|gcc≥10 <br> clang≥11|ManyLinux2014-compliant, Ubuntu≥22.04<br>WSL2/Ubuntu≥22.04|
+|x86_64_cu13|x86_64|≥13.0|≥SM7.5|Turing, Ampere, Ada Lovelace, Hopper, Blackwell|≥r580**|3.10 - 3.14, 3.14t|clang¹ (default) / gcc≥10*|gcc≥10 <br> clang≥11|ManyLinux2014-compliant, Ubuntu≥22.04<br>WSL2/Ubuntu≥22.04|
+|aarch64_cu12|aarch64 SBSA***|≥12.2|≥SM7.5|ARM SBSA (incl. Grace): Turing, Ampere, Ada Lovelace, Hopper, Blackwell|≥r525**|3.10 - 3.14, 3.14t|clang¹ (default) / gcc≥10*|gcc≥10 <br> clang≥11|ManyLinux2014-compliant, Ubuntu≥22.04|
+|aarch64_cu12|aarch64 Jetson***|12.2|≥SM7.5|Jetson AGX Orin, IGX Orin + Ampere RTX6000, IGX Orin + ADA RTX6000|JetPack 6.0 DP, r535 (IGX OS v0.6)|3.10|clang¹ (default) / gcc≥10*|gcc≥10 <br> clang≥11|Jetson Linux 36.2<br> IGX OS v0.6|
+|aarch64_cu13|aarch64 SBSA and Jetson Thor***|≥13.0|≥SM7.5|ARM SBSA (incl. Grace): Turing, Ampere, Ada Lovelace, Hopper, Blackwell, Jetson Thor|≥r580**|3.10 - 3.14, 3.14t|clang¹ (default) / gcc≥10*|gcc≥10 <br> clang≥11|ManyLinux2014-compliant, Ubuntu≥22.04|
 
 
 
 \* test module with partial coverage, need gcc≥11 for full coverage (see Known Limitations) <br>
 \** CUDA 12 x86_64 and aarch64 SBSA packages require driver ≥r525. [Samples][CV-CUDA Samples] require driver ≥r535, Jetson Orin packages follow JetPack 6/r535, and CUDA 13 requires ≥r580. <br>
 \*** starting with v0.14, aarch64 packages (deb, tar.xz or wheels) distributed on Github (release "assets") or Pypi are SBSA-compatible unless noted otherwise. Jetson 6 builds (deb, tar.xz, whl) can be found in explicitly named "Jetson" archives in Github release assets. Packages marked 'aarch64_cu13' are built with the unified CUDA toolkit, compatible with both server-class and embedded platforms (Jetson Thor). <br>
+¹ Building from source defaults the host compiler to the unversioned `clang`/`clang++` pair on PATH (the Docker images ship them) and fails if either is missing; there is no silent GCC fallback. NVCC enforces host-compiler/CUDA compatibility itself. Set `CC`/`CXX` (or `-DCMAKE_C_COMPILER`/`-DCMAKE_CXX_COMPILER`, or a toolchain file) to override, and `CUDAHOSTCXX`/`-DCMAKE_CUDA_HOST_COMPILER` for the compiler NVCC uses for host code. <br>
 
 ### Known limitations
 

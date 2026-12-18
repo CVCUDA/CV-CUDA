@@ -173,7 +173,7 @@ DEF_START_RX = re.compile(r"^(?:\.\w+\s+)*\.(entry|func)\b")
 DATA_START_RX = re.compile(r"^(?:\.\w+\s+)*\.(global|const|shared)\b")
 ENTRY_NAME_RX = re.compile(r"\.entry\s+([\w$]+)")
 FUNC_NAME_RX = re.compile(r"\.func\s*(?:\([^)]*\)\s*)?([\w$]+)")
-DATA_NAME_RX = re.compile(r"([A-Za-z_$][\w$]*)\s*(?:\[[^\]]*\])?\s*(?:=|;)")
+DATA_NAME_RX = re.compile("([A-Za-z_$][\\w$]*)\\s*(?:\\[[^\\]]*\\])?\\s*[=;]")
 # nvcc stamps every anonymous-namespace symbol with a per-*compilation* discriminator, so the
 # mangled name of an unchanged kernel differs between two runs of the same command. Blanking it
 # keeps the report reproducible and lets the exact-name matcher work without `c++filt`; the
@@ -264,6 +264,52 @@ def _split_definition(raw, name):
     return params, body, loose, tuple(rank[i] for i in first_use)
 
 
+def _append_ptx_definition(lines, start, units):
+    line_index, line_count, saw_body = start, len(lines), False
+    while line_index < line_count:
+        if lines[line_index] == "{":
+            saw_body = True
+        if saw_body and lines[line_index] == "}":
+            break
+        if not saw_body and lines[line_index].rstrip().endswith(";"):
+            break  # forward declaration
+        line_index += 1
+    end = min(line_index + 1, line_count)
+    raw = "\n".join(lines[start:end])
+    kind = "entry" if ".entry" in lines[start] else "func"
+    rx = ENTRY_NAME_RX if kind == "entry" else FUNC_NAME_RX
+    found = rx.search(raw)
+    if found and saw_body:
+        params, strict, loose, use_order = _split_definition(raw, found.group(1))
+        units.append(
+            Unit(
+                kind,
+                canonical_symbol(found.group(1)),
+                params,
+                strict,
+                loose,
+                len(loose.splitlines()),
+                use_order,
+            )
+        )
+    return line_index
+
+
+def _append_ptx_data(lines, start, units):
+    line_index, line_count = start, len(lines)
+    while line_index < line_count and not lines[line_index].rstrip().endswith(";"):
+        line_index += 1
+    end = min(line_index + 1, line_count)
+    raw = "\n".join(lines[start:end])
+    found = DATA_NAME_RX.search(lines[start][:400])
+    if found:
+        norm = _strip_noise(raw)
+        units.append(
+            Unit("data", found.group(1), [], norm, norm, len(norm.splitlines()))
+        )
+    return line_index
+
+
 def parse_ptx(text):
     """Split a PTX module into its header directives, definitions, and module-scope data."""
     header, units = {}, []
@@ -277,47 +323,11 @@ def parse_ptx(text):
             i += 1
             continue
         if DEF_START_RX.match(line):
-            start, saw_body = i, False
-            while i < n:
-                if lines[i] == "{":
-                    saw_body = True
-                if saw_body and lines[i] == "}":
-                    break
-                if not saw_body and lines[i].rstrip().endswith(";"):
-                    break  # forward declaration
-                i += 1
-            end = min(i + 1, n)
-            raw = "\n".join(lines[start:end])
-            kind = "entry" if ".entry" in lines[start] else "func"
-            rx = ENTRY_NAME_RX if kind == "entry" else FUNC_NAME_RX
-            found = rx.search(raw)
-            if found and saw_body:
-                params, strict, loose, use_order = _split_definition(
-                    raw, found.group(1)
-                )
-                units.append(
-                    Unit(
-                        kind,
-                        canonical_symbol(found.group(1)),
-                        params,
-                        strict,
-                        loose,
-                        len(loose.splitlines()),
-                        use_order,
-                    )
-                )
+            i = _append_ptx_definition(lines, i, units)
             i += 1
             continue
         if DATA_START_RX.match(line):
-            start = i
-            while i < n and not lines[i].rstrip().endswith(";"):
-                i += 1
-            end = min(i + 1, n)
-            raw = "\n".join(lines[start:end])
-            found = DATA_NAME_RX.search(lines[start][:400])
-            if found:
-                norm = _strip_noise(raw)
-                units.append(Unit("data", found.group(1), [], norm, norm, len(raw)))
+            i = _append_ptx_data(lines, i, units)
             i += 1
             continue
         i += 1
@@ -325,6 +335,22 @@ def parse_ptx(text):
 
 
 SASS_FUNC_RX = re.compile(r"^\s*Function\s*:\s*(\S+)")
+
+
+def _append_sass_unit(units, name, insns, encs):
+    if name is None:
+        return
+    loose = "\n".join(insns)
+    units.append(
+        Unit(
+            "entry",
+            canonical_symbol(name),
+            [],
+            loose + "\n;;\n" + "\n".join(encs),
+            loose,
+            len(insns),
+        )
+    )
 
 
 def parse_sass(text):
@@ -338,25 +364,10 @@ def parse_sass(text):
     header, units = {}, []
     name, insns, encs = None, [], []
 
-    def flush():
-        if name is None:
-            return
-        loose = "\n".join(insns)
-        units.append(
-            Unit(
-                "entry",
-                canonical_symbol(name),
-                [],
-                loose + "\n;;\n" + "\n".join(encs),
-                loose,
-                len(insns),
-            )
-        )
-
     for line in text.splitlines():
         found = SASS_FUNC_RX.match(line)
         if found:
-            flush()
+            _append_sass_unit(units, name, insns, encs)
             name, insns, encs = found.group(1), [], []
             continue
         stripped = line.strip()
@@ -373,7 +384,7 @@ def parse_sass(text):
         insns.append(" ".join((text_part if sep else body).split()))
         if sep:
             encs.append(encoding.strip())
-    flush()
+    _append_sass_unit(units, name, insns, encs)
     return header, units
 
 
@@ -803,6 +814,13 @@ def redirect(argv, tops, scratch: Path):
     return out
 
 
+def _is_source_argument(argument, source_path):
+    try:
+        return str(Path(argument).resolve()) == source_path
+    except OSError:
+        return False
+
+
 def compile_flags(entry, tu: Path, build_dir: Path):
     """The nvcc argv for one TU, minus everything that conflicts with `-ptx`.
 
@@ -833,11 +851,8 @@ def compile_flags(entry, tu: Path, build_dir: Path):
             out += [arg, raw[i + 1]]
             skip = True
             continue
-        try:
-            if str(Path(arg).resolve()) == tu_resolved:
-                continue  # the source positional is re-added against the scratch tree
-        except OSError:
-            pass
+        if _is_source_argument(arg, tu_resolved):
+            continue  # the source positional is re-added against the scratch tree
         out.append(arg)
     return out, str(tu), "compile_commands.json (%s)" % tu_cost.rel(build_dir)
 
@@ -922,6 +937,42 @@ def _md_cell(text):
     return str(text).replace("|", r"\|").replace("\n", "<br>")
 
 
+def _append_device_result(lines, result):
+    lines.append("## `%s` @ %s" % (result["tu"], result["arch"]))
+    if result.get("error"):
+        lines += ["", "```", result["error"], "```", ""]
+        return
+    counts = result["counts"]
+    lines += [
+        "",
+        "| device symbol | class | detail |",
+        "|---|---|---|",
+    ]
+    for unit in result["units"]:
+        if unit["class"] == IDENTICAL and counts.get(IDENTICAL, 0) > 6:
+            continue  # the interesting rows are the ones that are not identical
+        lines.append(
+            "| `%s` | %s | %s |"
+            % (
+                _md_cell(_short(unit["name"])),
+                unit["class"],
+                _md_cell(_short(unit["detail"], 110)),
+            )
+        )
+    if counts.get(IDENTICAL, 0) > 6:
+        lines.append(
+            "| _(%d identical symbols omitted)_ | identical | |" % counts[IDENTICAL]
+        )
+    lines += [
+        "",
+        ", ".join(
+            "%s %d" % (classification, tally)
+            for classification, tally in sorted(counts.items())
+        ),
+        "",
+    ]
+
+
 def render_md(payload):
     lines = [
         "# device-code-proof: %s" % (payload["operator"] or "files"),
@@ -943,36 +994,7 @@ def render_md(payload):
         )
     lines.append("")
     for result in payload["results"]:
-        lines.append("## `%s` @ %s" % (result["tu"], result["arch"]))
-        if result.get("error"):
-            lines += ["", "```", result["error"], "```", ""]
-            continue
-        counts = result["counts"]
-        lines += [
-            "",
-            "| device symbol | class | detail |",
-            "|---|---|---|",
-        ]
-        for unit in result["units"]:
-            if unit["class"] == IDENTICAL and counts.get(IDENTICAL, 0) > 6:
-                continue  # the interesting rows are the ones that are not identical
-            lines.append(
-                "| `%s` | %s | %s |"
-                % (
-                    _md_cell(_short(unit["name"])),
-                    unit["class"],
-                    _md_cell(_short(unit["detail"], 110)),
-                )
-            )
-        if counts.get(IDENTICAL, 0) > 6:
-            lines.append(
-                "| _(%d identical symbols omitted)_ | identical | |" % counts[IDENTICAL]
-            )
-        lines += [
-            "",
-            ", ".join("%s %d" % (k, v) for k, v in sorted(counts.items())),
-            "",
-        ]
+        _append_device_result(lines, result)
     lines += ["## verdict", "", "**%s**" % payload["verdict"], ""]
     if payload["verdict"] == NEEDS_JUDGEMENT:
         lines += [

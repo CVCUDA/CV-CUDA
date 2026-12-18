@@ -40,7 +40,7 @@ public:
 };
 
 Tensor &CLAHEInto(Tensor &output, Tensor &input, float clipLimit, const std::tuple<int32_t, int32_t> &tileGridSize,
-                  std::optional<Stream *> pstream)
+                  bool lumaOnly, std::optional<Stream *> pstream)
 {
     Stream &stream = native::GetStream(pstream);
 
@@ -56,21 +56,22 @@ Tensor &CLAHEInto(Tensor &output, Tensor &input, float clipLimit, const std::tup
     guard.add(LockMode::LOCK_MODE_WRITE, {output});
     guard.add(LockMode::LOCK_MODE_READWRITE, {*op});
 
-    guard.run([&op, &stream, &input, &output, &clipLimit]()
-              { op->submit(stream.handle(), input.impl(), output.impl(), clipLimit); });
+    guard.run([&op, &stream, &input, &output, &clipLimit, &lumaOnly]()
+              { op->submit(stream.handle(), input.impl(), output.impl(), clipLimit, lumaOnly); });
     return output;
 }
 
 std::shared_ptr<Tensor> CLAHE(Tensor &input, float clipLimit, const std::tuple<int32_t, int32_t> &tileGridSize,
-                              std::optional<Stream *> pstream)
+                              bool lumaOnly, std::optional<Stream *> pstream)
 {
     auto output = native::CreateTensor(input.impl().shape(), input.dtype());
-    CLAHEInto(*output, input, clipLimit, tileGridSize, pstream);
+    CLAHEInto(*output, input, clipLimit, tileGridSize, lumaOnly, pstream);
     return output;
 }
 
 ImageBatchVarShape &CLAHEVarShapeInto(ImageBatchVarShape &output, ImageBatchVarShape &input, float clipLimit,
-                                      const std::tuple<int32_t, int32_t> &tileGridSize, std::optional<Stream *> pstream)
+                                      const std::tuple<int32_t, int32_t> &tileGridSize, bool lumaOnly,
+                                      std::optional<Stream *> pstream)
 {
     Stream &stream = native::GetStream(pstream);
 
@@ -83,14 +84,14 @@ ImageBatchVarShape &CLAHEVarShapeInto(ImageBatchVarShape &output, ImageBatchVarS
     guard.add(LockMode::LOCK_MODE_WRITE, {output});
     guard.add(LockMode::LOCK_MODE_READWRITE, {*op});
 
-    guard.run([&op, &stream, &input, &output, &clipLimit]()
-              { op->submit(stream.handle(), input.impl(), output.impl(), clipLimit); });
+    guard.run([&op, &stream, &input, &output, &clipLimit, &lumaOnly]()
+              { op->submit(stream.handle(), input.impl(), output.impl(), clipLimit, lumaOnly); });
     return output;
 }
 
 std::shared_ptr<ImageBatchVarShape> CLAHEVarShape(ImageBatchVarShape &input, float clipLimit,
-                                                  const std::tuple<int32_t, int32_t> &tileGridSize,
-                                                  std::optional<Stream *>             pstream)
+                                                  const std::tuple<int32_t, int32_t> &tileGridSize, bool lumaOnly,
+                                                  std::optional<Stream *> pstream)
 {
     auto format = GetUniqueFormat(input);
     if (!format)
@@ -100,7 +101,7 @@ std::shared_ptr<ImageBatchVarShape> CLAHEVarShape(ImageBatchVarShape &input, flo
 
     auto output = CreateSameShapeImageBatch(input, *format, input.numImages());
 
-    CLAHEVarShapeInto(*output, input, clipLimit, tileGridSize, pstream);
+    CLAHEVarShapeInto(*output, input, clipLimit, tileGridSize, lumaOnly, pstream);
     return output;
 }
 
@@ -111,14 +112,18 @@ void ExportOpCLAHE(py::module_ &m)
     using namespace nanobind::literals;
 
     m.def("clahe", NvtxTrace("cvcuda.clahe", &CLAHE), "src"_a, "clip_limit"_a = 40.0,
-          "tile_grid_size"_a = std::tuple<int32_t, int32_t>{8, 8}, py::kw_only(), "stream"_a = nullptr, R"pbdoc(
+          "tile_grid_size"_a = std::tuple<int32_t, int32_t>{8, 8}, py::kw_only(), "luma_only"_a = true,
+          "stream"_a = nullptr, R"pbdoc(
         Executes the Contrast Limited Adaptive Histogram Equalization (CLAHE) operation on the given cuda stream.
 
 
         Args:
-            src (cvcuda.Tensor): Input tensor containing one or more images.
-            clip_limit (float, optional): The clip limit for the CLAHE operation (default: 40.0).
+            src (cvcuda.Tensor): U8 grayscale or RGB images in HWC, NHWC, CHW, or NCHW layout.
+            clip_limit (float, optional): Finite positive clip limit (default: 40.0).
             tile_grid_size (Tuple[int, int], optional): The tile grid size for the CLAHE operation (default: (8, 8)).
+            luma_only (bool, optional): True enhances quantized CIE Lab lightness and preserves chroma;
+                False equalizes RGB channels independently. Input color order is sRGB RGB.
+                Grayscale is unchanged by this option. Histograms always have 256 bins.
             stream (cvcuda.Stream, optional): CUDA Stream on which to perform the operation.
 
         Returns:
@@ -127,16 +132,19 @@ void ExportOpCLAHE(py::module_ &m)
     )pbdoc");
 
     m.def("clahe_into", NvtxTrace("cvcuda.clahe_into", &CLAHEInto), "dst"_a, "src"_a, "clip_limit"_a = 40.0,
-          "tile_grid_size"_a = std::tuple<int32_t, int32_t>{8, 8}, py::kw_only(), "stream"_a = nullptr,
-          py::return_value_policy::reference, R"pbdoc(
+          "tile_grid_size"_a = std::tuple<int32_t, int32_t>{8, 8}, py::kw_only(), "luma_only"_a = true,
+          "stream"_a = nullptr, py::return_value_policy::reference, R"pbdoc(
         Executes the Contrast Limited Adaptive Histogram Equalization (CLAHE) operation on the given cuda stream.
 
 
         Args:
             dst (cvcuda.Tensor): Output tensor containing the result of the operation.
-            src (cvcuda.Tensor): Input tensor containing one or more images.
-            clip_limit (float, optional): The clip limit for the CLAHE operation (default: 40.0).
+            src (cvcuda.Tensor): U8 grayscale or RGB images in HWC, NHWC, CHW, or NCHW layout.
+            clip_limit (float, optional): Finite positive clip limit (default: 40.0).
             tile_grid_size (Tuple[int, int], optional): The tile grid size for the CLAHE operation (default: (8, 8)).
+            luma_only (bool, optional): True enhances quantized CIE Lab lightness and preserves chroma;
+                False equalizes RGB channels independently. Input color order is sRGB RGB.
+                Grayscale is unchanged by this option. Histograms always have 256 bins.
             stream (cvcuda.Stream, optional): CUDA Stream on which to perform the operation.
 
         Returns:
@@ -145,14 +153,19 @@ void ExportOpCLAHE(py::module_ &m)
     )pbdoc");
 
     m.def("clahe", NvtxTrace("cvcuda.clahe", &CLAHEVarShape), "src"_a, "clip_limit"_a = 40.0,
-          "tile_grid_size"_a = std::tuple<int32_t, int32_t>{8, 8}, py::kw_only(), "stream"_a = nullptr, R"pbdoc(
+          "tile_grid_size"_a = std::tuple<int32_t, int32_t>{8, 8}, py::kw_only(), "luma_only"_a = true,
+          "stream"_a = nullptr, R"pbdoc(
         Executes the Contrast Limited Adaptive Histogram Equalization (CLAHE) operation on the given cuda stream.
 
 
         Args:
-            src (cvcuda.ImageBatchVarShape): Input image batch containing one or more images.
-            clip_limit (float, optional): The clip limit for the CLAHE operation (default: 40.0).
+            src (cvcuda.ImageBatchVarShape): Grayscale U8, RGB8, or planar RGB8p images with uniform
+                channel count and plane count; image sizes may differ.
+            clip_limit (float, optional): Finite positive clip limit (default: 40.0).
             tile_grid_size (Tuple[int, int], optional): The tile grid size for the CLAHE operation (default: (8, 8)).
+            luma_only (bool, optional): True enhances quantized CIE Lab lightness and preserves chroma;
+                False equalizes RGB channels independently. Input color order is sRGB RGB.
+                Grayscale is unchanged by this option. Histograms always have 256 bins.
             stream (cvcuda.Stream, optional): CUDA Stream on which to perform the operation.
 
         Returns:
@@ -161,16 +174,20 @@ void ExportOpCLAHE(py::module_ &m)
     )pbdoc");
 
     m.def("clahe_into", NvtxTrace("cvcuda.clahe_into", &CLAHEVarShapeInto), "dst"_a, "src"_a, "clip_limit"_a = 40.0,
-          "tile_grid_size"_a = std::tuple<int32_t, int32_t>{8, 8}, py::kw_only(), "stream"_a = nullptr,
-          py::return_value_policy::reference, R"pbdoc(
+          "tile_grid_size"_a = std::tuple<int32_t, int32_t>{8, 8}, py::kw_only(), "luma_only"_a = true,
+          "stream"_a = nullptr, py::return_value_policy::reference, R"pbdoc(
         Executes the Contrast Limited Adaptive Histogram Equalization (CLAHE) operation on the given cuda stream.
 
 
         Args:
             dst (cvcuda.ImageBatchVarShape): Output image batch containing the result of the operation.
-            src (cvcuda.ImageBatchVarShape): Input image batch containing one or more images.
-            clip_limit (float, optional): The clip limit for the CLAHE operation (default: 40.0).
+            src (cvcuda.ImageBatchVarShape): Grayscale U8, RGB8, or planar RGB8p images with uniform
+                channel count and plane count; image sizes may differ.
+            clip_limit (float, optional): Finite positive clip limit (default: 40.0).
             tile_grid_size (Tuple[int, int], optional): The tile grid size for the CLAHE operation (default: (8, 8)).
+            luma_only (bool, optional): True enhances quantized CIE Lab lightness and preserves chroma;
+                False equalizes RGB channels independently. Input color order is sRGB RGB.
+                Grayscale is unchanged by this option. Histograms always have 256 bins.
             stream (cvcuda.Stream, optional): CUDA Stream on which to perform the operation.
 
         Returns:

@@ -321,15 +321,15 @@ def test_op_resize_crop_convert_reformat(
     is_positive_test,
 ):
 
-    inputTensor = cvcuda_util.create_tensor(
+    input_tensor = cvcuda_util.create_tensor(
         *tensor_params, rng=np.random.default_rng(0)
     )
-    out_layout = out_layout if out_layout else str(inputTensor.layout)
-    out_dtype = out_dtype if out_dtype else inputTensor.dtype
+    out_layout = out_layout if out_layout else str(input_tensor.layout)
+    out_dtype = out_dtype if out_dtype else input_tensor.dtype
 
     try:
         out1 = cvcuda.resize_crop_convert_reformat(
-            inputTensor,
+            input_tensor,
             resize_dim,
             resize_interpolation,
             cvcuda.RectI(*crop_rect_params),
@@ -356,7 +356,7 @@ def test_op_resize_crop_convert_reformat(
     try:
         tmp = cvcuda.resize_crop_convert_reformat_into(
             out2,
-            inputTensor,
+            input_tensor,
             resize_dim,
             resize_interpolation,
             crop_rect_params[:2],
@@ -511,11 +511,11 @@ def test_op_resize_crop_convert_reformat_varshape(
     is_positive_test,
 ):
 
-    inputVarShape = cvcuda.ImageBatchVarShape(num_images)
+    input_var_shape = cvcuda.ImageBatchVarShape(num_images)
     out_layout = out_layout if out_layout else "NHWC"
     out_dtype = out_dtype if out_dtype else cvcuda.Type.U8
 
-    inputVarShape.pushback(
+    input_var_shape.pushback(
         [
             cvcuda.Image(
                 (
@@ -530,7 +530,7 @@ def test_op_resize_crop_convert_reformat_varshape(
 
     try:
         out1 = cvcuda.resize_crop_convert_reformat(
-            inputVarShape,
+            input_var_shape,
             resize_dim=resize_dim,
             interp=resize_interpolation,
             crop_rect=cvcuda.RectI(*crop_rect_params),
@@ -557,7 +557,7 @@ def test_op_resize_crop_convert_reformat_varshape(
     try:
         tmp = cvcuda.resize_crop_convert_reformat_into(
             out2,
-            inputVarShape,
+            input_var_shape,
             resize_dim,
             resize_interpolation,
             crop_rect_params[:2],

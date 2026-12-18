@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -32,7 +32,8 @@ def main():
 
     # 1. PyCUDA -> CV-CUDA
     # docs_tag: begin_pycuda_to_cvcuda
-    numpy_array = np.random.randn(10, 10).astype(np.float32)
+    rng = np.random.default_rng(0)
+    numpy_array = rng.standard_normal((10, 10)).astype(np.float32)
     pycuda_array = gpuarray.to_gpu(numpy_array)
     cvcuda_tensor = cvcuda.as_tensor(pycuda_array)
     # docs_tag: end_pycuda_to_cvcuda

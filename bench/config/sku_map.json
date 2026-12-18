@@ -40,6 +40,15 @@
             "routing": "explicit",
             "cuda_major": 12,
             "stem": "Jetson_Orin_R36_2_MAXN_CUDA12",
+            "measured_platform": {
+                "soc_family": "tegra234",
+                "machine": "NVIDIA Jetson AGX Orin Developer Kit",
+                "l4t_release": "36.2.0",
+                "power_mode": "MAXN",
+                "gpu_min_clock_hz": 1300500000,
+                "gpu_max_clock_hz": 1300500000,
+                "gpu_current_clock_hz": 1300500000
+            },
             "display_name": "Jetson Orin (CUDA 12, C++, Python)",
             "baseline": {
                 "languages": ["cpp", "python"],

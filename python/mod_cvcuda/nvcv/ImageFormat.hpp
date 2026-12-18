@@ -32,4 +32,13 @@ void ExportImageFormat(py::module_ &m);
 
 } // namespace nvcvpy::priv
 
+namespace nanobind::detail {
+
+template<>
+struct type_caster<nvcv::AlphaType> : enum_compat_type_caster<nvcv::AlphaType>
+{
+};
+
+} // namespace nanobind::detail
+
 #endif // NVCV_PYTHON_PRIV_IMAGEFORMAT_HPP

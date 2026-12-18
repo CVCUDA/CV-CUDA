@@ -1882,7 +1882,7 @@ TEST(ValueListTests, conversion_different_types_single)
         int value;
     };
 
-    test::ValueList<Foo> list{test::ValueList<int>{{5}}};
+    test::ValueList<Foo> list{test::ValueList<int>{5}};
 
     EXPECT_EQ(5, list.begin()->value);
 }
@@ -1904,7 +1904,7 @@ TEST(ValueListTests, default_ctor_conversion_different_types_single)
         int value;
     };
 
-    test::ValueList<Foo> list{test::ValueList<int>{{5}}};
+    test::ValueList<Foo> list{test::ValueList<int>{5}};
 
     EXPECT_EQ(5, list.begin()->value);
 }
@@ -1921,7 +1921,7 @@ TEST(ValueListTests, explicit_conversion_different_types_single)
         int value;
     };
 
-    test::ValueList<Foo> list{test::ValueList<int>{{5}}};
+    test::ValueList<Foo> list{test::ValueList<int>{5}};
 
     EXPECT_EQ(5, list.begin()->value);
 }
@@ -1943,7 +1943,7 @@ TEST(ValueListTests, default_ctor_explicit_conversion_different_types_single)
         int value;
     };
 
-    test::ValueList<Foo> list{test::ValueList<int>{{5}}};
+    test::ValueList<Foo> list{test::ValueList<int>{5}};
 
     EXPECT_EQ(5, list.begin()->value);
 }

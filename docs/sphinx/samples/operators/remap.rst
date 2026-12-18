@@ -77,7 +77,7 @@ Building the Displacement Map
 .. literalinclude:: ../../../../samples/operators/remap.py
    :language: python
    :start-after: docs_tag: begin_remap_setup
-   :end-before: docs_tag: end_remap_setup
+   :end-before: End of the remap setup sample.
    :dedent:
 
 Applying the Remap Operator
@@ -85,8 +85,8 @@ Applying the Remap Operator
 
 .. literalinclude:: ../../../../samples/operators/remap.py
    :language: python
-   :start-after: docs_tag: begin_remap
-   :end-before: docs_tag: end_remap
+   :start-after: Begin the remap operator call sample.
+   :end-before: End of the remap sample.
    :dedent:
 
 Key points:

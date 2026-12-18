@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -21,7 +21,7 @@
 # Docker buildx sets TARGETARCH automatically for multi-arch builds (amd64, arm64)
 # Manylinux images use x86_64 and aarch64 naming
 ARG TARGETARCH
-ARG MANYLINUX_IMAGE_TAG=latest
+ARG MANYLINUX_IMAGE_TAG=2026.09.14-1
 ARG BUILDER_EXTRA_DEPS=scratch
 
 FROM ${BUILDER_EXTRA_DEPS:-scratch} AS extra_deps
@@ -35,11 +35,90 @@ ARG TARGETARCH
 FROM base_${TARGETARCH:-amd64}
 
 # Install yum Dependencies
-RUN yum install -y epel-release && \
+RUN sed -i -e 's|^mirrorlist=https://mirrors.almalinux.org/|#mirrorlist=https://mirrors.almalinux.org/|' \
+           -e 's|^# baseurl=https://repo.almalinux.org/|baseurl=https://repo.almalinux.org/|' \
+           /etc/yum.repos.d/almalinux*.repo && \
+    sed -i -e 's|^metalink=https://mirrors.fedoraproject.org/|#metalink=https://mirrors.fedoraproject.org/|' \
+           -e 's|^#baseurl=https://download.example/pub/epel/8/Everything/|baseurl=https://dl.fedoraproject.org/pub/epel/8/Everything/|' \
+           /etc/yum.repos.d/epel.repo && \
+    yum install -y epel-release && \
     yum repolist && \
     yum install -y wget nasm doxygen graphviz gettext xz openssl autogen zip \
                    gcc-toolset-10 gcc-toolset-10-libasan-devel gcc-toolset-10-liblsan-devel \
                    gcc-toolset-10-libtsan-devel gcc-toolset-10-libubsan-devel dpkg
+
+# Install a pinned Clang host compiler (manylinux_2_28 / AlmaLinux 8).
+# Official LLVM 14.0.0 prebuilt binaries are used because:
+#  - clang 14 is a commonly-supported version, compatible with every CUDA toolkit in
+#    the matrix (CUDA 12.2 supports host Clang up to 15; 12.5 up to 17; 13.0.1 up to 20;
+#    13.3 up to 22), so one shared gcc10 base serves all four builders incl. the cu12.2
+#    Jetson/cloud bundle. It matches the Ubuntu 22.04 devel image's clang-14.
+#  - The AlmaLinux 8 AppStream llvm-toolset module only ships clang 17 (no versioned
+#    streams), which exceeds the CUDA 12.2 ceiling; it is NOT used for the shared base.
+#  - These binaries are built on Ubuntu 18.04 (glibc 2.27) and run on AlmaLinux 8
+#    (glibc 2.28); LLVM 17+ prebuilts target glibc 2.35 and do not (verified readelf -V).
+# GCC toolchain selection: this image also ships the AlmaLinux 8 system GCC 8 and (via
+# the manylinux base) gcc-toolset-14, so clang's auto-detection of the host GCC is
+# fragile across image layouts. Every plain clang/clang++/clang-14/clang++-14 on PATH is
+# therefore a small wrapper that pins --gcc-toolchain=/opt/rh/gcc-toolset-10/root/usr, so
+# clang deterministically uses gcc-toolset-10's headers, crt and libstdc++ (the GCC 10
+# compatibility this manylinux builder retains) regardless of PATH ordering. build.sh / CMake
+# / `nvcc -ccbin=clang++-14` all invoke the plain names, so the wrappers are the path real
+# builds take (the smoke below uses the same plain invocation to prove it).
+# ncurses-compat-libs provides libtinfo.so.5 required by the LLVM binary.
+# The LLVM 14 tarball ships clang, clang++ and clang-14 but omits clang++-14; the
+# clang++-14 wrapper invokes clang-14 with --driver-mode=g++ so it links the C++ runtime,
+# while clang/clang-14 keep C driver mode and clang++ uses the tarball's clang++ binary.
+ARG CLANG_VERSION=14.0.0
+ARG CLANG_SHA256_X86_64=61582215dafafb7b576ea30cc136be92c877ba1f1c31ddbbd372d6d65622fef5
+ARG CLANG_SHA256_AARCH64=1792badcd44066c79148ffeb1746058422cc9d838462be07e3cb19a4b724a1ee
+RUN ARCH=$(uname -m) \
+    && case "$ARCH" in \
+         x86_64)  CLANG_SHA256="$CLANG_SHA256_X86_64";  CLANG_ASSET="clang+llvm-${CLANG_VERSION}-x86_64-linux-gnu-ubuntu-18.04" ;; \
+         aarch64) CLANG_SHA256="$CLANG_SHA256_AARCH64"; CLANG_ASSET="clang+llvm-${CLANG_VERSION}-aarch64-linux-gnu" ;; \
+         *) echo "Unsupported architecture for Clang: $ARCH" >&2 && exit 1 ;; \
+       esac \
+    && curl --fail --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
+        "https://github.com/llvm/llvm-project/releases/download/llvmorg-${CLANG_VERSION}/${CLANG_ASSET}.tar.xz" \
+        --output /tmp/clang.tar.xz \
+    && echo "${CLANG_SHA256}  /tmp/clang.tar.xz" | sha256sum -c - \
+    && mkdir -p "/opt/clang-${CLANG_VERSION}" \
+    && tar -xJf /tmp/clang.tar.xz --strip-components=1 -C "/opt/clang-${CLANG_VERSION}" \
+    && rm -f /tmp/clang.tar.xz \
+    && yum install -y ncurses-compat-libs \
+    && printf '%s\n' '#!/bin/bash' \
+        "exec /opt/clang-${CLANG_VERSION}/bin/clang --gcc-toolchain=/opt/rh/gcc-toolset-10/root/usr \"\$@\"" \
+        > /usr/local/bin/clang \
+    && printf '%s\n' '#!/bin/bash' \
+        "exec /opt/clang-${CLANG_VERSION}/bin/clang++ --gcc-toolchain=/opt/rh/gcc-toolset-10/root/usr \"\$@\"" \
+        > /usr/local/bin/clang++ \
+    && printf '%s\n' '#!/bin/bash' \
+        "exec /opt/clang-${CLANG_VERSION}/bin/clang-14 --gcc-toolchain=/opt/rh/gcc-toolset-10/root/usr \"\$@\"" \
+        > /usr/local/bin/clang-14 \
+    && printf '%s\n' '#!/bin/bash' \
+        "exec /opt/clang-${CLANG_VERSION}/bin/clang-14 --driver-mode=g++ --gcc-toolchain=/opt/rh/gcc-toolset-10/root/usr \"\$@\"" \
+        > /usr/local/bin/clang++-14 \
+    && chmod +x /usr/local/bin/clang /usr/local/bin/clang++ /usr/local/bin/clang-14 /usr/local/bin/clang++-14 \
+    && /usr/local/bin/clang-14 --version
+
+# Smoke: prove the plain clang++ wrapper above deterministically selects the
+# gcc-toolset-10 toolchain — the exact invocation build.sh / CMake / `nvcc -ccbin=clang++-14`
+# use (plain `clang++`, no explicit --gcc-toolchain). Verify GCC 10 HEADER/crt discovery
+# (not just runtime libstdc++): -print-file-name and the -v "Selected GCC installation"
+# line must resolve under /opt/rh/gcc-toolset-10. gcc-toolset-10 ships only the link-time
+# libstdc++.so (a linker script), not libstdc++.so.6, so the runtime libstdc++ resolves to the
+# system libstdc++.so.6 (gcc 8 / gcc-toolset-14) — ABI-backward-compatible with the gcc 10
+# headers, which is the manylinux baseline. The smoke therefore asserts header/crt discovery
+# plus a successful run, not an ldd path under gcc-toolset-10.
+RUN printf '%s\n' '#include <iostream>' '#include <vector>' \
+    'int main(){std::vector<int> v{1,2,3}; std::cout<<"clang14+gcc10abi ok "<<v.size()<<"\n"; return 0;}' \
+    > /tmp/clang_smoke.cpp \
+    && clang++ -std=c++17 -O2 /tmp/clang_smoke.cpp -o /tmp/clang_smoke \
+    && clang++ -print-file-name=crtbegin.o | grep -q '/opt/rh/gcc-toolset-10/root' \
+    && clang++ -v -std=c++17 -c /tmp/clang_smoke.cpp -o /dev/null 2>&1 \
+        | grep -q 'Selected GCC installation: /opt/rh/gcc-toolset-10' \
+    && /tmp/clang_smoke | grep -q 'clang14+gcc10abi ok 3' \
+    && rm -f /tmp/clang_smoke /tmp/clang_smoke.cpp
 
 ENV ACLOCAL_PATH=/usr/share/aclocal/:/usr/local/share/aclocal
 

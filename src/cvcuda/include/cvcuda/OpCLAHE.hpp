@@ -47,6 +47,12 @@ public:
     void operator()(cudaStream_t stream, const nvcv::ImageBatchVarShape &in, const nvcv::ImageBatchVarShape &out,
                     float clipLimit = 40.f) const;
 
+    void operator()(cudaStream_t stream, const nvcv::Tensor &in, const nvcv::Tensor &out, float clipLimit,
+                    bool lumaOnly) const;
+
+    void operator()(cudaStream_t stream, const nvcv::ImageBatchVarShape &in, const nvcv::ImageBatchVarShape &out,
+                    float clipLimit, bool lumaOnly) const;
+
     NVCVOperatorHandle handle() const noexcept override;
 
 private:
@@ -76,6 +82,20 @@ inline void CLAHE::operator()(cudaStream_t stream, const nvcv::ImageBatchVarShap
 inline NVCVOperatorHandle CLAHE::handle() const noexcept
 {
     return m_handle.get();
+}
+
+inline void CLAHE::operator()(cudaStream_t stream, const nvcv::Tensor &in, const nvcv::Tensor &out, float clipLimit,
+                              bool lumaOnly) const
+{
+    nvcv::detail::CheckThrow(
+        cvcudaCLAHESubmitEx(m_handle.get(), stream, in.handle(), out.handle(), clipLimit, lumaOnly));
+}
+
+inline void CLAHE::operator()(cudaStream_t stream, const nvcv::ImageBatchVarShape &in,
+                              const nvcv::ImageBatchVarShape &out, float clipLimit, bool lumaOnly) const
+{
+    nvcv::detail::CheckThrow(
+        cvcudaCLAHEVarShapeSubmitEx(m_handle.get(), stream, in.handle(), out.handle(), clipLimit, lumaOnly));
 }
 
 } // namespace cvcuda

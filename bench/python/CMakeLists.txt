@@ -22,6 +22,11 @@ configure_file(${CMAKE_CURRENT_SOURCE_DIR}/python_bench_utils.py
 
 # List of all Python benchmark scripts
 set(python_bench_scripts
+    ops/bench_debayer.py
+    ops/bench_lut.py
+    ops/bench_alphacomposite.py
+    ops/bench_paste.py
+    ops/bench_elastic.py
     channel_copy_bench.py
     ops/bench_merge.py
     ops/bench_split.py

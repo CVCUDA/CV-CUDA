@@ -74,44 +74,46 @@ RNG = np.random.default_rng(0)
     ],
 )
 def test_op_resize(input_args, out_shape, interp):
-    input = cvcuda.Tensor(*input_args)
+    input_data = cvcuda.Tensor(*input_args)
 
     if interp is None:
-        out = cvcuda.resize(input, out_shape)
+        out = cvcuda.resize(input_data, out_shape)
     else:
-        out = cvcuda.resize(input, out_shape, interp)
-    assert out.layout == input.layout
+        out = cvcuda.resize(input_data, out_shape, interp)
+    assert out.layout == input_data.layout
     assert out.shape == out_shape
-    assert out.dtype == input.dtype
+    assert out.dtype == input_data.dtype
 
-    out = cvcuda.Tensor(out_shape, input.dtype, input.layout)
+    out = cvcuda.Tensor(out_shape, input_data.dtype, input_data.layout)
     if interp is None:
-        tmp = cvcuda.resize_into(out, input)
+        tmp = cvcuda.resize_into(out, input_data)
     else:
-        tmp = cvcuda.resize_into(out, input, interp)
+        tmp = cvcuda.resize_into(out, input_data, interp)
     assert tmp is out
-    assert out.layout == input.layout
+    assert out.layout == input_data.layout
     assert out.shape == out_shape
-    assert out.dtype == input.dtype
+    assert out.dtype == input_data.dtype
 
     stream = cvcuda.Stream()
     if interp is None:
-        out = cvcuda.resize(src=input, shape=out_shape, stream=stream)
+        out = cvcuda.resize(src=input_data, shape=out_shape, stream=stream)
     else:
-        out = cvcuda.resize(src=input, shape=out_shape, interp=interp, stream=stream)
+        out = cvcuda.resize(
+            src=input_data, shape=out_shape, interp=interp, stream=stream
+        )
     stream.sync()
-    assert out.layout == input.layout
+    assert out.layout == input_data.layout
     assert out.shape == out_shape
-    assert out.dtype == input.dtype
+    assert out.dtype == input_data.dtype
 
     if interp is None:
-        tmp = cvcuda.resize_into(src=input, dst=out, stream=stream)
+        tmp = cvcuda.resize_into(src=input_data, dst=out, stream=stream)
     else:
-        tmp = cvcuda.resize_into(src=input, dst=out, interp=interp, stream=stream)
+        tmp = cvcuda.resize_into(src=input_data, dst=out, interp=interp, stream=stream)
     assert tmp is out
-    assert out.layout == input.layout
+    assert out.layout == input_data.layout
     assert out.shape == out_shape
-    assert out.dtype == input.dtype
+    assert out.dtype == input_data.dtype
 
 
 @pytest.mark.parametrize(
@@ -148,19 +150,19 @@ def test_op_resize_packed_cuda_tensor(in_shape, out_shape, data_type, interp):
 
 
 @pytest.mark.parametrize(
-    "inSize, outSize, interp",
+    "in_size, out_size, interp",
     [((123, 321), (321, 123), cvcuda.Interp.LINEAR), ((123, 321), (321, 123), None)],
 )
-def test_op_resizevarshape(inSize, outSize, interp):
+def test_op_resizevarshape(in_size, out_size, interp):
 
     RNG = np.random.default_rng(0)
 
-    input = util.create_image_batch(
-        10, cvcuda.Format.RGBA8, size=inSize, max_random=256, rng=RNG
+    input_data = util.create_image_batch(
+        10, cvcuda.Format.RGBA8, size=in_size, max_random=256, rng=RNG
     )
 
     base_output = util.create_image_batch(
-        10, cvcuda.Format.RGBA8, size=outSize, max_random=256, rng=RNG
+        10, cvcuda.Format.RGBA8, size=out_size, max_random=256, rng=RNG
     )
 
     sizes = []
@@ -168,27 +170,27 @@ def test_op_resizevarshape(inSize, outSize, interp):
         sizes.append([image.width, image.height])
 
     if interp is None:
-        out = cvcuda.resize(input, sizes)
+        out = cvcuda.resize(input_data, sizes)
     else:
-        out = cvcuda.resize(src=input, sizes=sizes, interp=interp)
+        out = cvcuda.resize(src=input_data, sizes=sizes, interp=interp)
 
-    assert len(out) == len(input)
-    assert out.capacity == input.capacity
-    assert out.uniqueformat == input.uniqueformat
-    assert out.maxsize == outSize
+    assert len(out) == len(input_data)
+    assert out.capacity == input_data.capacity
+    assert out.uniqueformat == input_data.uniqueformat
+    assert out.maxsize == out_size
 
     stream = cvcuda.Stream()
     if interp is None:
-        tmp = cvcuda.resize_into(src=input, dst=base_output, stream=stream)
+        tmp = cvcuda.resize_into(src=input_data, dst=base_output, stream=stream)
     else:
         tmp = cvcuda.resize_into(
-            src=input, dst=base_output, interp=interp, stream=stream
+            src=input_data, dst=base_output, interp=interp, stream=stream
         )
     assert tmp is base_output
-    assert len(base_output) == len(input)
-    assert out.capacity == input.capacity
-    assert out.uniqueformat == input.uniqueformat
-    assert out.maxsize == outSize
+    assert len(base_output) == len(input_data)
+    assert out.capacity == input_data.capacity
+    assert out.uniqueformat == input_data.uniqueformat
+    assert out.maxsize == out_size
 
 
 def test_op_resize_multithread():
@@ -254,7 +256,7 @@ def test_op_resize_user_stream_with_image_batch(batch_size):
     with stream:
         dst = cvcuda.resize(src, dst_sizes, cvcuda.Interp.NEAREST)
         assert len(dst) == len(src)
-        assert dst.uniqueformat == dst.uniqueformat
+        assert dst.uniqueformat == src.uniqueformat
         assert dst.maxsize == dst_sizes[0]
 
 

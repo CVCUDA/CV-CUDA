@@ -17,6 +17,7 @@
 #ifndef CVCUDA_PRIV_HQ_RESIZE_KERNEL_CUH
 #define CVCUDA_PRIV_HQ_RESIZE_KERNEL_CUH
 
+#include "Nvtx.hpp"
 #include "OpHQResize.hpp"
 #include "OpHQResizeConfig.hpp"
 #include "OpHQResizePolicy.hpp"
@@ -25,6 +26,7 @@
 
 #include "OpHQResizeBatchWrap.cuh"
 #include "OpHQResizeFilter.cuh"
+#include "OpHQResizeLoad.cuh"
 #include "OpHQResizePlanar.cuh"
 
 #include <cuda_runtime.h>
@@ -150,7 +152,7 @@ struct SampleDesc
  * @brief Helper structure to indicate the static number of channels
  * dynamic number of channels that may differ between samples.
  */
-template<int _kStaticChannels>
+template<int _kStaticChannels, bool _kPreserveScalarLoads = false>
 struct NumChannels
 {
     constexpr int __forceinline__ __device__ operator()() const
@@ -158,8 +160,9 @@ struct NumChannels
         return kStaticChannels;
     }
 
-    static constexpr bool kHasStaticChannels = true;
-    static constexpr int  kStaticChannels    = _kStaticChannels;
+    static constexpr bool kHasStaticChannels   = true;
+    static constexpr int  kStaticChannels      = _kStaticChannels;
+    static constexpr bool kPreserveScalarLoads = _kPreserveScalarLoads;
 };
 
 template<>
@@ -170,12 +173,13 @@ struct NumChannels<-1>
         return dynamicChannels;
     }
 
-    static constexpr bool kHasStaticChannels = false;
-    static constexpr int  kStaticChannels    = -1;
+    static constexpr bool kHasStaticChannels   = false;
+    static constexpr int  kStaticChannels      = -1;
+    static constexpr bool kPreserveScalarLoads = false;
     int                   dynamicChannels;
 };
 
-template<int kNumStaticChannels, typename Cb>
+template<int kNumStaticChannels, bool kPreserveScalarLoads = false, typename Cb>
 __forceinline__ __device__ void WithChannels(const int dynamicChannels, Cb &&cb)
 {
     if constexpr (kNumStaticChannels == -1)
@@ -185,25 +189,22 @@ __forceinline__ __device__ void WithChannels(const int dynamicChannels, Cb &&cb)
     else if constexpr (kNumStaticChannels != -1)
     {
         static_assert(kNumStaticChannels > 0);
-        cb(NumChannels<kNumStaticChannels>{});
+        cb(NumChannels<kNumStaticChannels, kPreserveScalarLoads>{});
     }
 }
 
 template<int kSpatialNDim>
 struct GridHelperDevice
 {
-};
+    static_assert(kSpatialNDim == 2 || kSpatialNDim == 3);
 
-/**
- * @brief Maps cuda blockIdx to sample and bounds of the sample region
- * to be processed be the threadblock for 2D resampling
- */
-template<>
-struct GridHelperDevice<2>
-{
-    GridHelperDevice(VecI<2> numBlocks)
-        : m_numBlocksX{numBlocks.x}
+    GridHelperDevice(VecI<kSpatialNDim> numBlocks)
+        : m_numBlocks{numBlocks.x}
     {
+        if constexpr (kSpatialNDim == 3)
+        {
+            m_numBlocks[1] = numBlocks.y;
+        }
     }
 
     int __forceinline__ __device__ CurrentSample() const
@@ -211,58 +212,28 @@ struct GridHelperDevice<2>
         return blockIdx.y;
     }
 
-    void __forceinline__ __device__ CurrentBlock(VecI<2> &lo, VecI<2> &hi, const VecI<2> blockShape) const
-
+    void __forceinline__ __device__ CurrentBlock(VecI<kSpatialNDim> &lo, VecI<kSpatialNDim> &hi,
+                                                 const VecI<kSpatialNDim> blockShape) const
     {
-        VecI<2> currentBlock;
+        VecI<kSpatialNDim> currentBlock;
+        int                block = blockIdx.x;
+        currentBlock.x           = block % m_numBlocks[0];
+        block                    = block / m_numBlocks[0];
+        if constexpr (kSpatialNDim == 3)
         {
-            int block      = blockIdx.x;
-            currentBlock.x = block % m_numBlocksX;
-            currentBlock.y = block / m_numBlocksX;
+            currentBlock.y = block % m_numBlocks[1];
+            currentBlock.z = block / m_numBlocks[1];
+        }
+        else
+        {
+            currentBlock.y = block;
         }
         lo = blockShape * currentBlock;
         hi = lo + blockShape;
     }
 
 private:
-    int m_numBlocksX;
-};
-
-/**
- * @brief Maps cuda blockIdx to sample and bounds of the sample region
- * to be processed be the threadblock for 3D resampling
- */
-template<>
-struct GridHelperDevice<3>
-{
-    GridHelperDevice(VecI<3> numBlocks)
-        : m_numBlocksX{numBlocks.x}
-        , m_numBlocksY{numBlocks.y}
-    {
-    }
-
-    int __forceinline__ __device__ CurrentSample() const
-    {
-        return blockIdx.y;
-    }
-
-    void __forceinline__ __device__ CurrentBlock(VecI<3> &lo, VecI<3> &hi, const VecI<3> blockShape) const
-
-    {
-        VecI<3> currentBlock;
-        {
-            int block      = blockIdx.x;
-            currentBlock.x = block % m_numBlocksX;
-            block          = block / m_numBlocksX;
-            currentBlock.y = block % m_numBlocksY;
-            currentBlock.z = block / m_numBlocksY;
-        }
-        lo = blockShape * currentBlock;
-        hi = lo + blockShape;
-    }
-
-private:
-    int m_numBlocksX, m_numBlocksY;
+    int m_numBlocks[kSpatialNDim - 1];
 };
 
 /**
@@ -352,6 +323,7 @@ std::enable_if_t<NumChannelsT::kHasStaticChannels, typename Wrap::ValueType> __f
     static_assert(kStaticChannels == cuda::NumElements<T>);
 
     constexpr bool kSupportsLdg = kStaticChannels == 2 || kStaticChannels == 4;
+    constexpr bool kStableLdg   = NumChannelsT::kPreserveScalarLoads && kStaticChannels == 3;
 
     if constexpr (kSupportsLdg)
     {
@@ -374,7 +346,7 @@ std::enable_if_t<NumChannelsT::kHasStaticChannels, typename Wrap::ValueType> __f
 #pragma unroll
         for (int c = 0; c < kStaticChannels; c++)
         {
-            cuda::GetElement(value, c) = __ldg(basePtr + c);
+            cuda::GetElement(value, c) = detail::LoadScalarLdg<kStableLdg>(basePtr + c);
         }
         return value;
     }
@@ -779,6 +751,49 @@ namespace filter_support {
 
 constexpr int kMaxGPUFilterSupport = 8192;
 
+template<bool kHorizontal, bool kPreserveScalarLoads = false>
+void __forceinline__ __device__ StageFilterCoefficients(float *coeffs, bool hugeSupport, int support,
+                                                        const filter::ResamplingFilter filter, float position,
+                                                        float filterStep, int coeffBase, int coeffStride = 1)
+{
+    if (hugeSupport)
+    {
+        for (int coefficient = threadIdx.x + blockDim.x * threadIdx.y; coefficient < support;
+             coefficient += blockDim.x * blockDim.y)
+        {
+            float weight        = filter.template operator()<kPreserveScalarLoads>(position + coefficient * filterStep);
+            coeffs[coefficient] = weight;
+        }
+    }
+    else if constexpr (kHorizontal)
+    {
+        for (int coefficient = threadIdx.y; coefficient < support; coefficient += blockDim.y)
+        {
+            float weight = filter.template operator()<kPreserveScalarLoads>(position + coefficient * filterStep);
+            coeffs[coeffBase + coeffStride * coefficient] = weight;
+        }
+    }
+    else
+    {
+        for (int coefficient = threadIdx.x; coefficient < support; coefficient += blockDim.x)
+        {
+            float weight = filter.template operator()<kPreserveScalarLoads>(position + coefficient * filterStep);
+            coeffs[coeffBase + coefficient] = weight;
+        }
+    }
+}
+
+float __forceinline__ __device__ FilterCoefficientNorm(const float *coeffs, int support, int coeffBase,
+                                                       int coeffStride = 1)
+{
+    float norm = 0;
+    for (int coefficient = 0; coefficient < support; coefficient++)
+    {
+        norm += coeffs[coeffBase + coeffStride * coefficient];
+    }
+    return 1.0f / norm;
+}
+
 bool __forceinline__ __host__ __device__ CanComputeCoefPerThread(const int support, const int resamplingAxisBlockSize)
 {
     return support * resamplingAxisBlockSize <= kMaxGPUFilterSupport;
@@ -882,15 +897,16 @@ void __forceinline__ __device__ ResampleHorz(const PassOutWrap outWrap, const Pa
     static_assert(PassOutWrap::kNumDimensions == kNDim);
     static_assert(PassInWrap::kNumDimensions == kNDim);
 
-    const int   support    = kStaticSupport > 0 ? kStaticSupport : filter.support();
-    const float filterStep = filter.scale;
+    constexpr bool kPreserveScalarLoads = NumChannelsT::kPreserveScalarLoads;
+    const int      support              = kStaticSupport > 0 ? kStaticSupport : filter.support();
+    const float    filterStep           = filter.scale;
     // If the support is small enough (for blockDim.x = 32 and kMaxGPUFilterSupport = 8192, it's 256),
     // we can fit `support` x `blockDim.x` elements into shm, so that for each output_x mapped to input_x,
     // we take into account the exact error that comes from rounding the input_x from float to integer.
     // For larger supports, we just compute `support` elements common for all threads.
-    const bool  hugeSupport = kStaticSupport > 0 ? false : !CanComputeCoefPerThread(support, blockDim.x);
-    const int   coeffBase   = hugeSupport ? 0 : threadIdx.x;
-    const int   coeffStride = kStaticSupport > 0 ? kResizeBlockDimX : (hugeSupport ? 1 : blockDim.x);
+    const bool     hugeSupport = kStaticSupport > 0 ? false : !CanComputeCoefPerThread(support, blockDim.x);
+    const int      coeffBase   = hugeSupport ? 0 : threadIdx.x;
+    const int      coeffStride = kStaticSupport > 0 ? kResizeBlockDimX : (hugeSupport ? 1 : blockDim.x);
 
     srcX0 += 0.5f * scale - 0.5f - filter.anchor;
 
@@ -902,33 +918,14 @@ void __forceinline__ __device__ ResampleHorz(const PassOutWrap outWrap, const Pa
                                        : cuda::round<cuda::RoundMode::UP, int>(sx0f);
         const float f    = (sx0 - sx0f) * filterStep;
         __syncthreads();
-        if (hugeSupport)
-        {
-            for (int k = threadIdx.x + blockDim.x * threadIdx.y; k < support; k += blockDim.x * blockDim.y)
-            {
-                float flt = filter(f + k * filterStep);
-                coeffs[k] = flt;
-            }
-        }
-        else
-        {
-            for (int k = threadIdx.y; k < support; k += blockDim.y)
-            {
-                float flt                           = filter(f + k * filterStep);
-                coeffs[coeffBase + coeffStride * k] = flt;
-            }
-        }
+        StageFilterCoefficients<true, kPreserveScalarLoads>(coeffs, hugeSupport, support, filter, f, filterStep,
+                                                            coeffBase, coeffStride);
         __syncthreads();
 
         if (x >= hi.x)
             continue;
 
-        float norm = 0;
-        for (int k = 0; k < support; k++)
-        {
-            norm += coeffs[coeffBase + coeffStride * k];
-        }
-        norm = 1.0f / norm;
+        const float norm = FilterCoefficientNorm(coeffs, support, coeffBase, coeffStride);
 
         ForAllOrthogonalToHorz(lo, hi,
                                [=](VecI<kSpatialNDim> outIdx)
@@ -1017,14 +1014,15 @@ void __forceinline__ __device__ ResampleVert(const PassOutWrap outWrap, const Pa
     static_assert(PassOutWrap::kNumDimensions == kNDim);
     static_assert(PassInWrap::kNumDimensions == kNDim);
 
-    const int   support    = kStaticSupport > 0 ? kStaticSupport : filter.support();
-    const float filterStep = filter.scale;
+    constexpr bool kPreserveScalarLoads = NumChannelsT::kPreserveScalarLoads;
+    const int      support              = kStaticSupport > 0 ? kStaticSupport : filter.support();
+    const float    filterStep           = filter.scale;
     // If the support is small enough, we can fit `blockDim.y` x `support` elements into shm, so that
     // for each output_y mapped to input_y, we take into account the exact error that comes from
     // rounding the input_y from float to integer. For larger supports, we just compute `support`
     // elements common for all threads.
-    const bool  hugeSupport = kStaticSupport > 0 ? false : !CanComputeCoefPerThread(support, blockDim.y);
-    const int   coeffBase   = hugeSupport ? 0 : support * threadIdx.y;
+    const bool     hugeSupport = kStaticSupport > 0 ? false : !CanComputeCoefPerThread(support, blockDim.y);
+    const int      coeffBase   = hugeSupport ? 0 : support * threadIdx.y;
 
     srcY0 += 0.5f * scale - 0.5f - filter.anchor;
 
@@ -1036,34 +1034,14 @@ void __forceinline__ __device__ ResampleVert(const PassOutWrap outWrap, const Pa
                                        : cuda::round<cuda::RoundMode::UP, int>(sy0f);
         float       f    = (sy0 - sy0f) * filterStep;
         __syncthreads();
-        // fills `support`
-        if (hugeSupport)
-        {
-            for (int k = threadIdx.x + blockDim.x * threadIdx.y; k < support; k += blockDim.x * blockDim.y)
-            {
-                float flt = filter(f + k * filterStep);
-                coeffs[k] = flt;
-            }
-        }
-        else
-        {
-            for (int k = threadIdx.x; k < support; k += blockDim.x)
-            {
-                float flt             = filter(f + k * filterStep);
-                coeffs[coeffBase + k] = flt;
-            }
-        }
+        StageFilterCoefficients<false, kPreserveScalarLoads>(coeffs, hugeSupport, support, filter, f, filterStep,
+                                                             coeffBase);
         __syncthreads();
 
         if (y >= hi.y)
             continue;
 
-        float norm = 0;
-        for (int k = 0; k < support; k++)
-        {
-            norm += coeffs[coeffBase + k];
-        }
-        norm = 1.0f / norm;
+        const float norm = FilterCoefficientNorm(coeffs, support, coeffBase);
 
         if constexpr (kUseVertXVec)
         {
@@ -1238,33 +1216,13 @@ void __forceinline__ __device__ ResampleDepth(const PassOutWrap outWrap, const P
                                        : cuda::round<cuda::RoundMode::UP, int>(sz0f);
         float       f    = (sz0 - sz0f) * filterStep;
         __syncthreads();
-        if (hugeSupport)
-        {
-            for (int k = threadIdx.x + blockDim.x * threadIdx.y; k < support; k += blockDim.x * blockDim.y)
-            {
-                float flt = filter(f + k * filterStep);
-                coeffs[k] = flt;
-            }
-        }
-        else
-        {
-            for (int k = threadIdx.x; k < support; k += blockDim.x)
-            {
-                float flt             = filter(f + k * filterStep);
-                coeffs[coeffBase + k] = flt;
-            }
-        }
+        StageFilterCoefficients<false>(coeffs, hugeSupport, support, filter, f, filterStep, coeffBase);
         __syncthreads();
 
         if (z >= hi.z)
             continue;
 
-        float norm = 0;
-        for (int k = 0; k < support; k++)
-        {
-            norm += coeffs[coeffBase + k];
-        }
-        norm = 1.0f / norm;
+        const float norm = FilterCoefficientNorm(coeffs, support, coeffBase);
 
         for (int y = threadIdx.z + lo.y; y < hi.y; y += blockDim.z)
         {
@@ -1413,84 +1371,92 @@ void __forceinline__ __device__ RunResamplingPass(const SampleDesc<kSpatialNDim>
     }
 }
 
-// Tensor variant (unfirom batch)
-template<int kNumStaticChannels, int kWhichPass, bool kEnableVertXVec = false, int kStaticSupport = 0,
-         typename PassOutWrap, typename PassInWrap, int kSpatialNDim>
-__global__ void SeparableResamplingKernel(const SampleDesc<kSpatialNDim> sampleDesc, const PassOutWrap outWrap,
-                                          const PassInWrap inWrap, const GridHelperDevice<kSpatialNDim> gridHelper)
-
+template<int kSpatialNDim>
+SampleDesc<kSpatialNDim> __forceinline__ __device__ GetKernelSampleDesc(const SampleDesc<kSpatialNDim> &sampleDesc, int)
 {
-    constexpr bool kHasDynamicChannels = kNumStaticChannels == -1;
-    static_assert(kStaticSupport == 0 || kStaticSupport == 4);
-    static_assert(PassInWrap::kNumDimensions == 1 + kSpatialNDim + kHasDynamicChannels);
-    static_assert(PassOutWrap::kNumDimensions == 1 + kSpatialNDim + kHasDynamicChannels);
-    // Get sample idx and the region of the output image that
-    // the current threadblock has to process
-    int                sampleIdx = gridHelper.CurrentSample();
-    VecI<kSpatialNDim> lo, hi;
-    gridHelper.CurrentBlock(lo, hi, sampleDesc.blockShape[kWhichPass]);
-    hi = cuda::min(hi, sampleDesc.shapes[kWhichPass + 1]);
-
-    const auto outSampleView = batch_wrapper::tensor::GetSampleView(outWrap, sampleIdx);
-    const auto inSampleView  = batch_wrapper::tensor::GetSampleView(inWrap, sampleIdx);
-    WithChannels<kNumStaticChannels>(sampleDesc.channels,
-                                     [=](const NumChannels<kNumStaticChannels> numChannels)
-                                     {
-                                         RunResamplingPass<kWhichPass, kEnableVertXVec, kStaticSupport>(
-                                             sampleDesc, outSampleView, inSampleView, lo, hi, numChannels);
-                                     });
+    return sampleDesc;
 }
 
-// Batch variant (ImageBatchVarShape, TensorBatch)
-template<int kNumStaticChannels, int kWhichPass, bool kEnableVertXVec = false, typename PassOutWrap,
-         typename PassInWrap, int kSpatialNDim>
-__global__ void SeparableResamplingKernel(const SampleDesc<kSpatialNDim> *__restrict__ samples,
-                                          const PassOutWrap outWrap, const PassInWrap inWrap,
-                                          const GridHelperDevice<kSpatialNDim> gridHelper)
+template<int kSpatialNDim>
+SampleDesc<kSpatialNDim> __forceinline__ __device__
+    GetKernelSampleDesc(const SampleDesc<kSpatialNDim> *__restrict__ samples, int sampleIdx)
+{
+    return samples[sampleIdx];
+}
+
+template<typename SampleDescSource, typename Wrap>
+auto __forceinline__ __device__ GetKernelSampleView(const Wrap &wrap, int sampleIdx)
+{
+    if constexpr (std::is_pointer_v<SampleDescSource>)
+    {
+        return wrap.GetSampleView(sampleIdx);
+    }
+    else
+    {
+        return batch_wrapper::tensor::GetSampleView(wrap, sampleIdx);
+    }
+}
+
+template<int kWhichPass, typename SampleDescSource, typename Wrap, int kSpatialNDim>
+auto __forceinline__ __device__ GetKernelInputView(const Wrap &wrap, int sampleIdx,
+                                                   const SampleDesc<kSpatialNDim> &sampleDesc)
+{
+    if constexpr (std::is_pointer_v<SampleDescSource> && kWhichPass == 0)
+    {
+        return wrap.GetSampleView(sampleIdx, sampleDesc.inRoiOffset);
+    }
+    else
+    {
+        return GetKernelSampleView<SampleDescSource>(wrap, sampleIdx);
+    }
+}
+
+template<int kNumStaticChannels, int kWhichPass, bool kEnableVertXVec = false, int kStaticSupport = 0,
+         typename PassOutWrap, typename PassInWrap, int kSpatialNDim, typename SampleDescSource>
+__global__ void SeparableResamplingKernel(const SampleDescSource samples, const PassOutWrap outWrap,
+                                          const PassInWrap inWrap, const GridHelperDevice<kSpatialNDim> gridHelper)
 {
     constexpr bool kHasDynamicChannels = kNumStaticChannels == -1;
+    constexpr bool kPreserveScalarLoads
+        = kSpatialNDim == 2 && kNumStaticChannels == 3
+       && (std::is_pointer_v<
+               SampleDescSource> || (kWhichPass == 1 && !kEnableVertXVec && kStaticSupport == 0 && std::is_same_v<WrapBaseT<PassOutWrap>, __half>));
+    static_assert(kStaticSupport == 0 || kStaticSupport == 4);
+    static_assert(!std::is_pointer_v<SampleDescSource> || kStaticSupport == 0);
     static_assert(PassInWrap::kNumDimensions == 1 + kSpatialNDim + kHasDynamicChannels);
     static_assert(PassOutWrap::kNumDimensions == 1 + kSpatialNDim + kHasDynamicChannels);
     // Get sample idx and the region of the output image that
     // the current threadblock has to process
-    const int                sampleIdx  = gridHelper.CurrentSample();
-    const auto               sampleDesc = samples[sampleIdx];
-    const VecI<kSpatialNDim> outShape   = sampleDesc.shapes[kWhichPass + 1];
-    VecI<kSpatialNDim>       lo, hi;
+    const int          sampleIdx  = gridHelper.CurrentSample();
+    const auto         sampleDesc = GetKernelSampleDesc(samples, sampleIdx);
+    VecI<kSpatialNDim> lo, hi;
     gridHelper.CurrentBlock(lo, hi, sampleDesc.blockShape[kWhichPass]);
-
-    // exit early for smaller samples
-    if (lo.x >= outShape.x || lo.y >= outShape.y)
+    if constexpr (std::is_pointer_v<SampleDescSource>)
     {
-        return;
-    }
-    if constexpr (kSpatialNDim == 3)
-    {
-        if (lo.z >= outShape.z)
+        const VecI<kSpatialNDim> outShape = sampleDesc.shapes[kWhichPass + 1];
+        if (lo.x >= outShape.x || lo.y >= outShape.y)
         {
             return;
         }
+        if constexpr (kSpatialNDim == 3)
+        {
+            if (lo.z >= outShape.z)
+            {
+                return;
+            }
+        }
     }
-    hi = cuda::min(hi, outShape);
+    hi = cuda::min(hi, sampleDesc.shapes[kWhichPass + 1]);
 
-    const auto outSampleView = outWrap.GetSampleView(sampleIdx);
-    WithChannels<kNumStaticChannels>(sampleDesc.channels,
-                                     [=](const NumChannels<kNumStaticChannels> numChannels)
-                                     {
-                                         if constexpr (kWhichPass == 0)
-                                         {
-                                             const auto inSampleView
-                                                 = inWrap.GetSampleView(sampleIdx, sampleDesc.inRoiOffset);
-                                             RunResamplingPass<kWhichPass, kEnableVertXVec>(
-                                                 sampleDesc, outSampleView, inSampleView, lo, hi, numChannels);
-                                         }
-                                         else if constexpr (kWhichPass != 0)
-                                         {
-                                             const auto inSampleView = inWrap.GetSampleView(sampleIdx);
-                                             RunResamplingPass<kWhichPass, kEnableVertXVec>(
-                                                 sampleDesc, outSampleView, inSampleView, lo, hi, numChannels);
-                                         }
-                                     });
+    const auto outSampleView = GetKernelSampleView<SampleDescSource>(outWrap, sampleIdx);
+    const auto inSampleView  = GetKernelInputView<kWhichPass, SampleDescSource>(inWrap, sampleIdx, sampleDesc);
+    WithChannels<kNumStaticChannels, kPreserveScalarLoads>(
+        sampleDesc.channels,
+        [=](const NumChannels<kNumStaticChannels, kPreserveScalarLoads> numChannels)
+        {
+            RunResamplingPass<kWhichPass, kEnableVertXVec, kStaticSupport>(sampleDesc, outSampleView, inSampleView, lo,
+                                                                           hi, numChannels);
+        });
 }
 
 inline __host__ __device__ void DirectLinearOriginScale(const SampleDesc<2> &sampleDesc, VecF<2> &origin,
@@ -1711,6 +1677,7 @@ struct DirectFilterAxis
     float coeffs[kSupport];
     float norm;
 
+    template<bool kPreserveScalarLoads = false>
     void __forceinline__ __device__ Init(const int coord, const float scale, const float originAdj,
                                          const filter::ResamplingFilter flt)
     {
@@ -1721,7 +1688,7 @@ struct DirectFilterAxis
 #pragma unroll
         for (int k = 0; k < kSupport; k++)
         {
-            coeffs[k] = flt(f + k * flt.scale);
+            coeffs[k] = flt.template operator()<kPreserveScalarLoads>(f + k * flt.scale);
             total += coeffs[k];
         }
         norm = 1.0f / total;
@@ -1883,31 +1850,33 @@ void __forceinline__ __device__ DirectFilterOutput(const SampleDesc<2> &sampleDe
  * Only worthwhile for contractions, where the per-output coefficient recomputation is
  * amortized by the reduced output count.
  */
-template<int kNumStaticChannels, int kSupport, typename PassOutWrap, typename PassInWrap>
-__global__ void DirectFilter2DKernel(const SampleDesc<2> sampleDesc, const PassOutWrap outWrap, const PassInWrap inWrap)
+template<int kNumStaticChannels, int kSupport, typename PassOutWrap, typename PassInWrap, typename SampleDescSource>
+__global__ void DirectFilter2DKernel(const SampleDescSource samples, const PassOutWrap outWrap, const PassInWrap inWrap)
 {
     static_assert(kNumStaticChannels > 0);
     static_assert(kSupport <= kMaxDirectFilterSupport);
-    static_assert(PassInWrap::kNumDimensions == 3);
-    static_assert(PassOutWrap::kNumDimensions == 3);
+    if constexpr (!std::is_pointer_v<SampleDescSource>)
+    {
+        static_assert(PassInWrap::kNumDimensions == 3);
+        static_assert(PassOutWrap::kNumDimensions == 3);
+        using OutT = typename PassOutWrap::ValueType;
+        using InT  = std::remove_const_t<typename PassInWrap::ValueType>;
+        static_assert(kNumStaticChannels == cuda::NumElements<InT>);
+        static_assert(cuda::NumElements<OutT> == cuda::NumElements<InT>);
+    }
 
-    using OutT = typename PassOutWrap::ValueType;
-    using InT  = std::remove_const_t<typename PassInWrap::ValueType>;
-
-    static_assert(kNumStaticChannels == cuda::NumElements<InT>);
-    static_assert(cuda::NumElements<OutT> == cuda::NumElements<InT>);
-
-    const int  sampleIdx = blockIdx.z;
-    const int  x         = blockIdx.x * blockDim.x + threadIdx.x;
-    const int  y         = blockIdx.y * blockDim.y + threadIdx.y;
-    const auto outShape  = sampleDesc.shapes[2];
+    const int  sampleIdx  = blockIdx.z;
+    const auto sampleDesc = GetKernelSampleDesc(samples, sampleIdx);
+    const int  x          = blockIdx.x * blockDim.x + threadIdx.x;
+    const int  y          = blockIdx.y * blockDim.y + threadIdx.y;
+    const auto outShape   = sampleDesc.shapes[2];
     if (x >= outShape.x || y >= outShape.y)
     {
         return;
     }
 
-    const auto inSampleView  = batch_wrapper::tensor::GetSampleView(inWrap, sampleIdx);
-    const auto outSampleView = batch_wrapper::tensor::GetSampleView(outWrap, sampleIdx);
+    const auto inSampleView  = GetKernelSampleView<SampleDescSource>(inWrap, sampleIdx);
+    const auto outSampleView = GetKernelSampleView<SampleDescSource>(outWrap, sampleIdx);
     DirectFilterOutput<kNumStaticChannels, kSupport>(sampleDesc, outSampleView, inSampleView, x, y);
 }
 
@@ -2007,45 +1976,26 @@ void __forceinline__ __device__ DirectFilterContract2xThread(const SampleDesc<2>
     }
 }
 
-template<int kNumStaticChannels, int kSupport, typename PassOutWrap, typename PassInWrap>
-__global__ void DirectFilterContract2xKernel(const SampleDesc<2> sampleDesc, const PassOutWrap outWrap,
+template<int kNumStaticChannels, int kSupport, typename PassOutWrap, typename PassInWrap, typename SampleDescSource>
+__global__ void DirectFilterContract2xKernel(const SampleDescSource samples, const PassOutWrap outWrap,
                                              const PassInWrap inWrap)
 {
     static_assert(kNumStaticChannels > 0);
     static_assert(kSupport <= kMaxDirectFilterSupport);
-    static_assert(PassInWrap::kNumDimensions == 3);
-    static_assert(PassOutWrap::kNumDimensions == 3);
-
-    constexpr int kLanes = kDirectFilterContract2xLanes<WrapBaseT<PassInWrap>>;
-
-    const int  x0       = (blockIdx.x * blockDim.x + threadIdx.x) * kLanes;
-    const int  y        = blockIdx.y * blockDim.y + threadIdx.y;
-    const auto outShape = sampleDesc.shapes[2];
-    if (x0 >= outShape.x || y >= outShape.y)
+    if constexpr (std::is_pointer_v<SampleDescSource>)
     {
-        return;
+        static_assert(kNumStaticChannels == 1);
     }
-
-    const int  sampleIdx     = blockIdx.z;
-    const auto inSampleView  = batch_wrapper::tensor::GetSampleView(inWrap, sampleIdx);
-    const auto outSampleView = batch_wrapper::tensor::GetSampleView(outWrap, sampleIdx);
-    DirectFilterContract2xThread<kNumStaticChannels, kSupport>(sampleDesc, outSampleView, inSampleView, x0, y);
-}
-
-/**
- * @brief Batch (ImageBatchVarShape / TensorBatch) variant of DirectFilterContract2xKernel.
- */
-template<int kNumStaticChannels, int kSupport, typename PassOutWrap, typename PassInWrap>
-__global__ void DirectFilterContract2xBatchKernel(const SampleDesc<2> *__restrict__ samples, const PassOutWrap outWrap,
-                                                  const PassInWrap inWrap)
-{
-    static_assert(kNumStaticChannels == 1);
-    static_assert(kSupport <= kMaxDirectFilterSupport);
+    else
+    {
+        static_assert(PassInWrap::kNumDimensions == 3);
+        static_assert(PassOutWrap::kNumDimensions == 3);
+    }
 
     constexpr int kLanes = kDirectFilterContract2xLanes<WrapBaseT<PassInWrap>>;
 
     const int  sampleIdx  = blockIdx.z;
-    const auto sampleDesc = samples[sampleIdx];
+    const auto sampleDesc = GetKernelSampleDesc(samples, sampleIdx);
     const int  x0         = (blockIdx.x * blockDim.x + threadIdx.x) * kLanes;
     const int  y          = blockIdx.y * blockDim.y + threadIdx.y;
     const auto outShape   = sampleDesc.shapes[2];
@@ -2054,8 +2004,8 @@ __global__ void DirectFilterContract2xBatchKernel(const SampleDesc<2> *__restric
         return;
     }
 
-    const auto inSampleView  = inWrap.GetSampleView(sampleIdx);
-    const auto outSampleView = outWrap.GetSampleView(sampleIdx);
+    const auto inSampleView  = GetKernelSampleView<SampleDescSource>(inWrap, sampleIdx);
+    const auto outSampleView = GetKernelSampleView<SampleDescSource>(outWrap, sampleIdx);
     DirectFilterContract2xThread<kNumStaticChannels, kSupport>(sampleDesc, outSampleView, inSampleView, x0, y);
 }
 
@@ -2071,7 +2021,7 @@ constexpr int kMaxDirectFilterPhases = 64;
  * phased kernels. Layout: bx*(kSupport+1) floats for X, by*(kSupport+1)
  * floats for Y, then bx + by ints of source starts.
  */
-template<int kSupport>
+template<int kSupport, bool kPreserveScalarLoads = false>
 void __forceinline__ __device__ DirectFilterPhaseTableInitShm(const SampleDesc<2> &sampleDesc, const VecI<2> phaseCount,
                                                               float *shm)
 {
@@ -2095,11 +2045,11 @@ void __forceinline__ __device__ DirectFilterPhaseTableInitShm(const SampleDesc<2
         DirectFilterAxis<kSupport> a;
         if (p < bx)
         {
-            a.Init(p, sampleDesc.scale.x, adjX, fltX);
+            a.template Init<kPreserveScalarLoads>(p, sampleDesc.scale.x, adjX, fltX);
         }
         else
         {
-            a.Init(p - bx, sampleDesc.scale.y, adjY, fltY);
+            a.template Init<kPreserveScalarLoads>(p - bx, sampleDesc.scale.y, adjY, fltY);
         }
         float *row = (p < bx ? cx + p * kRow : cy + (p - bx) * kRow);
 #pragma unroll
@@ -2126,7 +2076,8 @@ void __forceinline__ __device__ DirectFilterPhaseTableInitShm(const SampleDesc<2
  * both pass windows from the shared tables and feeds the unmodified
  * DirectFilterSample. Shared by the uniform-tensor and batch phased kernels.
  */
-template<int kNumStaticChannels, int kSupport, typename OutSampleView, typename InSampleView>
+template<int kNumStaticChannels, int kSupport, bool kPreserveScalarLoads = false, typename OutSampleView,
+         typename InSampleView>
 void __forceinline__ __device__ DirectFilterPhasedOutput(const SampleDesc<2> &sampleDesc, const VecI<2> phaseCount,
                                                          const VecI<2> phaseStep, const float *shm,
                                                          const OutSampleView outSampleView,
@@ -2170,7 +2121,7 @@ void __forceinline__ __device__ DirectFilterPhasedOutput(const SampleDesc<2> &sa
         a1.s    = sb1[p1] + (coord1 / b1) * phaseStep.y;
     }
 
-    const auto numChannels = NumChannels<kNumStaticChannels>{};
+    const auto numChannels = NumChannels<kNumStaticChannels, kPreserveScalarLoads>{};
 
     const FloatT acc = DirectFilterSample<FloatT>(inSampleView, numChannels, a0, a1, axis0, inSize0, inSize1);
 
@@ -2185,49 +2136,28 @@ void __forceinline__ __device__ DirectFilterPhasedOutput(const SampleDesc<2> &sa
  * windows by phase lookup instead of evaluating the filter table per output pixel.
  * Results are bit-identical to the per-pixel kernel.
  */
-template<int kNumStaticChannels, int kSupport, typename PassOutWrap, typename PassInWrap>
-__global__ void DirectFilterPhased2DKernel(const SampleDesc<2> sampleDesc, const VecI<2> phaseCount,
+template<int kNumStaticChannels, int kSupport, typename PassOutWrap, typename PassInWrap, typename SampleDescSource>
+__global__ void DirectFilterPhased2DKernel(const SampleDescSource samples, const VecI<2> phaseCount,
                                            const VecI<2> phaseStep, const PassOutWrap outWrap, const PassInWrap inWrap)
 {
     static_assert(kNumStaticChannels > 0);
     static_assert(kSupport <= kMaxDirectFilterSupport);
-    static_assert(PassInWrap::kNumDimensions == 3);
-    static_assert(PassOutWrap::kNumDimensions == 3);
-
-    extern __shared__ float shm[];
-    DirectFilterPhaseTableInitShm<kSupport>(sampleDesc, phaseCount, shm);
-
-    const int  sampleIdx = blockIdx.z;
-    const int  x         = blockIdx.x * blockDim.x + threadIdx.x;
-    const int  y         = blockIdx.y * blockDim.y + threadIdx.y;
-    const auto outShape  = sampleDesc.shapes[2];
-    if (x >= outShape.x || y >= outShape.y)
+    if constexpr (!std::is_pointer_v<SampleDescSource>)
     {
-        return;
+        static_assert(PassInWrap::kNumDimensions == 3);
+        static_assert(PassOutWrap::kNumDimensions == 3);
     }
 
-    const auto inSampleView  = batch_wrapper::tensor::GetSampleView(inWrap, sampleIdx);
-    const auto outSampleView = batch_wrapper::tensor::GetSampleView(outWrap, sampleIdx);
-    DirectFilterPhasedOutput<kNumStaticChannels, kSupport>(sampleDesc, phaseCount, phaseStep, shm, outSampleView,
-                                                           inSampleView, x, y);
-}
-
-/**
- * @brief Batch (ImageBatchVarShape / TensorBatch) variant of DirectFilterPhased2DKernel;
- * dispatch requires every sample to share one shape, so one phase table serves all.
- */
-template<int kNumStaticChannels, int kSupport, typename PassOutWrap, typename PassInWrap>
-__global__ void DirectFilterPhasedBatch2DKernel(const SampleDesc<2> *__restrict__ samples, const VecI<2> phaseCount,
-                                                const VecI<2> phaseStep, const PassOutWrap outWrap,
-                                                const PassInWrap inWrap)
-{
-    static_assert(kNumStaticChannels > 0);
-    static_assert(kSupport <= kMaxDirectFilterSupport);
+    constexpr bool kPreserveScalarLoads
+        = kNumStaticChannels == 3
+       && (std::is_pointer_v<SampleDescSource>
+               ? std::is_same_v<cuda::BaseType<std::remove_const_t<typename PassInWrap::ValueType>>, unsigned char>
+               : std::is_same_v<cuda::BaseType<std::remove_const_t<typename PassInWrap::ValueType>>, float>);
 
     extern __shared__ float shm[];
     const int               sampleIdx  = blockIdx.z;
-    const auto              sampleDesc = samples[sampleIdx];
-    DirectFilterPhaseTableInitShm<kSupport>(sampleDesc, phaseCount, shm);
+    const auto              sampleDesc = GetKernelSampleDesc(samples, sampleIdx);
+    DirectFilterPhaseTableInitShm<kSupport, kPreserveScalarLoads>(sampleDesc, phaseCount, shm);
 
     const int  x        = blockIdx.x * blockDim.x + threadIdx.x;
     const int  y        = blockIdx.y * blockDim.y + threadIdx.y;
@@ -2237,36 +2167,10 @@ __global__ void DirectFilterPhasedBatch2DKernel(const SampleDesc<2> *__restrict_
         return;
     }
 
-    const auto inSampleView  = inWrap.GetSampleView(sampleIdx);
-    const auto outSampleView = outWrap.GetSampleView(sampleIdx);
-    DirectFilterPhasedOutput<kNumStaticChannels, kSupport>(sampleDesc, phaseCount, phaseStep, shm, outSampleView,
-                                                           inSampleView, x, y);
-}
-
-/**
- * @brief Batch (ImageBatchVarShape / TensorBatch) variant of DirectFilter2DKernel:
- * per-sample descriptors, grid sized for the largest sample with per-block early exit.
- */
-template<int kNumStaticChannels, int kSupport, typename PassOutWrap, typename PassInWrap>
-__global__ void DirectFilterBatch2DKernel(const SampleDesc<2> *__restrict__ samples, const PassOutWrap outWrap,
-                                          const PassInWrap inWrap)
-{
-    static_assert(kNumStaticChannels > 0);
-    static_assert(kSupport <= kMaxDirectFilterSupport);
-
-    const int  sampleIdx  = blockIdx.z;
-    const auto sampleDesc = samples[sampleIdx];
-    const int  x          = blockIdx.x * blockDim.x + threadIdx.x;
-    const int  y          = blockIdx.y * blockDim.y + threadIdx.y;
-    const auto outShape   = sampleDesc.shapes[2];
-    if (x >= outShape.x || y >= outShape.y)
-    {
-        return;
-    }
-
-    const auto inSampleView  = inWrap.GetSampleView(sampleIdx);
-    const auto outSampleView = outWrap.GetSampleView(sampleIdx);
-    DirectFilterOutput<kNumStaticChannels, kSupport>(sampleDesc, outSampleView, inSampleView, x, y);
+    const auto inSampleView  = GetKernelSampleView<SampleDescSource>(inWrap, sampleIdx);
+    const auto outSampleView = GetKernelSampleView<SampleDescSource>(outWrap, sampleIdx);
+    DirectFilterPhasedOutput<kNumStaticChannels, kSupport, kPreserveScalarLoads>(sampleDesc, phaseCount, phaseStep, shm,
+                                                                                 outSampleView, inSampleView, x, y);
 }
 
 /**
@@ -2839,6 +2743,14 @@ inline const HQResizeRoiF *SampleRoi(const HQResizeRoisF &rois, int sampleIdx)
 }
 
 template<int kSpatialNDim>
+inline bool SameRoi(const HQResizeRoiF *lhs, const HQResizeRoiF *rhs)
+{
+    return lhs == rhs
+        || (lhs && rhs && std::memcmp(lhs->lo, rhs->lo, kSpatialNDim * sizeof(float)) == 0
+            && std::memcmp(lhs->hi, rhs->hi, kSpatialNDim * sizeof(float)) == 0);
+}
+
+template<int kSpatialNDim>
 inline VecI<kSpatialNDim> TensorShape(const HQResizeTensorShapeI &shape)
 {
     VecI<kSpatialNDim> shapeVec;
@@ -3219,7 +3131,10 @@ public:
         validate::inOutShapes(numSamples, inputShapes, outputShapes);
         auto [minFilter, magFilter] = filter::GetFilterModes(minInterpolation, magInterpolation, antialias);
 
-        size_t intermediateSizes[kNumTmpBuffers]{};
+        size_t              intermediateSizes[kNumTmpBuffers]{};
+        SampleDescT         sampleDesc;
+        VecI<kSpatialNDim>  previousSrcShape{}, previousDstShape{};
+        const HQResizeRoiF *previousRoi = nullptr;
         for (int sampleIdx = 0; sampleIdx < numSamples; sampleIdx++)
         {
             const VecI<kSpatialNDim> srcShape  = shape::SampleShape<kSpatialNDim>(inputShapes, sampleIdx);
@@ -3228,8 +3143,14 @@ public:
             int                      numChannels
                 = inputShapes.numChannels < 0 ? inputShapes.shape[sampleIdx].numChannels : inputShapes.numChannels;
 
-            SampleDescT sampleDesc;
-            SetupSampleDesc(sampleDesc, srcShape, dstShape, numChannels, sampleRoi, minFilter, magFilter);
+            if (sampleIdx == 0 || srcShape != previousSrcShape || dstShape != previousDstShape
+                || numChannels != sampleDesc.channels || !shape::SameRoi<kSpatialNDim>(sampleRoi, previousRoi))
+            {
+                SetupSampleDesc(sampleDesc, srcShape, dstShape, numChannels, sampleRoi, minFilter, magFilter);
+            }
+            previousSrcShape = srcShape;
+            previousDstShape = dstShape;
+            previousRoi      = sampleRoi;
             for (int t = 0; t < kNumTmpBuffers; t++)
             {
                 intermediateSizes[t] += GetPassOutputVolume(sampleDesc, t);
@@ -3379,12 +3300,12 @@ public:
                 auto &[srcAccess, dstAccess, numSamples, numChannels, srcDtype, dstDtype] = tensorAccess;
                 if (wideStride)
                 {
-                    RunPasses<OutT, IntermediateT, InT, int64_t, numStaticChannels>(
+                    this->template RunPasses<OutT, IntermediateT, InT, int64_t, numStaticChannels>(
                         sampleDesc, *dstAccess, *srcAccess, intermediate, numSamples, ws, stream);
                 }
                 else
                 {
-                    RunPasses<OutT, IntermediateT, InT, int32_t, numStaticChannels>(
+                    this->template RunPasses<OutT, IntermediateT, InT, int32_t, numStaticChannels>(
                         sampleDesc, *dstAccess, *srcAccess, intermediate, numSamples, ws, stream);
                 }
             });
@@ -3493,10 +3414,7 @@ public:
             inMaxStride                   = std::max(inMaxStride, inStride);
             outMaxStride                  = std::max(outMaxStride, outStride);
             SampleDescT &sampleDesc       = sampleDescsCpu[sampleIdx];
-            const bool   sameRoi          = sampleRoi == previousRoi
-                              || (sampleRoi && previousRoi
-                                  && std::memcmp(sampleRoi->lo, previousRoi->lo, kSpatialNDim * sizeof(float)) == 0
-                                  && std::memcmp(sampleRoi->hi, previousRoi->hi, kSpatialNDim * sizeof(float)) == 0);
+            const bool   sameRoi          = shape::SameRoi<kSpatialNDim>(sampleRoi, previousRoi);
             // Equal sample parameters share filters, processing order and block layout.
             if (sampleIdx > 0 && srcShape == previousSrcShape && dstShape == previousDstShape && sameRoi
                 && numChannels == sampleDescsCpu[sampleIdx - 1].channels)
@@ -3564,10 +3482,14 @@ public:
             int sampleIdx = 0;
             for (int imageIdx = 0; imageIdx < numSamples; imageIdx++)
             {
-                const auto    srcShape  = shape::SampleShape<kSpatialNDim>(src, imageIdx);
-                const auto    dstShape  = shape::SampleShape<kSpatialNDim>(dst, imageIdx);
-                const int64_t inStride  = shape::ImageByteSize(src[imageIdx]);
-                const int64_t outStride = shape::ImageByteSize(dst[imageIdx]);
+                const auto               srcImage = src[imageIdx];
+                const auto               dstImage = dst[imageIdx];
+                const auto               srcSize  = srcImage.size();
+                const auto               dstSize  = dstImage.size();
+                const VecI<kSpatialNDim> srcShape{srcSize.w, srcSize.h};
+                const VecI<kSpatialNDim> dstShape{dstSize.w, dstSize.h};
+                const int64_t            inStride  = shape::ImageByteSize(srcImage);
+                const int64_t            outStride = shape::ImageByteSize(dstImage);
                 for (int plane = 0; plane < planarChannels; ++plane, ++sampleIdx)
                 {
                     addKernelSample(sampleIdx, imageIdx, kernelChannels, srcShape, dstShape, inStride, outStride);
@@ -3664,13 +3586,13 @@ private:
                     static_assert(cuda::NumElements<OutT> == cuda::NumElements<IntermediateT>);
                     if (wideStride)
                     {
-                        RunPasses<OutT, IntermediateT, InT, int64_t, numStaticChannels>(
+                        this->template RunPasses<OutT, IntermediateT, InT, int64_t, numStaticChannels>(
                             sampleDescsCpu, sampleDescsGpu, *dstData, *srcData, intermediate, intermediateMeta,
                             numSamples, ws, stream, planarChannels);
                     }
                     else
                     {
-                        RunPasses<OutT, IntermediateT, InT, int32_t, numStaticChannels>(
+                        this->template RunPasses<OutT, IntermediateT, InT, int32_t, numStaticChannels>(
                             sampleDescsCpu, sampleDescsGpu, *dstData, *srcData, intermediate, intermediateMeta,
                             numSamples, ws, stream, planarChannels);
                     }
@@ -3730,6 +3652,10 @@ private:
                 static_assert(numStaticChannels == -1 || numStaticChannels == cuda::NumElements<InT>);
                 static_assert(cuda::NumElements<IntermediateT> == cuda::NumElements<InT>);
                 static_assert(cuda::NumElements<OutT> == cuda::NumElements<IntermediateT>);
+                // Only the 2D single-channel planar path reads these; other instantiations discard it.
+                (void)src;
+                (void)planarSrcElements;
+                (void)planarDstElements;
 
                 if constexpr (kSpatialNDim == 2)
                 {
@@ -3755,14 +3681,14 @@ private:
                             if (wideStride)
                             {
                                 setupPlanar(int64_t{}, sampleDescsGpu);
-                                RunPasses<OutT, IntermediateT, InT, int64_t, numStaticChannels>(
+                                this->template RunPasses<OutT, IntermediateT, InT, int64_t, numStaticChannels>(
                                     sampleDescsCpu, sampleDescsGpu, dstRunData, srcRunData, intermediate,
                                     intermediateMeta, numSamples, ws, stream);
                             }
                             else
                             {
                                 setupPlanar(int32_t{}, sampleDescsGpu);
-                                RunPasses<OutT, IntermediateT, InT, int32_t, numStaticChannels>(
+                                this->template RunPasses<OutT, IntermediateT, InT, int32_t, numStaticChannels>(
                                     sampleDescsCpu, sampleDescsGpu, dstRunData, srcRunData, intermediate,
                                     intermediateMeta, numSamples, ws, stream);
                             }
@@ -3776,13 +3702,13 @@ private:
                 }
                 if (wideStride)
                 {
-                    RunPasses<OutT, IntermediateT, InT, int64_t, numStaticChannels>(
+                    this->template RunPasses<OutT, IntermediateT, InT, int64_t, numStaticChannels>(
                         sampleDescsCpu, sampleDescsGpu, *dstData, *srcData, intermediate, intermediateMeta, numSamples,
                         ws, stream);
                 }
                 else
                 {
-                    RunPasses<OutT, IntermediateT, InT, int32_t, numStaticChannels>(
+                    this->template RunPasses<OutT, IntermediateT, InT, int32_t, numStaticChannels>(
                         sampleDescsCpu, sampleDescsGpu, *dstData, *srcData, intermediate, intermediateMeta, numSamples,
                         ws, stream);
                 }
@@ -4390,8 +4316,7 @@ private:
                     constexpr int kLanes = resampling::kDirectFilterContract2xLanes<WrapBaseT<BatchInWrap>>;
                     dim3          grid(utils::DivCeil(maxOutShape.x, static_cast<int>(block.x) * kLanes),
                                        utils::DivCeil(maxOutShape.y, static_cast<int>(block.y)), numSamples);
-                    resampling::DirectFilterContract2xBatchKernel<kNumStaticChannels,
-                                                                  resampling::kMaxDirectFilterSupport>
+                    resampling::DirectFilterContract2xKernel<kNumStaticChannels, resampling::kMaxDirectFilterSupport>
                         <<<grid, block, 0, stream>>>(sampleDescsGpu, outWrap, inWrap);
                     NVCV_CHECK_THROW(cudaGetLastError());
                     return true;
@@ -4415,7 +4340,7 @@ private:
                 {
                     dim3 grid(utils::DivCeil(maxOutShape.x, static_cast<int>(block.x)),
                               utils::DivCeil(maxOutShape.y, static_cast<int>(block.y)), numSamples);
-                    resampling::DirectFilterPhasedBatch2DKernel<kNumStaticChannels, resampling::kMaxDirectFilterSupport>
+                    resampling::DirectFilterPhased2DKernel<kNumStaticChannels, resampling::kMaxDirectFilterSupport>
                         <<<grid, block, PhaseTableShmSize(phaseCount), stream>>>(sampleDescsGpu, phaseCount, phaseStep,
                                                                                  outWrap, inWrap);
                     NVCV_CHECK_THROW(cudaGetLastError());
@@ -4426,7 +4351,7 @@ private:
             {
                 dim3 grid(utils::DivCeil(maxOutShape.x, static_cast<int>(block.x)),
                           utils::DivCeil(maxOutShape.y, static_cast<int>(block.y)), numSamples);
-                resampling::DirectFilterBatch2DKernel<kNumStaticChannels, resampling::kMaxDirectFilterSupport>
+                resampling::DirectFilter2DKernel<kNumStaticChannels, resampling::kMaxDirectFilterSupport>
                     <<<grid, block, 0, stream>>>(sampleDescsGpu, outWrap, inWrap);
                 NVCV_CHECK_THROW(cudaGetLastError());
                 return true;
@@ -4527,7 +4452,9 @@ private:
             static_assert(kSpatialNDim == 2 && (kNumStaticChannels == 1 || kNumStaticChannels == 3));
             if (useFixedSupport)
             {
-                if constexpr (kWhichPass == 1 && kNumStaticChannels == 1)
+                if constexpr (kWhichPass == 1 && kNumStaticChannels == 1
+                              && std::is_same_v<WrapBaseT<PassInWrap>,
+                                                float> && std::is_same_v<WrapBaseT<PassOutWrap>, __half>)
                 {
                     // Keep the padded vector loop's final increment representable.
                     constexpr int kVectorStep = kBlockDim.x * resampling::interpolate::kVertXVec;
@@ -4964,6 +4891,81 @@ private:
     }
 
     const filter::ResamplingFiltersFactory &m_filtersFactory;
+};
+
+template<int kSpatialNDim>
+class HQResizeImpl final : public IHQResizeImpl
+{
+public:
+    cvcuda::WorkspaceRequirements getWorkspaceRequirements(int numSamples, const HQResizeTensorShapeI inputShape,
+                                                           const HQResizeTensorShapeI  outputShape,
+                                                           const NVCVInterpolationType minInterpolation,
+                                                           const NVCVInterpolationType magInterpolation, bool antialias,
+                                                           const HQResizeRoiF *roi) const override
+    {
+        HQResizeRun<kSpatialNDim> resize(m_filtersFactory);
+        return resize.getWorkspaceRequirements(numSamples, inputShape, outputShape, minInterpolation, magInterpolation,
+                                               antialias, roi);
+    }
+
+    cvcuda::WorkspaceRequirements getWorkspaceRequirements(int numSamples, const HQResizeTensorShapesI inputShapes,
+                                                           const HQResizeTensorShapesI outputShapes,
+                                                           const NVCVInterpolationType minInterpolation,
+                                                           const NVCVInterpolationType magInterpolation, bool antialias,
+                                                           const HQResizeRoisF rois) const override
+    {
+        HQResizeRun<kSpatialNDim> resize(m_filtersFactory);
+        return resize.getWorkspaceRequirements(numSamples, inputShapes, outputShapes, minInterpolation,
+                                               magInterpolation, antialias, rois);
+    }
+
+    cvcuda::WorkspaceRequirements getWorkspaceRequirements(int                        maxBatchSize,
+                                                           const HQResizeTensorShapeI maxShape) const override
+    {
+        HQResizeRun<kSpatialNDim> resize(m_filtersFactory);
+        return resize.getWorkspaceRequirements(maxBatchSize, maxShape);
+    }
+
+    void operator()(cudaStream_t stream, const cvcuda::Workspace &ws, const nvcv::Tensor &src, const nvcv::Tensor &dst,
+                    const NVCVInterpolationType minInterpolation, const NVCVInterpolationType magInterpolation,
+                    bool antialias, const HQResizeRoiF *roi) override
+    {
+        CVCUDA_NVTX_RANGE(kSpatialNDim == 2 ? "cvcuda::hq_resize::HQResizeImpl2D::operator()[Tensor]"
+                                            : "cvcuda::hq_resize::HQResizeImpl3D::operator()[Tensor]");
+        HQResizeRun<kSpatialNDim> resize(m_filtersFactory);
+        resize(stream, ws, src, dst, minInterpolation, magInterpolation, antialias, roi);
+    }
+
+    void operator()(cudaStream_t stream, const cvcuda::Workspace &ws, const nvcv::ImageBatchVarShape &src,
+                    const nvcv::ImageBatchVarShape &dst, const NVCVInterpolationType minInterpolation,
+                    const NVCVInterpolationType magInterpolation, bool antialias, const HQResizeRoisF rois) override
+    {
+        CVCUDA_NVTX_RANGE(kSpatialNDim == 2 ? "cvcuda::hq_resize::HQResizeImpl2D::operator()[ImageBatchVarShape]"
+                                            : "cvcuda::hq_resize::HQResizeImpl3D::operator()[ImageBatchVarShape]");
+        if constexpr (kSpatialNDim == 2)
+        {
+            HQResizeRun<kSpatialNDim> resize(m_filtersFactory);
+            resize(stream, ws, src, dst, minInterpolation, magInterpolation, antialias, rois);
+        }
+        else
+        {
+            throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT,
+                                  "ImageBatchVarShape is only supported for 2D resize.");
+        }
+    }
+
+    void operator()(cudaStream_t stream, const cvcuda::Workspace &ws, const nvcv::TensorBatch &src,
+                    const nvcv::TensorBatch &dst, const NVCVInterpolationType minInterpolation,
+                    const NVCVInterpolationType magInterpolation, bool antialias, const HQResizeRoisF rois) override
+    {
+        CVCUDA_NVTX_RANGE(kSpatialNDim == 2 ? "cvcuda::hq_resize::HQResizeImpl2D::operator()[TensorBatch]"
+                                            : "cvcuda::hq_resize::HQResizeImpl3D::operator()[TensorBatch]");
+        HQResizeRun<kSpatialNDim> resize(m_filtersFactory);
+        resize(stream, ws, src, dst, minInterpolation, magInterpolation, antialias, rois);
+    }
+
+private:
+    filter::ResamplingFiltersFactory m_filtersFactory;
 };
 } // namespace cvcuda::priv::hq_resize::kernel
 

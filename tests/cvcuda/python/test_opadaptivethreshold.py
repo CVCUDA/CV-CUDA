@@ -68,23 +68,23 @@ def test_op_adaptivethreshold(tensor_args, adaptive_method, threshold_type):
     max_value = 127.0
     block_size = 3
     c = 2
-    input = cvcuda.Tensor(*tensor_args)
+    input_data = cvcuda.Tensor(*tensor_args)
     out = cvcuda.adaptivethreshold(
-        input, max_value, adaptive_method, threshold_type, block_size, c
+        input_data, max_value, adaptive_method, threshold_type, block_size, c
     )
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    assert out.layout == input_data.layout
+    assert out.shape == input_data.shape
+    assert out.dtype == input_data.dtype
 
-    out = cvcuda.Tensor(input.shape, input.dtype, input.layout)
+    out = cvcuda.Tensor(input_data.shape, input_data.dtype, input_data.layout)
     tmp = cvcuda.adaptivethreshold_into(
-        out, input, max_value, adaptive_method, threshold_type, block_size, c
+        out, input_data, max_value, adaptive_method, threshold_type, block_size, c
     )
     assert tmp is out
 
     stream = cvcuda.Stream()
     out = cvcuda.adaptivethreshold(
-        src=input,
+        src=input_data,
         max_value=max_value,
         adaptive_method=adaptive_method,
         threshold_type=threshold_type,
@@ -92,12 +92,12 @@ def test_op_adaptivethreshold(tensor_args, adaptive_method, threshold_type):
         c=c,
         stream=stream,
     )
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    assert out.layout == input_data.layout
+    assert out.shape == input_data.shape
+    assert out.dtype == input_data.dtype
 
     tmp = cvcuda.adaptivethreshold_into(
-        src=input,
+        src=input_data,
         dst=out,
         max_value=max_value,
         adaptive_method=adaptive_method,
@@ -146,7 +146,7 @@ def test_op_adaptivethresholdvarshape(
     num_images, img_size, adaptive_method, threshold_type, max_block_size
 ):
 
-    input = util.create_image_batch(
+    input_data = util.create_image_batch(
         num_images, cvcuda.Format.U8, size=img_size, max_random=256, rng=RNG
     )
 
@@ -182,17 +182,23 @@ def test_op_adaptivethresholdvarshape(
     )
 
     out = cvcuda.adaptivethreshold(
-        input, max_value, adaptive_method, threshold_type, max_block_size, block_size, c
+        input_data,
+        max_value,
+        adaptive_method,
+        threshold_type,
+        max_block_size,
+        block_size,
+        c,
     )
-    assert len(out) == len(input)
-    assert out.capacity == input.capacity
-    assert out.uniqueformat == input.uniqueformat
-    assert out.maxsize == input.maxsize
+    assert len(out) == len(input_data)
+    assert out.capacity == input_data.capacity
+    assert out.uniqueformat == input_data.uniqueformat
+    assert out.maxsize == input_data.maxsize
 
     stream = cvcuda.Stream()
-    out = util.clone_image_batch(input)
+    out = util.clone_image_batch(input_data)
     tmp = cvcuda.adaptivethreshold_into(
-        src=input,
+        src=input_data,
         dst=out,
         max_value=max_value,
         adaptive_method=adaptive_method,
@@ -203,10 +209,10 @@ def test_op_adaptivethresholdvarshape(
         stream=stream,
     )
     assert tmp is out
-    assert len(out) == len(input)
-    assert out.capacity == input.capacity
-    assert out.uniqueformat == input.uniqueformat
-    assert out.maxsize == input.maxsize
+    assert len(out) == len(input_data)
+    assert out.capacity == input_data.capacity
+    assert out.uniqueformat == input_data.uniqueformat
+    assert out.maxsize == input_data.maxsize
 
 
 def _adaptivethreshold_params(dtype, layout, channels):

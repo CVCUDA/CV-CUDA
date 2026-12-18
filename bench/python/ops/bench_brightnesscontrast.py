@@ -43,7 +43,9 @@ def brightnesscontrast(state):
     dtype_str = state.get_string("InOutDataType")
     dtype = get_dtype(dtype_str)
     num_channels = get_num_channels(dtype_str)
-    input_kind = get_input_kind(state.get_string("inputKind"))
+    input_kind_name = state.get_string("inputKind")
+    scalar_params = input_kind_name == "TensorScalar"
+    input_kind = "Tensor" if scalar_params else get_input_kind(input_kind_name)
     try:
         layout = state.get_string("layout")
     except (KeyError, RuntimeError):
@@ -74,13 +76,52 @@ def brightnesscontrast(state):
         if dtype in (cvcuda.Type.S32, cvcuda.Type.S64, cvcuda.Type.F64)
         else cvcuda.Type.F32
     )
-    arg_bytes = N * 4 * get_dtype_size(arg_dtype)
+    arg_bytes = 0 if scalar_params else N * 4 * get_dtype_size(arg_dtype)
     if is_fake_planar:
         state.add_global_memory_reads(3 * bytes_ + arg_bytes)
         state.add_global_memory_writes(3 * bytes_)
     else:
         state.add_global_memory_reads(bytes_ + arg_bytes)
         state.add_global_memory_writes(bytes_)
+
+    if scalar_params:
+        if layout != "NHWC" or dtype != cvcuda.Type.S64 or num_channels != 4:
+            state.skip(
+                "Scalar-clamped BrightnessContrast coverage requires NHWC S64 C4 tensors"
+            )
+            return None
+        import cupy as cp
+
+        src = create_tensor(
+            (N, H, W, num_channels),
+            dtype,
+            device_id,
+            layout="NHWC",
+            fill_mode="checkerboard",
+        )
+        # Match the C++ finite signed checkerboard; setup stays outside timing.
+        with cp.cuda.Device(device_id):
+            values = cp.asarray(src.cuda())
+            values[...] = cp.where(values == 0, -4096, 4096)
+            cp.cuda.get_current_stream().synchronize()
+        dst = create_tensor(
+            (N, H, W, num_channels), dtype, device_id, layout="NHWC", fill_mode=0
+        )
+        get_stream = create_stream_cache()
+
+        def run_scalar(launch):
+            cvcuda.brightness_contrast_into(
+                dst,
+                src,
+                1.75,
+                1.25,
+                brightness_shift=-0.5,
+                contrast_center=1024.5,
+                clamp=True,
+                stream=get_stream(launch),
+            )
+
+        return run_scalar
 
     brightness = create_tensor((N,), arg_dtype, device_id, layout="N", fill_mode="lcg")
     contrast = create_tensor((N,), arg_dtype, device_id, layout="N", fill_mode="lcg")

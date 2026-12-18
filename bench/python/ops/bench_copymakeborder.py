@@ -37,6 +37,53 @@ from python_bench_utils import (  # noqa: E402
 )
 
 
+def _copy_border_layout_options(state, layout, input_kind):
+    if layout not in ("NHWC", "NCHW", "NCHW_FAKE"):
+        state.skip(
+            "CopyMakeBorder benchmark supports only NHWC, NCHW, and NCHW_FAKE layouts"
+        )
+        return None
+
+    is_planar = layout == "NCHW"
+    is_fake_planar = layout == "NCHW_FAKE"
+    if is_fake_planar and input_kind == "VarShape":
+        state.skip("Fake-planar (NCHW_FAKE) CopyMakeBorder benchmark is tensor-only")
+        return None
+    return is_planar, is_fake_planar
+
+
+def _copy_border_memory_traffic(state, shape, dtype_str, is_fake_planar):
+    batch_count, height, width = shape
+    top = height // 2
+    left = width // 2
+
+    dtype_size = get_dtype_size(dtype_str)
+    src_bytes = batch_count * height * width * dtype_size
+    dst_bytes = batch_count * (top + height) * (left + width) * dtype_size
+    if is_fake_planar:
+        state.add_global_memory_reads(2 * src_bytes + dst_bytes)
+        state.add_global_memory_writes(src_bytes + 2 * dst_bytes)
+    else:
+        state.add_global_memory_reads(src_bytes)
+        state.add_global_memory_writes(dst_bytes)
+    return top, left
+
+
+def _copy_border_tensor_shapes(shape, num_channels, is_planar, top, left):
+    batch_count, height, width = shape
+    src_shape = (
+        (batch_count, num_channels, height, width)
+        if is_planar
+        else (batch_count, height, width, num_channels)
+    )
+    dst_shape = (
+        (batch_count, num_channels, top + height, left + width)
+        if is_planar
+        else (batch_count, top + height, left + width, num_channels)
+    )
+    return src_shape, dst_shape
+
+
 def copymakeborder(state):
     """CopyMakeBorder operator benchmark matching C++ BenchCopyMakeBorder.cpp"""
 
@@ -51,30 +98,12 @@ def copymakeborder(state):
     layout = state.get_string("layout")
     device_id = state.get_device()
 
-    if layout not in ("NHWC", "NCHW", "NCHW_FAKE"):
-        state.skip(
-            "CopyMakeBorder benchmark supports only NHWC, NCHW, and NCHW_FAKE layouts"
-        )
+    layout_flags = _copy_border_layout_options(state, layout, input_kind)
+    if layout_flags is None:
         return None
+    is_planar, is_fake_planar = layout_flags
 
-    is_planar = layout == "NCHW"
-    is_fake_planar = layout == "NCHW_FAKE"
-    if is_fake_planar and input_kind == "VarShape":
-        state.skip("Fake-planar (NCHW_FAKE) CopyMakeBorder benchmark is tensor-only")
-        return None
-
-    top = H // 2
-    left = W // 2
-
-    dtype_size = get_dtype_size(dtype_str)
-    src_bytes = N * H * W * dtype_size
-    dst_bytes = N * (top + H) * (left + W) * dtype_size
-    if is_fake_planar:
-        state.add_global_memory_reads(2 * src_bytes + dst_bytes)
-        state.add_global_memory_writes(src_bytes + 2 * dst_bytes)
-    else:
-        state.add_global_memory_reads(src_bytes)
-        state.add_global_memory_writes(dst_bytes)
+    top, left = _copy_border_memory_traffic(state, (N, H, W), dtype_str, is_fake_planar)
 
     border_value = [0.0, 0.0, 0.0, 0.0]
 
@@ -127,11 +156,8 @@ def copymakeborder(state):
         return run_fake
 
     if input_kind == "Tensor":  # Tensor mode
-        src_shape = (N, num_channels, H, W) if is_planar else (N, H, W, num_channels)
-        dst_shape = (
-            (N, num_channels, top + H, left + W)
-            if is_planar
-            else (N, top + H, left + W, num_channels)
+        src_shape, dst_shape = _copy_border_tensor_shapes(
+            (N, H, W), num_channels, is_planar, top, left
         )
         src = create_tensor(
             src_shape,

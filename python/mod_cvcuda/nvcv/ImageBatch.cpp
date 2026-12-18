@@ -302,7 +302,14 @@ void ImageBatchVarShape::submitSync(Stream &stream, int submissionDevice, Stream
     Resource::submitSync(stream, submissionDevice, retiredOwners);
     for (const std::shared_ptr<Image> &image : m_data->list)
     {
-        if (image && !image->submitSyncThrough(stream, synchronizedState, submissionDevice, retiredOwners))
+        // Test the steady-state hit here, where it inlines into the loop. submitSyncThrough() starts
+        // with the same test, but clang does not split that early return out of the large function
+        // the way GCC does, so every already-synchronized image would pay a full out-of-line call.
+        if (!image || image->isSynchronizedWith(stream, submissionDevice))
+        {
+            continue;
+        }
+        if (!image->submitSyncThrough(stream, synchronizedState, submissionDevice, retiredOwners))
         {
             image->submitSync(stream, submissionDevice, retiredOwners);
         }

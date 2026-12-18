@@ -32,6 +32,15 @@ constexpr T min = std::numeric_limits<T>::min();
 template<typename T>
 constexpr T max = std::numeric_limits<T>::max();
 
+// std::round is constexpr only as a GCC extension, so it cannot appear in the
+// non-type template arguments below on other compilers. This is the same
+// round-half-away-from-zero rule, evaluable at compile time.
+constexpr float ConstexprRound(float v)
+{
+    return v < 0 ? -static_cast<float>(static_cast<long long>(-v + 0.5f))
+                 : static_cast<float>(static_cast<long long>(v + 0.5f));
+}
+
 // ---------------------------- Testing RangeCast ------------------------------
 
 // clang-format off
@@ -60,10 +69,10 @@ NVCV_TYPED_TEST_SUITE(
     ttype::Types<signed char, ttype::Value<float4{-max<float>, -3.456f, 2.34f, max<float>}>,
                               ttype::Value<char4{-max<signed char>, -max<signed char>, max<signed char>, max<signed char>}>>,
     ttype::Types<signed char, ttype::Value<float2{-0.123f, 0.456f}>,
-                              ttype::Value<char2{static_cast<signed char>(std::round(-0.123f*max<signed char>)),
-                                                 static_cast<signed char>(std::round(0.456f*max<signed char>))}>>,
+                              ttype::Value<char2{static_cast<signed char>(ConstexprRound(-0.123f*max<signed char>)),
+                                                 static_cast<signed char>(ConstexprRound(0.456f*max<signed char>))}>>,
     ttype::Types<unsigned short, ttype::Value<float4{min<float>, -0.123f, 0.456f, 1.2f}>,
-                                 ttype::Value<ushort4{0, 0, static_cast<unsigned short>(std::round(0.456f*max<unsigned short>)),
+                                 ttype::Value<ushort4{0, 0, static_cast<unsigned short>(ConstexprRound(0.456f*max<unsigned short>)),
                                                       max<unsigned short>}>>,
     ttype::Types<int, ttype::Value<float2{-1.23f+min<int>, 123.456f+max<int>}>, ttype::Value<int2{-max<int>, max<int>}>>,
     ttype::Types<unsigned int, ttype::Value<float2{-3.3f, max<float>}>, ttype::Value<uint2{0, max<unsigned int>}>>,

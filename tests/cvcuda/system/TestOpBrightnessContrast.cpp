@@ -543,7 +543,7 @@ TYPED_TEST(OpBrightnessContrast, correct_output)
 
     auto            srcRand = MakeValueDistribution<SrcBT>();
     auto            dstRand = MakeValueDistribution<DstBT>();
-    std::mt19937_64 rng(12345);
+    std::mt19937_64 rng(12345); // NOSONAR: test data only.
 
     const int numPixels = shape.x * shape.y;
     for (int z = 0; z < shape.z; ++z)
@@ -618,7 +618,7 @@ TYPED_TEST(OpBrightnessContrast, varshape_correct_output)
     std::uniform_int_distribution randH(shape.y / 2, shape.y * 3 / 2);
     auto                          srcRand = MakeValueDistribution<SrcBT>();
     auto                          dstRand = MakeValueDistribution<DstBT>();
-    std::mt19937_64               rng(12345);
+    std::mt19937_64               rng(12345); // NOSONAR: test data only.
 
     ASSERT_EQ(sizeof(SrcType), srcImgFormat.planePixelStrideBytes(0));
     ASSERT_EQ(sizeof(DstType), dstImgFormat.planePixelStrideBytes(0));
@@ -1364,6 +1364,273 @@ TEST(OpBrightnessContrast, f64_observed_values_ieee_edges)
                                                 1);
     RunBrightnessContrastObservedValues<double>(349527, 3, true, false, BrightnessContrastValuePattern::FloatingEdges,
                                                 1);
+}
+
+static void RunBrightnessContrastVarShapePlanarF64Gold(int width, bool padded, BrightnessContrastValuePattern pattern)
+{
+    constexpr int                          channels = 3;
+    constexpr int                          height   = 3;
+    constexpr int                          samples  = BrightnessContrastObservedLayout::samples;
+    const int64_t                          row      = width * sizeof(double) + (padded ? 32 : 0);
+    const int64_t                          plane    = row * height + (padded ? 32 : 0);
+    const int64_t                          sample   = plane * channels;
+    const BrightnessContrastObservedLayout layout{width, height, channels, true, padded, row, plane, sample};
+    const size_t                           bytes = sample * samples + 32;
+    SCOPED_TRACE(testing::Message() << width << ":" << padded << ":" << static_cast<int>(pattern));
+    const nvcv::TensorShape storageShape{{static_cast<int64_t>(bytes / sizeof(double))}, "W"};
+    nvcv::Tensor            srcStorage(storageShape, nvcv::TYPE_F64);
+    nvcv::Tensor            dstStorage(storageShape, nvcv::TYPE_F64);
+    auto                    srcData = srcStorage.exportData<nvcv::TensorDataStridedCuda>();
+    auto                    dstData = dstStorage.exportData<nvcv::TensorDataStridedCuda>();
+    ASSERT_TRUE(srcData && dstData);
+    // Match the double3 planar benchmark with three independently addressed F64 planes.
+    const nvcv::ImageFormat format{nvcv::MemLayout::PL,      nvcv::TYPE_F64.dataKind(), nvcv::Swizzle::S_XYZ0,
+                                   nvcv::TYPE_F64.packing(), nvcv::TYPE_F64.packing(),  nvcv::TYPE_F64.packing()};
+    ASSERT_EQ(format.numPlanes(), channels);
+    const auto wrap = [&layout, &format](nvcv::Byte *pointer, int n)
+    {
+        nvcv::ImageDataStridedCuda::Buffer buffer{};
+        buffer.numPlanes = channels;
+        for (int c = 0; c < channels; ++c)
+            buffer.planes[c] = {layout.width, layout.height, static_cast<int>(layout.row),
+                                reinterpret_cast<NVCVByte *>(pointer) + layout.offset(n, c, 0, 0)};
+        return nvcv::ImageWrapData(nvcv::ImageDataStridedCuda{format, buffer});
+    };
+    nvcv::ImageBatchVarShape src(samples);
+    nvcv::ImageBatchVarShape dst(samples);
+    for (int n = 0; n < samples; ++n)
+    {
+        src.pushBack(wrap(srcData->basePtr(), n));
+        dst.pushBack(wrap(dstData->basePtr(), n));
+    }
+    std::vector<uint8_t> input(bytes, 0xA5);
+    FillBrightnessContrastObservedValues<double>(input, layout, pattern);
+    const auto                  args = BrightnessContrastObservedArguments<double>();
+    const std::array<double, 4> scalarArgs{1.75, 1.25, -0.5, 0.25};
+    auto                        tensorArgs = MakeBrightnessContrastArgumentTensors<double>(samples);
+    for (int column = 0; column < 4; ++column)
+        ASSERT_NO_FATAL_FAILURE(UploadBrightnessContrastObservedArguments(tensorArgs[column], column, args));
+    cvcuda::BrightnessContrast op;
+    for (int mode : {0, 1, 2})
+        for (bool inPlace : {false, true})
+        {
+            SCOPED_TRACE(testing::Message() << mode << ":" << inPlace);
+            std::vector<uint8_t> expected(bytes, 0xA5);
+            MakeBrightnessContrastObservedGold<double>(input, expected, layout, args, scalarArgs, mode);
+            ASSERT_EQ(cudaSuccess, cudaMemcpy(srcData->basePtr(), input.data(), bytes, cudaMemcpyHostToDevice));
+            ASSERT_EQ(cudaSuccess, cudaMemset(dstData->basePtr(), 0xA5, bytes));
+            ASSERT_NO_FATAL_FAILURE(
+                SubmitBrightnessContrast(op, src, inPlace ? src : dst, tensorArgs, scalarArgs, mode == 0, mode == 2));
+            ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(nullptr));
+            std::vector<uint8_t> actual(bytes);
+            ASSERT_EQ(cudaSuccess, cudaMemcpy(actual.data(), inPlace ? srcData->basePtr() : dstData->basePtr(), bytes,
+                                              cudaMemcpyDeviceToHost));
+            NormalizeBrightnessContrastNaNPayloads(expected, actual, layout);
+            EXPECT_EQ(expected, actual);
+            if (!inPlace)
+            {
+                ASSERT_EQ(cudaSuccess, cudaMemcpy(actual.data(), srcData->basePtr(), bytes, cudaMemcpyDeviceToHost));
+                EXPECT_EQ(input, actual);
+            }
+        }
+}
+
+static void RunBrightnessContrastVarShapePlanarS64Gold(int width, int channels, bool padded,
+                                                       BrightnessContrastValuePattern pattern)
+{
+    constexpr int                          height  = 3;
+    constexpr int                          samples = BrightnessContrastObservedLayout::samples;
+    const int64_t                          row     = width * sizeof(int64_t) + (padded ? 32 : 0);
+    const int64_t                          plane   = row * height + (padded ? 32 : 0);
+    const int64_t                          sample  = plane * channels;
+    const BrightnessContrastObservedLayout layout{width, height, channels, true, padded, row, plane, sample};
+    const size_t                           bytes = sample * samples + 32;
+    SCOPED_TRACE(testing::Message() << channels << ":" << width << ":" << padded << ":" << static_cast<int>(pattern));
+    const nvcv::TensorShape storageShape{{static_cast<int64_t>(bytes / sizeof(int64_t))}, "W"};
+    nvcv::Tensor            srcStorage(storageShape, nvcv::TYPE_S64);
+    nvcv::Tensor            dstStorage(storageShape, nvcv::TYPE_S64);
+    auto                    srcData = srcStorage.exportData<nvcv::TensorDataStridedCuda>();
+    auto                    dstData = dstStorage.exportData<nvcv::TensorDataStridedCuda>();
+    ASSERT_TRUE(srcData && dstData);
+    const auto packing = nvcv::TYPE_S64.packing();
+    const auto format  = [channels, packing]
+    {
+        if (channels == 1)
+        {
+            return nvcv::ImageFormat{nvcv::MemLayout::PL, nvcv::TYPE_S64.dataKind(), nvcv::Swizzle::S_X000, packing};
+        }
+        if (channels == 3)
+        {
+            return nvcv::ImageFormat{
+                nvcv::MemLayout::PL, nvcv::TYPE_S64.dataKind(), nvcv::Swizzle::S_XYZ0, packing, packing, packing};
+        }
+        return nvcv::ImageFormat{
+            nvcv::MemLayout::PL, nvcv::TYPE_S64.dataKind(), nvcv::Swizzle::S_XYZW, packing, packing, packing, packing};
+    }();
+    ASSERT_EQ(format.numPlanes(), channels);
+    const auto wrap = [&layout, &format, channels](nvcv::Byte *pointer, int n)
+    {
+        nvcv::ImageDataStridedCuda::Buffer buffer{};
+        buffer.numPlanes = channels;
+        for (int c = 0; c < channels; ++c)
+            buffer.planes[c] = {layout.width, layout.height, static_cast<int>(layout.row),
+                                reinterpret_cast<NVCVByte *>(pointer) + layout.offset(n, c, 0, 0)};
+        return nvcv::ImageWrapData(nvcv::ImageDataStridedCuda{format, buffer});
+    };
+    nvcv::ImageBatchVarShape src(samples);
+    nvcv::ImageBatchVarShape dst(samples);
+    for (int n = 0; n < samples; ++n)
+    {
+        src.pushBack(wrap(srcData->basePtr(), n));
+        dst.pushBack(wrap(dstData->basePtr(), n));
+    }
+    std::vector<uint8_t> input(bytes, 0xA5);
+    FillBrightnessContrastObservedValues<int64_t>(input, layout, pattern);
+    const auto                                       args = BrightnessContrastObservedArguments<int64_t>();
+    const std::array<double, 4>                      scalarArgs{1.75, 1.25, -0.5, 1024.5};
+    const std::array<std::array<double, 4>, samples> uniformArgs{scalarArgs, scalarArgs, scalarArgs};
+    auto tensorArgs        = MakeBrightnessContrastArgumentTensors<double>(samples);
+    auto uniformTensorArgs = MakeBrightnessContrastArgumentTensors<double>(1);
+    for (int column = 0; column < 4; ++column)
+    {
+        ASSERT_NO_FATAL_FAILURE(UploadBrightnessContrastObservedArguments(tensorArgs[column], column, args));
+        auto data = uniformTensorArgs[column].exportData<nvcv::TensorDataStridedCuda>();
+        ASSERT_TRUE(data);
+        ASSERT_EQ(cudaSuccess,
+                  cudaMemcpy(data->basePtr(), &scalarArgs[column], sizeof(double), cudaMemcpyHostToDevice));
+    }
+    cvcuda::BrightnessContrast op;
+    for (int mode : {0, 1, 2, 3})
+        for (bool inPlace : {false, true})
+        {
+            SCOPED_TRACE(testing::Message() << mode << ":" << inPlace);
+            std::vector<uint8_t> expected(bytes, 0xA5);
+            MakeBrightnessContrastObservedGold<int64_t>(input, expected, layout, mode == 3 ? uniformArgs : args,
+                                                        scalarArgs, mode == 3 ? 0 : mode);
+            ASSERT_EQ(cudaSuccess, cudaMemcpy(srcData->basePtr(), input.data(), bytes, cudaMemcpyHostToDevice));
+            ASSERT_EQ(cudaSuccess, cudaMemset(dstData->basePtr(), 0xA5, bytes));
+            ASSERT_NO_FATAL_FAILURE(SubmitBrightnessContrast(op, src, inPlace ? src : dst,
+                                                             mode == 3 ? uniformTensorArgs : tensorArgs, scalarArgs,
+                                                             mode == 0 || mode == 3, mode == 2));
+            ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(nullptr));
+            std::vector<uint8_t> actual(bytes);
+            ASSERT_EQ(cudaSuccess, cudaMemcpy(actual.data(), inPlace ? srcData->basePtr() : dstData->basePtr(), bytes,
+                                              cudaMemcpyDeviceToHost));
+            EXPECT_EQ(expected, actual);
+            if (!inPlace)
+            {
+                ASSERT_EQ(cudaSuccess, cudaMemcpy(actual.data(), srcData->basePtr(), bytes, cudaMemcpyDeviceToHost));
+                EXPECT_EQ(input, actual);
+            }
+        }
+}
+
+TEST(OpBrightnessContrast, varshape_nchw_s64_independent_gold)
+{
+    const std::array<std::pair<int, bool>, 4> geometries{
+        {{512, false}, {512, true}, {513, false}, {513, true}}
+    };
+    for (int channels : {1, 3, 4})
+        for (const auto &[width, padded] : geometries)
+            for (auto pattern : {BrightnessContrastValuePattern::TwoKeys, BrightnessContrastValuePattern::Unique,
+                                 BrightnessContrastValuePattern::MixedWarps})
+                ASSERT_NO_FATAL_FAILURE(RunBrightnessContrastVarShapePlanarS64Gold(width, channels, padded, pattern));
+}
+
+static void RunBrightnessContrastTensorS32ExactRationalGold(int channels)
+{
+    constexpr int                 samples = 3;
+    constexpr int                 height  = 3;
+    constexpr int                 width   = 513;
+    constexpr int32_t             lo      = std::numeric_limits<int32_t>::min();
+    constexpr int32_t             hi      = std::numeric_limits<int32_t>::max();
+    const std::array<int32_t, 23> values{
+        lo, lo + 1, lo + 2, -(1 << 30) - 1, -(1 << 30), -(1 << 30) + 1, -11,    -9,     -7, -3, -1, 0, 1, 3,
+        7,  9,      11,     (1 << 30) - 1,  (1 << 30),  (1 << 30) + 1,  hi - 2, hi - 1, hi};
+    const std::array<int, samples>             brightness4{2, 6, -4};
+    const std::array<int, samples>             contrast4{4, 2, 8};
+    const std::array<int, samples>             shift16{0, 8, 0};
+    const std::array<int, samples>             center{3, -5, 7};
+    std::array<std::array<double, 4>, samples> coefficients{};
+    for (int n = 0; n < samples; ++n)
+        coefficients[n] = {brightness4[n] / 4., contrast4[n] / 4., shift16[n] / 16., static_cast<double>(center[n])};
+    auto args = MakeBrightnessContrastArgumentTensors<double>(samples);
+    for (int column = 0; column < 4; ++column)
+        ASSERT_NO_FATAL_FAILURE(UploadBrightnessContrastObservedArguments(args[column], column, coefficients));
+    const auto roundGold = [](int64_t numerator)
+    {
+        // Integer magnitude/remainder arithmetic defines signed nearest-even independently
+        // of cuda::SaturateCast, the host rounding environment and floating conversions.
+        const bool    negative  = numerator < 0;
+        const int64_t magnitude = negative ? -numerator : numerator;
+        int64_t       rounded   = magnitude / 16;
+        if (const int64_t remainder = magnitude % 16; remainder > 8 || (remainder == 8 && rounded % 2 != 0))
+            ++rounded;
+        rounded = negative ? -rounded : rounded;
+        if (rounded < std::numeric_limits<int32_t>::min())
+            return std::numeric_limits<int32_t>::min();
+        if (rounded > std::numeric_limits<int32_t>::max())
+            return std::numeric_limits<int32_t>::max();
+        return static_cast<int32_t>(rounded);
+    };
+    SCOPED_TRACE(channels);
+    const nvcv::TensorShape shape{
+        {samples, height, width, channels},
+        "NHWC"
+    };
+    nvcv::Tensor src(shape, nvcv::TYPE_S32);
+    nvcv::Tensor dst(shape, nvcv::TYPE_S32);
+    auto         srcData = src.exportData<nvcv::TensorDataStridedCuda>();
+    auto         dstData = dst.exportData<nvcv::TensorDataStridedCuda>();
+    ASSERT_TRUE(srcData && dstData);
+    const size_t         srcBytes = srcData->stride(0) * samples;
+    const size_t         dstBytes = dstData->stride(0) * samples;
+    std::vector<uint8_t> input(srcBytes, 0x3D);
+    std::vector<uint8_t> gold(dstBytes, 0xA5);
+    for (int n = 0; n < samples; ++n)
+        for (int pixel = 0; pixel < height * width; ++pixel)
+            for (int c = 0; c < channels; ++c)
+            {
+                const int     y     = pixel / width;
+                const int     x     = pixel % width;
+                const int32_t value = values[(n * 7 + y * 11 + x * 13 + c * 17) % values.size()];
+                // The public affine expression is exact in double here; only its final
+                // integer rounding and saturation remain to be checked.
+                const int64_t numerator = int64_t{brightness4[n]} * contrast4[n] * value
+                                        + int64_t{brightness4[n]} * (4 - contrast4[n]) * center[n] + shift16[n];
+                const int32_t expected = roundGold(numerator);
+                const size_t  srcOffset
+                    = n * srcData->stride(0) + y * srcData->stride(1) + x * srcData->stride(2) + c * srcData->stride(3);
+                const size_t dstOffset
+                    = n * dstData->stride(0) + y * dstData->stride(1) + x * dstData->stride(2) + c * dstData->stride(3);
+                std::memcpy(input.data() + srcOffset, &value, sizeof(value));
+                std::memcpy(gold.data() + dstOffset, &expected, sizeof(expected));
+            }
+    ASSERT_EQ(cudaSuccess, cudaMemcpy(srcData->basePtr(), input.data(), srcBytes, cudaMemcpyHostToDevice));
+    ASSERT_EQ(cudaSuccess, cudaMemset(dstData->basePtr(), 0xA5, dstBytes));
+    cvcuda::BrightnessContrast op;
+    ASSERT_NO_THROW(op(nullptr, src, dst, args[0], args[1], args[2], args[3]));
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(nullptr));
+    std::vector<uint8_t> actual(dstBytes);
+    std::vector<uint8_t> sourceAfter(srcBytes);
+    ASSERT_EQ(cudaSuccess, cudaMemcpy(actual.data(), dstData->basePtr(), dstBytes, cudaMemcpyDeviceToHost));
+    ASSERT_EQ(cudaSuccess, cudaMemcpy(sourceAfter.data(), srcData->basePtr(), srcBytes, cudaMemcpyDeviceToHost));
+    EXPECT_EQ(gold, actual);
+    EXPECT_EQ(input, sourceAfter);
+}
+
+TEST(OpBrightnessContrast, tensor_nhwc_s32_exact_rational_gold)
+{
+    for (int channels : {1, 3, 4}) ASSERT_NO_FATAL_FAILURE(RunBrightnessContrastTensorS32ExactRationalGold(channels));
+}
+
+TEST(OpBrightnessContrast, varshape_nchw_f64_independent_gold)
+{
+    for (int width : {127, 128, 129, 3840})
+        for (bool padded : {false, true})
+            for (auto pattern :
+                 {BrightnessContrastValuePattern::TwoKeys, BrightnessContrastValuePattern::FloatingEdges})
+                ASSERT_NO_FATAL_FAILURE(RunBrightnessContrastVarShapePlanarF64Gold(width, padded, pattern));
 }
 
 template<typename ArgT>
@@ -2368,7 +2635,7 @@ TYPED_TEST(OpBrightnessContrast_Negative, invalid_parameters_src_dst_tensor)
 
     auto            srcRand = MakeValueDistribution<SrcBT>();
     auto            dstRand = MakeValueDistribution<DstBT>();
-    std::mt19937_64 rng(12345);
+    std::mt19937_64 rng(12345); // NOSONAR: test data only.
 
     cudaStream_t stream;
     ASSERT_EQ(cudaSuccess, cudaStreamCreate(&stream));
@@ -2413,7 +2680,7 @@ TYPED_TEST(OpBrightnessContrast_Negative, invalid_parameters_src_dst_varshape)
 
     auto            srcRand = MakeValueDistribution<SrcBT>();
     auto            dstRand = MakeValueDistribution<DstBT>();
-    std::mt19937_64 rng(12345);
+    std::mt19937_64 rng(12345); // NOSONAR: test data only.
 
     for (int z = 0; z < shapeSrc.z; ++z)
     {

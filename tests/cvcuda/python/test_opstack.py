@@ -50,23 +50,25 @@ def test_op_stack(input, dtype, number):
 
     input_tensors = []
 
-    numberOfTensors = 0
+    number_of_tensors = 0
 
     updated_input = list(input)
     for _ in range(number):
         if updated_input[2] == "NHWC" or updated_input[2] == "NCHW":
-            updated_input[0] = (random.randint(1, input[0][0]),) + input[0][
+            updated_input[0] = (
+                random.randint(1, input[0][0]),  # NOSONAR(S2245) test data only.
+            ) + input[0][
                 1:
             ]  # Update the first value
-            numberOfTensors += updated_input[0][0]
+            number_of_tensors += updated_input[0][0]
         else:
-            numberOfTensors += 1
+            number_of_tensors += 1
         input_tensor = cvcuda.Tensor(*updated_input)
         input_tensors.append(input_tensor)
 
     out = cvcuda.stack(input_tensors)
 
-    assert out.shape[0] == numberOfTensors
+    assert out.shape[0] == number_of_tensors
     assert out.dtype == input_tensors[0].dtype
 
     if input_tensors[0].shape == 3:
@@ -80,20 +82,20 @@ def test_op_stack(input, dtype, number):
         assert out.shape[3] == input_tensors[0].shape[3]
 
     # check stack into
-    outputTensorDef = list(updated_input)
+    output_tensor_def = list(updated_input)
     if updated_input[2] == "NHWC" or updated_input[2] == "NCHW":
-        outputTensorDef[0] = (numberOfTensors,) + input[0][1:]
+        output_tensor_def[0] = (number_of_tensors,) + input[0][1:]
     else:
-        outputTensorDef[0] = (numberOfTensors,) + input[0][0:]
+        output_tensor_def[0] = (number_of_tensors,) + input[0][0:]
         if updated_input[2] == "HWC":
-            outputTensorDef[2] = "NHWC"
+            output_tensor_def[2] = "NHWC"
         else:
-            outputTensorDef[2] = "NCHW"
+            output_tensor_def[2] = "NCHW"
 
-    output_tensor = cvcuda.Tensor(*outputTensorDef)
+    output_tensor = cvcuda.Tensor(*output_tensor_def)
     cvcuda.stack_into(output_tensor, input_tensors)
 
-    assert output_tensor.shape[0] == numberOfTensors
+    assert output_tensor.shape[0] == number_of_tensors
     assert output_tensor.dtype == input_tensors[0].dtype
 
     if input_tensors[0].shape == 3:
@@ -231,15 +233,17 @@ globals().update(
 def test_op_stack_tensorbatch(input, dtype, number):
     """Test stack with TensorBatch input directly."""
     input_tensors = []
-    numberOfTensors = 0
+    number_of_tensors = 0
 
     updated_input = list(input)
     for _ in range(number):
         if updated_input[2] == "NHWC" or updated_input[2] == "NCHW":
-            updated_input[0] = (random.randint(1, input[0][0]),) + input[0][1:]
-            numberOfTensors += updated_input[0][0]
+            updated_input[0] = (
+                random.randint(1, input[0][0]),  # NOSONAR(S2245) test data only.
+            ) + input[0][1:]
+            number_of_tensors += updated_input[0][0]
         else:
-            numberOfTensors += 1
+            number_of_tensors += 1
         input_tensor = cvcuda.Tensor(*updated_input)
         input_tensors.append(input_tensor)
 
@@ -251,25 +255,25 @@ def test_op_stack_tensorbatch(input, dtype, number):
     # Test stack with TensorBatch
     out = cvcuda.stack(tensor_batch)
 
-    assert out.shape[0] == numberOfTensors
+    assert out.shape[0] == number_of_tensors
     assert out.dtype == input_tensors[0].dtype
 
     # Test stack_into with TensorBatch
-    outputTensorDef = list(updated_input)
+    output_tensor_def = list(updated_input)
     if updated_input[2] == "NHWC" or updated_input[2] == "NCHW":
-        outputTensorDef[0] = (numberOfTensors,) + input[0][1:]
+        output_tensor_def[0] = (number_of_tensors,) + input[0][1:]
     else:
-        outputTensorDef[0] = (numberOfTensors,) + input[0][0:]
+        output_tensor_def[0] = (number_of_tensors,) + input[0][0:]
         if updated_input[2] == "HWC":
-            outputTensorDef[2] = "NHWC"
+            output_tensor_def[2] = "NHWC"
         else:
-            outputTensorDef[2] = "NCHW"
+            output_tensor_def[2] = "NCHW"
 
-    output_tensor = cvcuda.Tensor(*outputTensorDef)
+    output_tensor = cvcuda.Tensor(*output_tensor_def)
     tmp = cvcuda.stack_into(output_tensor, tensor_batch)
 
     assert tmp is output_tensor
-    assert output_tensor.shape[0] == numberOfTensors
+    assert output_tensor.shape[0] == number_of_tensors
     assert output_tensor.dtype == input_tensors[0].dtype
 
 

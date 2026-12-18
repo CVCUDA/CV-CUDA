@@ -26,7 +26,7 @@ def format_axis_name(name: str) -> str:
     return name
 
 
-def format_axis_value(name: str, value) -> str:
+def format_axis_value(_name: str, value) -> str:
     """Return the display value for a config axis (empty string when missing)."""
     if _is_missing(value):
         return ""

@@ -49,7 +49,7 @@ constexpr int kPillowHorizontalOutputsPerThread = 4;
 
 constexpr bool PillowWideSpanKeepsBlockBusy(int elements, int span, int block_x)
 {
-    const int threads = elements / span + (elements % span != 0);
+    const int threads = elements / span + static_cast<int>(elements % span != 0);
     const int slots   = ((threads + block_x - 1) / block_x) * block_x;
     return slots - threads <= slots / 8;
 }
@@ -108,11 +108,11 @@ inline bool PillowStorageRangeDisjointFromAll(const PillowStorageRange &output, 
     if (sourceStorage == nullptr || sourceCount == 0
         || sourceCount > std::numeric_limits<size_t>::max() / sizeof(PillowStorageRange))
         return false;
-    const auto *bytes = reinterpret_cast<const unsigned char *>(sourceStorage);
+    const auto *bytes = reinterpret_cast<const std::byte *>(sourceStorage);
     for (size_t source = 0; source < sourceCount; ++source)
     {
         PillowStorageRange input;
-        std::memcpy(&input, bytes + source * sizeof(input), sizeof(input));
+        std::memcpy(static_cast<void *>(&input), bytes + source * sizeof(input), sizeof(input));
         if (!PillowStorageRangesDisjoint(input, output))
             return false;
     }

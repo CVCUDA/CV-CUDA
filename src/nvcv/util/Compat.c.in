@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2022-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -223,19 +223,22 @@ int __xstat(int __ver, const char *__filename, struct stat *__stat_buf);
 
 #pragma GCC diagnostic pop
 
-__attribute__((weak))
+// Old glibc (e.g. 2.28 on manylinux_2_28) defines fstat64/fstat/stat as extern inline functions in
+// <sys/stat.h>. An attribute after that definition is ignored by clang (-Wignored-attributes), so
+// mark the fallbacks weak with the pragma, which both compilers apply to an already-defined symbol.
+#pragma weak fstat64
 int fstat64(int fd, struct stat64 *statbuf)
 {
    return  __fxstat64(MY_STAT_VER_LINUX, fd, statbuf);
 }
 
-__attribute__((weak))
+#pragma weak fstat
 int fstat(int fd, struct stat *statbuf)
 {
    return  __fxstat(MY_STAT_VER_LINUX, fd, statbuf);
 }
 
-__attribute__((weak))
+#pragma weak stat
 int stat(const char *restrict pathname, struct stat *restrict statbuf)
 {
    return  __xstat(MY_STAT_VER_LINUX, pathname, statbuf);
@@ -338,6 +341,13 @@ int Compat_getentropy(void *buffer, size_t length)
     {
         // getrandom returns *up to* the given amount of bytes, we have to
         // call it multiple times to fill up the entire input buffer.
+
+        // Offsetting a null pointer is undefined; report what getrandom would (EFAULT).
+        if(buffer == NULL && length > 0)
+        {
+            errno = EFAULT;
+            return -1;
+        }
 
         void *endBuffer = (uint8_t *)buffer+length;
         while(buffer < endBuffer)

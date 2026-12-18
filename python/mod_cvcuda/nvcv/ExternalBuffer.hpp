@@ -57,8 +57,9 @@ public:
      *                       lifetime of the exported view.
      */
     static py::object Create(DLPackTensor &&dlTensor, py::object wrappedObj,
-                             std::optional<cudaStream_t>              exportStream      = std::nullopt,
-                             std::shared_ptr<const StreamHandleOwner> exportStreamOwner = {});
+                             std::optional<cudaStream_t>              exportStream           = std::nullopt,
+                             std::shared_ptr<const StreamHandleOwner> exportStreamOwner      = {},
+                             bool                                     trustedOwnedAllocation = false);
 
     // Test-only helper: consume a DLPack capsule from a thread that does not
     // hold the GIL. Bound only under cvcuda._test.
@@ -140,7 +141,7 @@ public:
     const StreamHandleOwner *exportStreamOwner() const;
 #endif
 
-    explicit ExternalBuffer(DLPackTensor &&dlTensor);
+    explicit ExternalBuffer(DLPackTensor &&dlTensor, bool trustedOwnedAllocation);
     ExternalBuffer() = default;
 #ifndef NB_FREE_THREADED
     ~ExternalBuffer();

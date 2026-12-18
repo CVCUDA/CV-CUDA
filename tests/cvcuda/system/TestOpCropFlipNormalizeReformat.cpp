@@ -18,6 +18,7 @@
 #include "Definitions.hpp"
 #include "HalfTestUtils.hpp"
 #include "PlanarParityUtils.hpp"
+#include "TestUtils.hpp"
 
 #include <common/BorderUtils.hpp>
 #include <common/InterpUtils.hpp>
@@ -209,10 +210,28 @@ static void CropFlipNormalizeReformat(std::vector<uint8_t> &hDst, int, long4_16a
 constexpr uint32_t normalScale   = 0;
 constexpr uint32_t scaleIsStdDev = CVCUDA_NORMALIZE_SCALE_IS_STDDEV;
 
+static std::vector<int> MakeCropRect(RandEng &rng, nvcv::Size2D srcSize, int imageIndex, int width, int height,
+                                     bool fixedTiles)
+{
+    std::uniform_int_distribution x_dist(-3, std::min(10, srcSize.w / 10) + 1);
+    std::uniform_int_distribution y_dist(-3, std::min(10, srcSize.h / 10) + 1);
+    std::uniform_int_distribution w_dist(std::max((int)(srcSize.w * 0.8), srcSize.w - 10), srcSize.w - 1);
+    std::uniform_int_distribution h_dist(std::max((int)(srcSize.h * 0.8), srcSize.h - 10), srcSize.h - 1);
+
+    std::vector<int> cropVecTmp = {x_dist(rng), y_dist(rng), w_dist(rng), h_dist(rng)};
+    if (fixedTiles)
+    {
+        cropVecTmp
+            = {imageIndex % 2 == 0 ? -3 : 1, imageIndex % 2 == 0 ? -2 : 1, width - imageIndex, height - imageIndex};
+    }
+    return cropVecTmp;
+}
+
 template<typename T_Src, typename T_Dst, NVCVBorderType B>
 void testCropFlipNormalizeReformatPad(int width, int height, int numImages, bool scalarBase, bool scalarScale,
                                       uint32_t flags, float globalScale, float globalShift, float epsilon,
-                                      nvcv::ImageFormat fmt, nvcv::ImageFormat dst_fmt, NVCVBorderType borderMode)
+                                      nvcv::ImageFormat fmt, nvcv::ImageFormat dst_fmt, NVCVBorderType borderMode,
+                                      bool fixedTiles = false, bool planarOutput = false)
 {
     cudaStream_t stream;
     EXPECT_EQ(cudaSuccess, cudaStreamCreate(&stream));
@@ -222,7 +241,7 @@ void testCropFlipNormalizeReformatPad(int width, int height, int numImages, bool
     nvcv::ImageFormat scaleFormat = (scalarScale ? nvcv::FMT_F32 : nvcv::FMT_RGBAf32);
     int               numChannels = dst_fmt.numChannels();
 
-    std::default_random_engine rng;
+    std::default_random_engine rng; // NOSONAR: test data only.
 
     // Create input varshape
     std::uniform_int_distribution udistWidth(ScaledSize(width, 0.8), ScaledSize(width, 1.1));
@@ -242,7 +261,9 @@ void testCropFlipNormalizeReformatPad(int width, int height, int numImages, bool
     // create source images
     for (int i = 0; i < numImages; ++i)
     {
-        imgSrc.emplace_back(nvcv::Size2D{udistWidth(rng), udistHeight(rng)}, fmt);
+        const nvcv::Size2D size = fixedTiles ? nvcv::Size2D{width - i % 3, height - i % 2}
+                                             : nvcv::Size2D{udistWidth(rng), udistHeight(rng)};
+        imgSrc.emplace_back(size, fmt);
         max_out_width  = std::max(max_out_width, imgSrc[i].size().w);
         max_out_height = std::max(max_out_height, imgSrc[i].size().h);
 
@@ -280,7 +301,7 @@ void testCropFlipNormalizeReformatPad(int width, int height, int numImages, bool
     ASSERT_NE(dev, nullptr);
     for (int i = 0; i < numImages; ++i)
     {
-        flip_vec[i] = udistflip(rng);
+        flip_vec[i] = fixedTiles ? i % 4 - 1 : udistflip(rng);
     }
     ASSERT_EQ(cudaSuccess,
               cudaMemcpy(dev->basePtr(), flip_vec.data(), flip_vec.size() * sizeof(int), cudaMemcpyHostToDevice));
@@ -300,14 +321,7 @@ void testCropFlipNormalizeReformatPad(int width, int height, int numImages, bool
     std::vector<int> cropVec;
     for (int i = 0; i < numImages; i++)
     {
-        std::uniform_int_distribution x_dist(-3, std::min(10, imgSrc[i].size().w / 10) + 1);
-        std::uniform_int_distribution y_dist(-3, std::min(10, imgSrc[i].size().h / 10) + 1);
-        std::uniform_int_distribution w_dist(std::max((int)(imgSrc[i].size().w * 0.8), imgSrc[i].size().w - 10),
-                                             imgSrc[i].size().w - 1);
-        std::uniform_int_distribution h_dist(std::max((int)(imgSrc[i].size().h * 0.8), imgSrc[i].size().h - 10),
-                                             imgSrc[i].size().h - 1);
-
-        std::vector<int> cropVecTmp = {x_dist(rng), y_dist(rng), w_dist(rng), h_dist(rng)};
+        std::vector<int> cropVecTmp = MakeCropRect(rng, imgSrc[i].size(), i, width, height, fixedTiles);
 
         ASSERT_EQ(cudaSuccess, cudaMemcpy2D(cropRectAccess->sampleData(i), cropRectAccess->rowStride(),
                                             cropVecTmp.data(), cropVecTmp.size() * sizeof(int),
@@ -361,7 +375,12 @@ void testCropFlipNormalizeReformatPad(int width, int height, int numImages, bool
     }
 
     // Create output tensor
-    nvcv::Tensor imgDstTensor(numImages, {max_out_width, max_out_height}, dst_fmt);
+    const nvcv::TensorShape planarShape{
+        {numImages, numChannels, max_out_height, max_out_width},
+        "NCHW"
+    };
+    nvcv::Tensor imgDstTensor = planarOutput ? nvcv::Tensor(planarShape, dst_fmt.planeDataType(0))
+                                             : nvcv::Tensor(numImages, {max_out_width, max_out_height}, dst_fmt);
 
     // Generate test result
     cvcuda::CropFlipNormalizeReformat CropFlipNormalizeReformatOp;
@@ -577,6 +596,29 @@ TEST(OpCropFlipNormalizeReformat, valid_u16_border_dispatch)
 {
     testCropFlipNormalizeReformatPad<uint16_t, uint16_t, NVCV_BORDER_REPLICATE>(
         15, 15, 2, true, true, normalScale, 1.f, 0.f, 0.f, nvcv::FMT_U16, nvcv::FMT_U16, NVCV_BORDER_REPLICATE);
+}
+
+static void TestScalarF32TileModes(int width, bool planarOutput, uint32_t flags)
+{
+    for (bool scalarBase : {false, true})
+        for (bool scalarScale : {false, true})
+        {
+            SCOPED_TRACE(gt::Message() << width << ", planar=" << planarOutput << ", flags=" << flags
+                                       << ", base=" << scalarBase << ", scale=" << scalarScale);
+            testCropFlipNormalizeReformatPad<float, float, NVCV_BORDER_CONSTANT>(
+                width, 17, 4, scalarBase, scalarScale, flags, 1.234f, 0.3f, 1.23f, nvcv::FMT_F32, nvcv::FMT_F32,
+                NVCV_BORDER_CONSTANT, true, planarOutput);
+            testCropFlipNormalizeReformatPad<float, float, NVCV_BORDER_REFLECT101>(
+                width, 17, 4, scalarBase, scalarScale, flags, 1.234f, 0.3f, 1.23f, nvcv::FMT_F32, nvcv::FMT_F32,
+                NVCV_BORDER_REFLECT101, true, planarOutput);
+        }
+}
+
+TEST(OpCropFlipNormalizeReformat, batched_scalar_f32_tiles)
+{
+    for (int width : {31, 32, 33, 127, 128, 129, 257})
+        for (bool planarOutput : {false, true})
+            for (uint32_t flags : {normalScale, scaleIsStdDev}) TestScalarF32TileModes(width, planarOutput, flags);
 }
 
 TEST(OpCropFlipNormalizeReformat_Negative, rejects_unsupported_output_dispatch_entry)

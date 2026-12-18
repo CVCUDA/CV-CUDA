@@ -47,7 +47,7 @@ def main() -> None:
         border=cvcuda.Border.REFLECT101,
     )
     write_image(output_image, args.output)
-    # docs_tag: end_averageblur
+    # End of the averageblur sample.
     # docs_tag: end_main
 
 

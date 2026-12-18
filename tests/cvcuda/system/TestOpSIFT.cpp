@@ -154,9 +154,10 @@ static nvcv::Tensor CreateSIFTInputTensor(int3 inShape, std::string_view layout)
     throw std::invalid_argument("Unsupported SIFT input layout: " + std::string(layout));
 }
 
-static std::default_random_engine &Rng()
+static std::default_random_engine &Rng() // NOSONAR: test data only.
 {
-    static std::default_random_engine rng(0); // seed 0 to fix pseudo-randomness
+    static std::default_random_engine rng( // NOSONAR: test data only.
+        0);                                // seed 0 to fix pseudo-randomness
     return rng;
 }
 

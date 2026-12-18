@@ -54,35 +54,35 @@ import pytest
     ],
 )
 def test_op_threshold(input_args, thtype):
-    input = cvcuda.Tensor(*input_args)
+    input_data = cvcuda.Tensor(*input_args)
 
-    parameter_shape = (input.shape[0],)
+    parameter_shape = (input_data.shape[0],)
     thresh = cvcuda.Tensor(parameter_shape, cvcuda.Type.F64, "N")
     maxval = cvcuda.Tensor(parameter_shape, cvcuda.Type.F64, "N")
 
-    out = cvcuda.threshold(input, thresh, maxval, thtype)
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    out = cvcuda.threshold(input_data, thresh, maxval, thtype)
+    assert out.layout == input_data.layout
+    assert out.shape == input_data.shape
+    assert out.dtype == input_data.dtype
 
-    out = cvcuda.Tensor(input.shape, input.dtype, input.layout)
-    tmp = cvcuda.threshold_into(out, input, thresh, maxval, thtype)
+    out = cvcuda.Tensor(input_data.shape, input_data.dtype, input_data.layout)
+    tmp = cvcuda.threshold_into(out, input_data, thresh, maxval, thtype)
     assert tmp is out
 
     stream = cvcuda.Stream()
     out = cvcuda.threshold(
-        src=input,
+        src=input_data,
         thresh=thresh,
         maxval=maxval,
         type=thtype,
         stream=stream,
     )
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    assert out.layout == input_data.layout
+    assert out.shape == input_data.shape
+    assert out.dtype == input_data.dtype
 
     tmp = cvcuda.threshold_into(
-        src=input,
+        src=input_data,
         dst=out,
         thresh=thresh,
         maxval=maxval,
@@ -110,19 +110,19 @@ def test_op_threshold(input_args, thtype):
     ],
 )
 def test_op_threshold_planar(input_args, thtype):
-    input = cvcuda.Tensor(*input_args)
-    batch = input.shape[0] if input_args[2].startswith("N") else 1
+    input_data = cvcuda.Tensor(*input_args)
+    batch = input_data.shape[0] if input_args[2].startswith("N") else 1
 
     thresh = cvcuda.Tensor((batch,), cvcuda.Type.F64, "N")
     maxval = cvcuda.Tensor((batch,), cvcuda.Type.F64, "N")
 
-    out = cvcuda.threshold(input, thresh, maxval, thtype)
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    out = cvcuda.threshold(input_data, thresh, maxval, thtype)
+    assert out.layout == input_data.layout
+    assert out.shape == input_data.shape
+    assert out.dtype == input_data.dtype
 
-    out = cvcuda.Tensor(input.shape, input.dtype, input.layout)
-    tmp = cvcuda.threshold_into(out, input, thresh, maxval, thtype)
+    out = cvcuda.Tensor(input_data.shape, input_data.dtype, input_data.layout)
+    tmp = cvcuda.threshold_into(out, input_data, thresh, maxval, thtype)
     assert tmp is out
 
 
@@ -186,29 +186,29 @@ def test_op_threshold_varshape(num_images, format, min_size, max_size, thtype):
     thresh = cvcuda.Tensor(parameter_shape, cvcuda.Type.F64, "N")
     maxval = cvcuda.Tensor(parameter_shape, cvcuda.Type.F64, "N")
 
-    input = cvcuda.ImageBatchVarShape(num_images)
+    input_data = cvcuda.ImageBatchVarShape(num_images)
     output = cvcuda.ImageBatchVarShape(num_images)
-    for i in range(num_images):
-        w = randint(min_size[0], max_size[0])
-        h = randint(min_size[1], max_size[1])
+    for _ in range(num_images):
+        w = randint(min_size[0], max_size[0])  # NOSONAR(S2245) test data only.
+        h = randint(min_size[1], max_size[1])  # NOSONAR(S2245) test data only.
         img_in = cvcuda.Image([w, h], format)
-        input.pushback(img_in)
+        input_data.pushback(img_in)
         img_out = cvcuda.Image([w, h], format)
         output.pushback(img_out)
 
-    tmp = cvcuda.threshold(input, thresh, maxval, thtype)
+    tmp = cvcuda.threshold(input_data, thresh, maxval, thtype)
     assert tmp.uniqueformat is not None
     assert tmp.uniqueformat == output.uniqueformat
     for res, ref in zip(tmp, output):
         assert res.size == ref.size
         assert res.format == ref.format
 
-    tmp = cvcuda.threshold_into(output, input, thresh, maxval, thtype)
+    tmp = cvcuda.threshold_into(output, input_data, thresh, maxval, thtype)
     assert tmp is output
 
     stream = cvcuda.Stream()
     tmp = cvcuda.threshold(
-        src=input,
+        src=input_data,
         thresh=thresh,
         maxval=maxval,
         type=thtype,
@@ -221,7 +221,7 @@ def test_op_threshold_varshape(num_images, format, min_size, max_size, thtype):
         assert res.format == ref.format
 
     tmp = cvcuda.threshold_into(
-        src=input,
+        src=input_data,
         dst=output,
         thresh=thresh,
         maxval=maxval,
@@ -244,21 +244,21 @@ def test_op_threshold_varshape_planar(fmt, thtype):
     thresh = cvcuda.Tensor((num_images,), cvcuda.Type.F64, "N")
     maxval = cvcuda.Tensor((num_images,), cvcuda.Type.F64, "N")
 
-    input = cvcuda.ImageBatchVarShape(num_images)
+    input_data = cvcuda.ImageBatchVarShape(num_images)
     output = cvcuda.ImageBatchVarShape(num_images)
     for i in range(num_images):
         size = (48 + i, 32 + i)
-        input.pushback(cvcuda.Image(size, fmt))
+        input_data.pushback(cvcuda.Image(size, fmt))
         output.pushback(cvcuda.Image(size, fmt))
 
-    tmp = cvcuda.threshold(input, thresh, maxval, thtype)
+    tmp = cvcuda.threshold(input_data, thresh, maxval, thtype)
     assert tmp.uniqueformat is not None
     assert tmp.uniqueformat == output.uniqueformat
     for res, ref in zip(tmp, output, strict=True):
         assert res.size == ref.size
         assert res.format == ref.format
 
-    tmp = cvcuda.threshold_into(output, input, thresh, maxval, thtype)
+    tmp = cvcuda.threshold_into(output, input_data, thresh, maxval, thtype)
     assert tmp is output
 
 

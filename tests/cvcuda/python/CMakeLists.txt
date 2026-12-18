@@ -37,7 +37,7 @@ configure_file(cvcuda_test_python.in ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/cvcuda_te
 
 set(PYTHON_TEST_INSTDIR "${CMAKE_INSTALL_DATADIR}/python/cvcuda")
 
-install(FILES ${SOURCES} split_merge_pillow.json
+install(FILES ${SOURCES} split_merge_pillow.json pillowresize_fixtures.json.gz
         DESTINATION "${PYTHON_TEST_INSTDIR}"
         COMPONENT tests)
 

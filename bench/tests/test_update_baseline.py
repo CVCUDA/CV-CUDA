@@ -627,7 +627,7 @@ def test_stable_only_withholds_one_incomplete_row_and_imports_complete_row(
     second = configs["resize_secondary"]["baselines"][
         _case("resize_secondary", shape="2x3x4")
     ]["TESTSKU"]
-    assert first["gpu_time_us_cpp"] == 100.0
+    assert math.isclose(first["gpu_time_us_cpp"], 100.0, rel_tol=0.0, abs_tol=0.0)
     assert first["n_runs"] == 1
     assert second["gpu_time_us_cpp"] == pytest.approx(190.3)
     assert second["n_runs"] == 5
@@ -798,7 +798,7 @@ def test_stable_only_withholds_regression_and_records_it_in_summary(tmp_path, ca
     second = configs["resize_secondary"]["baselines"][
         _case("resize_secondary", shape="2x3x4")
     ]["TESTSKU"]
-    assert first["gpu_time_us_cpp"] == 100.0
+    assert math.isclose(first["gpu_time_us_cpp"], 100.0, rel_tol=0.0, abs_tol=0.0)
     assert second["gpu_time_us_cpp"] == pytest.approx(190.3)
     assert _load_operator(config_dir, "resize")["baseline_refresh_incomplete"] is True
     text = summary.read_text()
@@ -1268,8 +1268,8 @@ def test_regression_withholding_keeps_the_whole_language_pair(tmp_path):
     metrics = _load_operator(config_dir, "resize")["configs"]["resize_basic"][
         "baselines"
     ][_case("resize_basic")]["TESTSKU"]
-    assert metrics["gpu_time_us_cpp"] == 100.0
-    assert metrics["gpu_time_us_python"] == 110.0
+    assert math.isclose(metrics["gpu_time_us_cpp"], 100.0, rel_tol=0.0, abs_tol=0.0)
+    assert math.isclose(metrics["gpu_time_us_python"], 110.0, rel_tol=0.0, abs_tol=0.0)
     assert summary.read_text().count("`resize_basic`") == 2
 
 
@@ -1306,8 +1306,8 @@ def test_all_withheld_regressions_emit_warning_and_summary(tmp_path, capsys):
     metrics = resize["configs"]["resize_basic"]["baselines"][_case("resize_basic")][
         "TESTSKU"
     ]
-    assert metrics["gpu_time_us_cpp"] == 100.0
-    assert metrics["gpu_time_us_python"] == 110.0
+    assert math.isclose(metrics["gpu_time_us_cpp"], 100.0, rel_tol=0.0, abs_tol=0.0)
+    assert math.isclose(metrics["gpu_time_us_python"], 110.0, rel_tol=0.0, abs_tol=0.0)
 
 
 def test_empty_artifact_is_not_a_successful_update(tmp_path, capsys):
@@ -1542,8 +1542,8 @@ def test_update_accepts_same_key_change_within_regression_threshold(tmp_path):
     metrics = _load_operator(config_dir, "resize")["configs"]["resize_basic"][
         "baselines"
     ][case]["TESTSKU"]
-    assert metrics["gpu_time_us_cpp"] == 105.0
-    assert metrics["gpu_time_us_python"] == 115.0
+    assert math.isclose(metrics["gpu_time_us_cpp"], 105.0, rel_tol=0.0, abs_tol=0.0)
+    assert math.isclose(metrics["gpu_time_us_python"], 115.0, rel_tol=0.0, abs_tol=0.0)
 
 
 def test_update_allows_same_key_regression_with_explicit_override(tmp_path):
@@ -1558,8 +1558,8 @@ def test_update_allows_same_key_regression_with_explicit_override(tmp_path):
     metrics = _load_operator(config_dir, "resize")["configs"]["resize_basic"][
         "baselines"
     ][case]["TESTSKU"]
-    assert metrics["gpu_time_us_cpp"] == 120.0
-    assert metrics["gpu_time_us_python"] == 125.0
+    assert math.isclose(metrics["gpu_time_us_cpp"], 120.0, rel_tol=0.0, abs_tol=0.0)
+    assert math.isclose(metrics["gpu_time_us_python"], 125.0, rel_tol=0.0, abs_tol=0.0)
 
 
 def test_non_json_input_is_rejected_without_writing(tmp_path):

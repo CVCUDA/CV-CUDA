@@ -23,6 +23,8 @@
 
 #include <nvbench/nvbench.cuh>
 
+#include <limits>
+
 inline nvcv::DataType GetConvertToDataType(const std::string &dtype)
 {
     if (dtype == "uint8")
@@ -89,8 +91,74 @@ inline std::pair<double, double> GetConvertToScale(const std::string &scaleMode)
     {
         return {1.0, 0.0};
     }
+    else if (scaleMode == "limited_range")
+    {
+        return {219.0 / 255.0, 16.0};
+    }
+    else if (scaleMode == "scale255")
+    {
+        return {1.0 / 255.0, 0.0};
+    }
 
     throw std::invalid_argument("Invalid scaleMode = " + scaleMode);
+}
+
+inline bool IsConvertToPreprocessingSizeValid(const int3 &shape)
+{
+    // The expanded RGB F32 output must fit the operator's signed 32-bit allocation span.
+    return shape.x > 0 && shape.y > 0 && shape.z > 0
+        && shape.x <= std::numeric_limits<int32_t>::max() / int64_t{3 * sizeof(float)} / shape.y / shape.z;
+}
+
+template<typename T>
+inline bool ValidateConvertToBenchmark(nvbench::state &state, const int3 &shape, const std::string &layout,
+                                       const std::string &storage, const std::string &execution,
+                                       benchutils::InputKind inputKind, const std::string &outDataType)
+{
+    using BT                = typename nvcv::cuda::BaseType<T>;
+    const int  ch           = nvcv::cuda::NumElements<T>;
+    const bool isPlanar     = layout == "NCHW";
+    const bool isFakePlanar = layout == "NCHW_FAKE";
+    if (layout != "NHWC" && layout != "NCHW" && layout != "NCHW_FAKE")
+    {
+        state.skip("ConvertTo benchmark supports only NHWC, NCHW, and NCHW_FAKE layouts");
+        return false;
+    }
+    // ConvertTo is tensor-only; the native planar (NCHW) and fake-planar (NCHW_FAKE) paths are too.
+    if ((isPlanar || isFakePlanar) && inputKind != benchutils::InputKind::Tensor)
+    {
+        state.skip("Planar ConvertTo benchmark is tensor-only");
+        return false;
+    }
+
+    if (storage != "Native" && storage != "Contiguous")
+    {
+        state.skip("ConvertTo benchmark supports only Native and Contiguous storage");
+        return false;
+    }
+    if (storage == "Contiguous"
+        && (!isPlanar || inputKind != benchutils::InputKind::Tensor || ch != 3
+            || benchutils::GetDataType<BT>() != nvcv::TYPE_U8 || outDataType != "float32"))
+    {
+        state.skip("Contiguous storage requires NCHW RGB U8-to-F32 Tensor");
+        return false;
+    }
+
+    if (execution != "Sync" && execution != "BlockedCold")
+    {
+        state.skip("ConvertTo benchmark supports Sync and BlockedCold execution");
+        return false;
+    }
+    if (const bool validSize = IsConvertToPreprocessingSizeValid(shape);
+        execution == "BlockedCold"
+        && (!validSize || storage != "Contiguous" || !isPlanar || inputKind != benchutils::InputKind::Tensor
+            || !std::is_same_v<T, uchar3> || outDataType != "float32"))
+    {
+        state.skip("BlockedCold requires the contiguous planar RGB U8-to-F32 preprocessing cases");
+        return false;
+    }
+
+    return true;
 }
 
 template<typename T>
@@ -101,9 +169,14 @@ try
     auto                        outDataType = state.get_string("outDataType");
     auto                        scaleMode   = state.get_string("scaleMode");
     auto                        layout      = benchutils::GetStringParam(state, "layout", "NHWC");
+    auto                        storage     = benchutils::GetStringParam(state, "storage", "Native");
+    auto                        execution   = benchutils::GetStringParam(state, "execution", "Sync");
     const benchutils::InputKind inputKind   = benchutils::GetInputKind(state.get_string("inputKind"));
 
-    auto [alpha, beta] = GetConvertToScale(scaleMode);
+    // Not a structured binding: Clang < 16 cannot capture those in the lambdas below.
+    const std::pair<double, double> scale = GetConvertToScale(scaleMode);
+    const double                    alpha = scale.first;
+    const double                    beta  = scale.second;
 
     using BT = typename nvcv::cuda::BaseType<T>;
 
@@ -111,15 +184,8 @@ try
 
     const bool isPlanar     = layout == "NCHW";
     const bool isFakePlanar = layout == "NCHW_FAKE";
-    if (layout != "NHWC" && layout != "NCHW" && layout != "NCHW_FAKE")
+    if (!ValidateConvertToBenchmark<T>(state, shape, layout, storage, execution, inputKind, outDataType))
     {
-        state.skip("ConvertTo benchmark supports only NHWC, NCHW, and NCHW_FAKE layouts");
-        return;
-    }
-    // ConvertTo is tensor-only; the native planar (NCHW) and fake-planar (NCHW_FAKE) paths are too.
-    if ((isPlanar || isFakePlanar) && inputKind != benchutils::InputKind::Tensor)
-    {
-        state.skip("Planar ConvertTo benchmark is tensor-only");
         return;
     }
 
@@ -162,17 +228,36 @@ try
     }
     else if (inputKind == benchutils::InputKind::Tensor)
     {
+        const auto alignment = storage == "Contiguous" ? nvcv::MemAlignment{}.rowAddr(1) : nvcv::MemAlignment{};
         nvcv::Tensor src = isPlanar
-                             ? nvcv::Tensor({{shape.x, ch, shape.y, shape.z}, "NCHW"}, benchutils::GetDataType<BT>())
+                             ? nvcv::Tensor({{shape.x, ch, shape.y, shape.z}, "NCHW"}, benchutils::GetDataType<BT>(), alignment)
                              : nvcv::Tensor({{shape.x, shape.y, shape.z, ch}, "NHWC"}, benchutils::GetDataType<BT>());
         nvcv::Tensor dst = isPlanar
-                             ? nvcv::Tensor({{shape.x, ch, shape.y, shape.z}, "NCHW"}, GetConvertToDataType(outDataType))
+                             ? nvcv::Tensor({{shape.x, ch, shape.y, shape.z}, "NCHW"}, GetConvertToDataType(outDataType), alignment)
                              : nvcv::Tensor({{shape.x, shape.y, shape.z, ch}, "NHWC"}, GetConvertToDataType(outDataType));
 
+        if (storage == "Contiguous")
+        {
+            const auto srcData = src.exportData<nvcv::TensorDataStridedCuda>();
+            const auto dstData = dst.exportData<nvcv::TensorDataStridedCuda>();
+            const int64_t plane = static_cast<int64_t>(shape.y) * shape.z;
+            if (!srcData || !dstData || srcData->stride(3) != 1 || dstData->stride(3) != 4
+                || srcData->stride(2) != shape.z || dstData->stride(2) != int64_t{shape.z} * 4
+                || srcData->stride(1) != plane || dstData->stride(1) != plane * 4
+                || srcData->stride(0) != plane * ch || dstData->stride(0) != plane * ch * 4)
+            {
+                throw benchutils::InvalidBenchmarkDataError("Contiguous storage is not actually packed");
+            }
+        }
         benchutils::FillTensor<BT>(src, benchutils::CheckerboardValues<BT>());
 
-        benchutils::warmup_and_exec(state, BENCH_CONVERTTO_WARMUP_ITERATIONS,
-            [&op, &src, &dst, &alpha, &beta](cudaStream_t s) { op(s, src, dst, alpha, beta); });
+        auto run = [&op, &src, &dst, &alpha, &beta](cudaStream_t stream) {
+            op(stream, src, dst, alpha, beta);
+        };
+        if (execution == "BlockedCold")
+            benchutils::warmup_and_exec(state, BENCH_CONVERTTO_WARMUP_ITERATIONS, run, nvbench::exec_tag::no_batch);
+        else
+            benchutils::warmup_and_exec(state, BENCH_CONVERTTO_WARMUP_ITERATIONS, run);
     }
     else // zero and positive var shape means use ImageBatchVarShape
     {

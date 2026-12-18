@@ -45,6 +45,12 @@ installed toolkit version. The current CUDA 12 pins use `cu126` wheels; the
 conservative driver requirement in `versions.env` is CUDA 12.6 or newer. This
 does not establish compatibility with a CUDA 12.2 / R535 host.
 
+#### Debayer correctness
+
+Debayer's C++ tests compare CUDA output bit-for-bit with an independent CPU gold
+implementation across supported dtypes, Bayer patterns and layouts, for both
+Tensor and VarShape inputs.
+
 ### 3. Run
 
 ```bash
@@ -67,7 +73,7 @@ tests/
 ├── requirements.tests.numpy2.txt     # NumPy 2.x (Python 3.10-3.14)
 ├── requirements.tests.cu12.txt       # CuPy 14 and cuda-python for CUDA 12.x/NumPy 2
 ├── requirements.tests.cu12.numpy1.txt # CuPy 13.6 and cuda-python for CUDA 12.x/NumPy 1
-└── requirements.tests.cu13.txt       # CuPy and cuda-python for CUDA 13.x
+└── requirements.tests.cu13.txt       # CuPy, cuda-python, CUDA 13 cudart/NVRTC wheels
 ```
 
 All `requirements.tests.*.txt` files are **auto-generated** from their `.template` counterparts via `generate_requirements.sh` — do not edit them directly.

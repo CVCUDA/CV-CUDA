@@ -27,7 +27,7 @@ def test_normalize_u8_control_replaces_only_the_short_tensor_shape():
         for key, entry in configs.items()
         for case in expected_case_keys_for_entry(key, entry)
     ]
-    assert len(all_cases) == 69
+    assert len(all_cases) == 72
     assert not any(
         all(
             token in case

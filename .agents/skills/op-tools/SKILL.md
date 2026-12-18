@@ -8,14 +8,14 @@ description: Hub of the CV-CUDA op-tools bundle — the operator-lifecycle comma
 
 # op-tools
 
-One home for the CV-CUDA operator-lifecycle tooling. Every command is a thin dispatcher
+One home for the CV-CUDA operator-lifecycle tooling. Lifecycle commands are thin dispatchers
 over a deterministic checker in `tools/` and a guidance document in `.agents/guidance/`; the
 shared operating contract (checker loop, findings-first reporting, inviolables) lives in
 `reference/conventions.md`, and each command's procedure lives in `reference/<command>.md`.
 
 ## Layout
 
-The 13 per-command skills nest under `skills/` — skill discovery walks their `SKILL.md`
+The per-command skills nest under `skills/` — skill discovery walks their `SKILL.md`
 recursively, so `/make-op`, `/review-op`, … keep their names and trigger as before. The four
 verb skills `review-op`, `optimize-op`, `refactor-op`, `device-code-proof` may delegate to an
 optional internal `<verb>-worker` sub-agent; the reference docs remain the complete procedure.
@@ -35,6 +35,7 @@ optional internal `<verb>-worker` sub-agent; the reference docs remain the compl
 | `/optimize-op` | `tools/optimize_op.py` | `OPTIMIZATION_GUIDELINES.md` | Drive a performance campaign |
 | `/optimize-op-preflight` | `tools/optimize_op.py --phase preflight` | `OPTIMIZATION_GUIDELINES.md` | Readiness gate |
 | `/optimize-op-verify` | `tools/optimize_op.py --phase evidence` | `OPTIMIZATION_GUIDELINES.md` | Campaign done-gate |
+| `/model-sol` | No separate checker | `reference/optimize-op-sol.md` | Diagnose traffic, practical ceilings, and optimization headroom |
 | `/refactor-op` | `tools/refactor_op.py` | `REFACTOR_OP_GUIDELINES.md` | Redundancy reduction + parity verify |
 | `/device-code-proof` | `tools/device_code_proof.py` | `REFACTOR_OP_GUIDELINES.md` (VER-6) | No-build device-code bit-exactness evidence |
 

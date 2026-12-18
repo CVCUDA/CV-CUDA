@@ -208,6 +208,7 @@ class BatchShapesHelper
 public:
     explicit BatchShapesHelper(const nvcv::ImageBatchVarShape &batch)
         : m_ndim(2)
+        , m_numImages(batch.numImages())
     {
         // Planar (multi-plane, e.g. RGB8p) batches are processed plane-by-plane: the operator expands
         // to numImages*channels single-channel samples, so the workspace must be sized the same way.
@@ -215,6 +216,7 @@ public:
         const int32_t planes      = fmt ? fmt.numPlanes() : 1;
         const int32_t fmtChannels = fmt ? fmt.numChannels() : 1;
         const bool    planar      = planes > 1;
+        m_format                  = fmt;
         m_numChannels             = planar ? 1 : fmtChannels;
         const int32_t reps        = planar ? planes : 1;
 
@@ -295,6 +297,25 @@ public:
         return VisitExpandedTensorBatchShapes(batch, m_ndim, m_layout, compareShape) && shapeIndex == m_shapes.size();
     }
 
+    bool Matches(const nvcv::ImageBatchVarShape &batch) const
+    {
+        if (batch.numImages() != m_numImages || batch.uniqueFormat() != m_format)
+        {
+            return false;
+        }
+        const int32_t reps = m_format && m_format.numPlanes() > 1 ? m_format.numPlanes() : 1;
+        for (int imageIdx = 0; imageIdx < m_numImages; ++imageIdx)
+        {
+            const auto  size  = batch[imageIdx].size();
+            const auto &shape = m_shapes[static_cast<size_t>(imageIdx) * reps];
+            if (shape.extent[0] != size.h || shape.extent[1] != size.w)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
 private:
     static bool SameShape(const HQResizeTensorShapeI &lhs, const HQResizeTensorShapeI &rhs)
     {
@@ -318,14 +339,16 @@ private:
     nvcv::TensorLayout                m_layout;
     nvcv::DataType                    m_dtype;
     int32_t                           m_numTensors{-1};
+    nvcv::ImageFormat                 m_format;
+    int32_t                           m_numImages{-1};
 };
 
-class TensorBatchRequirementsCache
+class BatchRequirementsCache
 {
 public:
-    TensorBatchRequirementsCache(BatchShapesHelper inShapes, BatchShapesHelper outShapes,
-                                 NVCVInterpolationType minInterpolation, NVCVInterpolationType magInterpolation,
-                                 bool antialias, HQResizeRoisF rois, const cvcuda::WorkspaceRequirements &requirements)
+    BatchRequirementsCache(BatchShapesHelper inShapes, BatchShapesHelper outShapes,
+                           NVCVInterpolationType minInterpolation, NVCVInterpolationType magInterpolation,
+                           bool antialias, HQResizeRoisF rois, const cvcuda::WorkspaceRequirements &requirements)
         : m_inShapes(std::move(inShapes))
         , m_outShapes(std::move(outShapes))
         , m_minInterpolation(minInterpolation)
@@ -340,7 +363,8 @@ public:
         }
     }
 
-    bool Matches(const nvcv::TensorBatch &in, const nvcv::TensorBatch &out, NVCVInterpolationType minInterpolation,
+    template<typename BatchContainer>
+    bool Matches(const BatchContainer &in, const BatchContainer &out, NVCVInterpolationType minInterpolation,
                  NVCVInterpolationType magInterpolation, bool antialias, HQResizeRoisF rois) const
     {
         if (minInterpolation != m_minInterpolation || magInterpolation != m_magInterpolation || antialias != m_antialias
@@ -499,16 +523,7 @@ public:
                 const NVCVInterpolationType minInterpolation, const NVCVInterpolationType magInterpolation,
                 bool antialias, const HQResizeRoisF rois) const
     {
-        BatchShapesHelper inShapes(in);
-        BatchShapesHelper outShapes(out);
-        // numSamples must be the (possibly plane-expanded) shape count, not the image count, so the
-        // workspace metadata matches the operator's internal planar expansion.
-        auto              inHandle  = inShapes.NonOwningHandle();
-        auto              outHandle = outShapes.NonOwningHandle();
-        auto req = m_op.getWorkspaceRequirements(inHandle.size, inHandle, outHandle, minInterpolation, magInterpolation,
-                                                 antialias, rois);
-        auto ws  = WorkspaceCache::instance().get(req, stream);
-        m_op(stream, ws.get(), in, out, minInterpolation, magInterpolation, antialias, rois);
+        submitBatch(stream, in, out, minInterpolation, magInterpolation, antialias, rois);
     }
 
     void submit(cudaStream_t stream, const nvcv::TensorBatch &in, const nvcv::TensorBatch &out,
@@ -520,13 +535,22 @@ public:
             throw HQResizeError("Input and output batches must have the same layout");
         }
 
+        submitBatch(stream, in, out, minInterpolation, magInterpolation, antialias, rois);
+    }
+
+private:
+    template<typename BatchContainer>
+    void submitBatch(cudaStream_t stream, const BatchContainer &in, const BatchContainer &out,
+                     NVCVInterpolationType minInterpolation, NVCVInterpolationType magInterpolation, bool antialias,
+                     HQResizeRoisF rois) const
+    {
         std::optional<cvcuda::WorkspaceRequirements> req;
         {
-            std::scoped_lock lock(m_tensorBatchRequirementsMutex);
-            if (m_tensorBatchRequirements
-                && m_tensorBatchRequirements->Matches(in, out, minInterpolation, magInterpolation, antialias, rois))
+            std::scoped_lock lock(m_batchRequirementsMutex);
+            if (m_batchRequirements
+                && m_batchRequirements->Matches(in, out, minInterpolation, magInterpolation, antialias, rois))
             {
-                req = m_tensorBatchRequirements->requirements();
+                req = m_batchRequirements->requirements();
             }
         }
 
@@ -545,10 +569,10 @@ public:
             if (inHandle.size <= kMaxCachedExpandedSamples && outHandle.size <= kMaxCachedExpandedSamples
                 && rois.size <= kMaxCachedExpandedSamples)
             {
-                TensorBatchRequirementsCache entry(std::move(inShapes), std::move(outShapes), minInterpolation,
-                                                   magInterpolation, antialias, rois, *req);
-                std::scoped_lock             lock(m_tensorBatchRequirementsMutex);
-                m_tensorBatchRequirements = std::move(entry);
+                BatchRequirementsCache entry(std::move(inShapes), std::move(outShapes), minInterpolation,
+                                             magInterpolation, antialias, rois, *req);
+                std::scoped_lock       lock(m_batchRequirementsMutex);
+                m_batchRequirements = std::move(entry);
             }
         }
 
@@ -556,10 +580,9 @@ public:
         m_op(stream, ws.get(), in, out, minInterpolation, magInterpolation, antialias, rois);
     }
 
-private:
-    cvcuda::HQResize                                    m_op;
-    mutable std::mutex                                  m_tensorBatchRequirementsMutex;
-    mutable std::optional<TensorBatchRequirementsCache> m_tensorBatchRequirements;
+    cvcuda::HQResize                              m_op;
+    mutable std::mutex                            m_batchRequirementsMutex;
+    mutable std::optional<BatchRequirementsCache> m_batchRequirements;
 };
 
 template<typename Op, typename Src, typename Dst, typename Call>

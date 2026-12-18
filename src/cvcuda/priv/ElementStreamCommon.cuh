@@ -80,6 +80,33 @@ struct CarrierTraits<Carrier, std::void_t<typename Carrier::State>>
     static constexpr bool kSplitPlanes = Carrier::kSplitPlanes;
 };
 
+template<typename Carrier, typename = void>
+struct PrefersSingleRun : std::false_type
+{
+};
+
+template<typename Carrier>
+struct PrefersSingleRun<Carrier, std::void_t<decltype(Carrier::kPreferSingleRun)>>
+    : std::bool_constant<Carrier::kPreferSingleRun>
+{
+};
+
+template<typename Carrier, typename = void>
+struct IsSingleRun : std::false_type
+{
+};
+
+template<typename Carrier>
+struct IsSingleRun<Carrier, std::void_t<decltype(Carrier::kSingleRun)>> : std::bool_constant<Carrier::kSingleRun>
+{
+};
+
+template<typename Carrier>
+struct SingleRunCarrier : Carrier
+{
+    static constexpr bool kSingleRun = true;
+};
+
 inline __device__ int FlatThreadId()
 {
     return static_cast<int>(threadIdx.y * blockDim.x + threadIdx.x);
@@ -657,7 +684,11 @@ __global__ void StreamKernel(const unsigned char *__restrict__ srcBase, unsigned
     using DstVec = DstCarrier<Carrier>;
     using Traits = CarrierTraits<Carrier>;
 
-    const int32_t region = static_cast<int32_t>(blockIdx.y * blockDim.y + threadIdx.y);
+    static_assert(!IsSingleRun<Carrier>::value || !Traits::kStateful,
+                  "Single-run specialization requires a stateless carrier");
+
+    const int32_t region
+        = IsSingleRun<Carrier>::value ? 0 : static_cast<int32_t>(blockIdx.y * blockDim.y + threadIdx.y);
 
     // Stateful blocks cover one valid region with uniform (sample, plane); all threads must reach the barrier.
     typename Traits::State state{};
@@ -669,15 +700,20 @@ __global__ void StreamKernel(const unsigned char *__restrict__ srcBase, unsigned
         __syncthreads();
     }
 
-    if (region >= numRegions)
+    if constexpr (!IsSingleRun<Carrier>::value)
     {
-        return;
+        if (region >= numRegions)
+        {
+            return;
+        }
     }
 
-    const int64_t sOff
-        = static_cast<int64_t>(blockIdx.z) * srcSampleStride + static_cast<int64_t>(region) * srcRegionStride;
-    const int64_t dOff
-        = static_cast<int64_t>(blockIdx.z) * dstSampleStride + static_cast<int64_t>(region) * dstRegionStride;
+    const int64_t sOff = IsSingleRun<Carrier>::value ? 0
+                                                     : static_cast<int64_t>(blockIdx.z) * srcSampleStride
+                                                           + static_cast<int64_t>(region) * srcRegionStride;
+    const int64_t dOff = IsSingleRun<Carrier>::value ? 0
+                                                     : static_cast<int64_t>(blockIdx.z) * dstSampleStride
+                                                           + static_cast<int64_t>(region) * dstRegionStride;
 
     const SrcVec *s = reinterpret_cast<const SrcVec *>(srcBase + sOff);
     DstVec       *d = reinterpret_cast<DstVec *>(dstBase + dOff);
@@ -685,10 +721,11 @@ __global__ void StreamKernel(const unsigned char *__restrict__ srcBase, unsigned
     const int32_t sweep = static_cast<int32_t>(gridDim.x * (blockDim.x * Groups));
     const int32_t first = static_cast<int32_t>(blockIdx.x * (blockDim.x * Groups) + threadIdx.x);
 
-    const Position                threadPos{first, region, static_cast<int32_t>(blockIdx.z)};
+    const Position threadPos{first, region, IsSingleRun<Carrier>::value ? 0 : static_cast<int32_t>(blockIdx.z)};
     const CarrierContext<Carrier> ctx = MakeCarrierContext<Carrier>(param, threadPos);
 
-    for (int32_t i0 = first; !Traits::kStateful || i0 < runCarriers; i0 += sweep)
+    constexpr bool kBoundedRun = Traits::kStateful || (IsSingleRun<Carrier>::value && Groups == 1);
+    for (int32_t i0 = first; !kBoundedRun || i0 < runCarriers; i0 += sweep)
     {
         // Every load issues before any store, so a warp keeps `Groups` requests outstanding.
         SrcVec v[Groups];
@@ -711,11 +748,21 @@ __global__ void StreamKernel(const unsigned char *__restrict__ srcBase, unsigned
             {
                 if constexpr (Traits::kStateful)
                 {
-                    d[i] = Carrier::Apply(v[g], param, state);
+                    if constexpr (IsPositionAware<Carrier>::value)
+                    {
+                        d[i]
+                            = Carrier::Apply(v[g], param, state, Position{i, region, static_cast<int32_t>(blockIdx.z)});
+                    }
+                    else
+                    {
+                        d[i] = Carrier::Apply(v[g], param, state);
+                    }
                 }
                 else
                 {
-                    d[i] = ApplyCarrier<Carrier>(v[g], ctx, Position{i, region, static_cast<int32_t>(blockIdx.z)});
+                    d[i] = ApplyCarrier<Carrier>(
+                        v[g], ctx,
+                        Position{i, region, IsSingleRun<Carrier>::value ? 0 : static_cast<int32_t>(blockIdx.z)});
                 }
             }
         }
@@ -732,7 +779,15 @@ __global__ void StreamKernel(const unsigned char *__restrict__ srcBase, unsigned
         const int64_t dTail = static_cast<int64_t>(runCarriers) * static_cast<int64_t>(sizeof(DstVec));
         if constexpr (Traits::kStateful)
         {
-            Carrier::Tail(srcBase + sOff + sTail, dstBase + dOff + dTail, runTailBytes, param, state);
+            if constexpr (IsPositionAware<Carrier>::value)
+            {
+                Carrier::Tail(srcBase + sOff + sTail, dstBase + dOff + dTail, runTailBytes, param, state,
+                              Position{runCarriers, region, static_cast<int32_t>(blockIdx.z)});
+            }
+            else
+            {
+                Carrier::Tail(srcBase + sOff + sTail, dstBase + dOff + dTail, runTailBytes, param, state);
+            }
         }
         else
         {
@@ -740,7 +795,8 @@ __global__ void StreamKernel(const unsigned char *__restrict__ srcBase, unsigned
             // `runCarriers` while `ctx` was built at this thread's first carrier, so a carrier whose
             // `MakeContext` reads the position would otherwise resolve the wrong phase or parameter
             // slice. No carrier does today, and for a position-independent one this folds away.
-            const Position                tailPos{runCarriers, region, static_cast<int32_t>(blockIdx.z)};
+            const Position                tailPos{runCarriers, region,
+                                   IsSingleRun<Carrier>::value ? 0 : static_cast<int32_t>(blockIdx.z)};
             const CarrierContext<Carrier> tailCtx = MakeCarrierContext<Carrier>(param, tailPos);
             TailCarrier<Carrier>(srcBase + sOff + sTail, dstBase + dOff + dTail, runTailBytes, tailCtx, tailPos);
         }
@@ -748,7 +804,8 @@ __global__ void StreamKernel(const unsigned char *__restrict__ srcBase, unsigned
 }
 
 // Launches a plan the caller has already built and alignment-checked.
-template<int Groups, typename Carrier>
+template<int Groups, typename Carrier, int MaxSingleRunBlockWidth = kBlockThreads,
+         int64_t MaxSingleRunBytes = INT64_MAX>
 inline void LaunchPlan(cudaStream_t stream, const void *srcBase, void *dstBase, const Plan &plan,
                        typename Carrier::Param param, int maxBlocksX = 0)
 {
@@ -758,7 +815,16 @@ inline void LaunchPlan(cudaStream_t stream, const void *srcBase, void *dstBase, 
     const int32_t runCarriers = static_cast<int32_t>(plan.runBytes / kSrcCarrier);
     const int32_t runTail     = static_cast<int32_t>(plan.runBytes - static_cast<int64_t>(runCarriers) * kSrcCarrier);
 
-    const int blockW  = Traits::kStateful ? 256 : ChooseBlockWidth<Groups>(runCarriers);
+    static_assert(MaxSingleRunBlockWidth >= 32 && MaxSingleRunBlockWidth <= kBlockThreads
+                  && (MaxSingleRunBlockWidth & (MaxSingleRunBlockWidth - 1)) == 0 && MaxSingleRunBytes >= 0);
+    int blockW = Traits::kStateful ? 256 : ChooseBlockWidth<Groups>(runCarriers);
+    if constexpr (MaxSingleRunBlockWidth < kBlockThreads && PrefersSingleRun<Carrier>::value && !Traits::kStateful)
+    {
+        if (plan.numRegions == 1 && plan.numSamples == 1 && plan.runBytes <= MaxSingleRunBytes)
+        {
+            blockW = std::min(blockW, MaxSingleRunBlockWidth);
+        }
+    }
     const int blockH  = Traits::kStateful ? 1 : std::min<int>(kBlockThreads / blockW, std::max(plan.numRegions, 1));
     int64_t   blocksX = std::max<int64_t>(util::DivUp<int64_t>(runCarriers, static_cast<int64_t>(blockW) * Groups), 1);
     if constexpr (Traits::kStateful)
@@ -772,6 +838,19 @@ inline void LaunchPlan(cudaStream_t stream, const void *srcBase, void *dstBase, 
     dim3 block(static_cast<unsigned int>(blockW), static_cast<unsigned int>(blockH), 1);
     dim3 grid(static_cast<unsigned int>(blocksX), static_cast<unsigned int>(util::DivUp(plan.numRegions, blockH)),
               static_cast<unsigned int>(plan.numSamples));
+
+    if constexpr (PrefersSingleRun<Carrier>::value && !Traits::kStateful)
+    {
+        if (plan.numRegions == 1 && plan.numSamples == 1)
+        {
+            StreamKernel<Groups, SingleRunCarrier<Carrier>><<<grid, block, 0, stream>>>(
+                reinterpret_cast<const unsigned char *>(srcBase), reinterpret_cast<unsigned char *>(dstBase),
+                runCarriers, runTail, plan.numRegions, plan.regionsPerPlane, plan.srcRegionStride, plan.srcSampleStride,
+                plan.dstRegionStride, plan.dstSampleStride, param);
+            NVCV_CHECK_THROW(cudaGetLastError());
+            return;
+        }
+    }
 
     StreamKernel<Groups, Carrier><<<grid, block, 0, stream>>>(
         reinterpret_cast<const unsigned char *>(srcBase), reinterpret_cast<unsigned char *>(dstBase), runCarriers,
@@ -845,15 +924,16 @@ __host__ __device__ inline constexpr int LutTableIndex(int kTables, int i, int b
 }
 
 // Exhaustive byte tables are bit-exact only when Entry uses the same expression as the per-element path.
-template<class Table>
+template<class Table, bool Contiguous = false>
 struct LutCarrier
 {
-    static constexpr int  kTables      = Table::kTables;
-    static constexpr int  kVecs        = (kCarrierBytes % kTables == 0) ? 1 : kTables;
-    static constexpr int  kBytes       = kVecs * kCarrierBytes;
-    static constexpr bool kSupported   = true;
-    static constexpr int  kSharedBytes = kTables * 256;
-    static constexpr bool kSplitPlanes = true;
+    static constexpr int  kTables        = Table::kTables;
+    static constexpr int  kVecs          = (Contiguous || kCarrierBytes % kTables == 0) ? 1 : kTables;
+    static constexpr int  kBytes         = kVecs * kCarrierBytes;
+    static constexpr bool kPositionAware = Contiguous;
+    static constexpr bool kSupported     = true;
+    static constexpr int  kSharedBytes   = kTables * 256;
+    static constexpr bool kSplitPlanes   = true;
 
     using type  = CarrierVec<kVecs>;
     using Param = typename Table::Param;
@@ -874,25 +954,33 @@ struct LutCarrier
         return State{lut};
     }
 
-    inline static __device__ type Apply(type v, const Param &, const State &st)
+    inline static __device__ int TableIndex(int offset, int phase, int value)
     {
+        const int channel = offset % kTables + phase;
+        return (((channel >= kTables ? channel - kTables : channel) << 8) | value);
+    }
+
+    inline static __device__ type Apply(type v, const Param &, const State &st, Position pos = {})
+    {
+        const int     phase = ChannelPhase<kBytes, kTables>(pos.carrier);
         unsigned char b[kBytes];
         memcpy(b, &v, kBytes);
 #pragma unroll
         for (int i = 0; i < kBytes; ++i)
         {
-            b[i] = st.lut[LutTableIndex(kTables, i, b[i])];
+            b[i] = st.lut[TableIndex(i, phase, b[i])];
         }
         memcpy(&v, b, kBytes);
         return v;
     }
 
     inline static __device__ void Tail(const unsigned char *s, unsigned char *d, int bytes, const Param &,
-                                       const State &st)
+                                       const State &st, Position pos = {})
     {
+        const int phase = ChannelPhase<kBytes, kTables>(pos.carrier);
         for (int i = 0; i < bytes; ++i)
         {
-            d[i] = st.lut[LutTableIndex(kTables, i, s[i])];
+            d[i] = st.lut[TableIndex(i, phase, s[i])];
         }
     }
 };

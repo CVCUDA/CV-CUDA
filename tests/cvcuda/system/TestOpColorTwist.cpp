@@ -261,7 +261,7 @@ void RunColorTwistTensorPlanarParity(const int3 &shape, nvcv::ImageFormat interl
     ASSERT_TRUE(srcIAcc && dstIAcc && srcPAcc && dstPAcc);
 
     uniform_distribution<BT> rand = MakeUniformDistribution<BT>();
-    std::mt19937_64          rng(12345);
+    std::mt19937_64          rng(12345); // NOSONAR: test data only.
     const long3              hostStrides{srcSampleStr, srcRowStride, sizeof(ValueType)};
 
     for (int z = 0; z < shape.z; ++z)
@@ -326,7 +326,7 @@ void RunColorTwistVarShapePlanarParity(const int3 &shape, nvcv::ImageFormat inte
     std::uniform_int_distribution randW(ScaledSize(shape.x, 0.5), ScaledSize(shape.x, 1.5));
     std::uniform_int_distribution randH(ScaledSize(shape.y, 0.5), ScaledSize(shape.y, 1.5));
     uniform_distribution<BT>      rand = MakeUniformDistribution<BT>();
-    std::mt19937_64               rng(12345);
+    std::mt19937_64               rng(12345); // NOSONAR: test data only.
 
     for (int z = 0; z < shape.z; ++z)
     {
@@ -578,7 +578,7 @@ TYPED_TEST(OpColorTwist, correct_output)
     std::vector<uint8_t> refVec(bufSize, uint8_t{0});
 
     uniform_distribution<BT> rand = MakeUniformDistribution<BT>();
-    std::mt19937_64          rng(12345);
+    std::mt19937_64          rng(12345); // NOSONAR: test data only.
 
     for (int z = 0; z < shape.z; ++z)
     {
@@ -675,7 +675,7 @@ TYPED_TEST(OpColorTwist, varshape_correct_output)
     std::uniform_int_distribution randW(ScaledSize(shape.x, 0.5), ScaledSize(shape.x, 1.5));
     std::uniform_int_distribution randH(ScaledSize(shape.y, 0.5), ScaledSize(shape.y, 1.5));
     uniform_distribution<BT>      rand = MakeUniformDistribution<BT>();
-    std::mt19937_64               rng(12345);
+    std::mt19937_64               rng(12345); // NOSONAR: test data only.
 
     ASSERT_EQ(sizeof(ValueType), imgFormat.planePixelStrideBytes(0));
 
@@ -948,7 +948,7 @@ TEST_P(OpColorTwistVarshape_Negative, op)
 
     std::uniform_int_distribution randW(ScaledSize(24, 0.5), ScaledSize(24, 1.5));
     std::uniform_int_distribution randH(ScaledSize(24, 0.5), ScaledSize(24, 1.5));
-    std::mt19937_64               rng(12345);
+    std::mt19937_64               rng(12345); // NOSONAR: test data only.
 
     for (int i = 0; i < inputNumImages; ++i)
     {
@@ -997,7 +997,7 @@ TEST(OpColorTwistVarshape_Negative, varshape_hasDifferentFormat)
         std::vector<nvcv::Image>      imgDst;
         std::uniform_int_distribution randW(ScaledSize(24, 0.5), ScaledSize(24, 1.5));
         std::uniform_int_distribution randH(ScaledSize(24, 0.5), ScaledSize(24, 1.5));
-        std::mt19937_64               rng(12345);
+        std::mt19937_64               rng(12345); // NOSONAR: test data only.
 
         for (int i = 0; i < numberOfImages - 1; ++i)
         {

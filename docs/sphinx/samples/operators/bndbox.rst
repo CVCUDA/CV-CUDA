@@ -76,7 +76,7 @@ Bounding Box Rendering
 .. literalinclude:: ../../../../samples/operators/bndbox.py
    :language: python
    :start-after: docs_tag: begin_bndbox
-   :end-before: docs_tag: end_bndbox
+   :end-before: End of the bndbox setup sample.
    :dedent:
 
 Key points:

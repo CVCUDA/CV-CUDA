@@ -112,7 +112,7 @@ TYPED_TEST(InterpolationVarShapeWrapTest, correct_shift)
     nvcv::ImageBatchVarShape srcImageBatch(batches);
     nvcv::ImageBatchVarShape dstImageBatch(batches);
 
-    std::default_random_engine             randEng{0};
+    std::default_random_engine             randEng{0}; // NOSONAR: test data only.
     std::uniform_int_distribution          randSize{-varSize, varSize};
     std::uniform_int_distribution<uint8_t> randValues{0, 255};
 

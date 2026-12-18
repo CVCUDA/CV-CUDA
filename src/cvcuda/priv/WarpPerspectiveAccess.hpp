@@ -87,7 +87,7 @@ public:
 
     __host__ __device__ Element operator[](float3 coordinate) const
     {
-        const int     sample = static_cast<int>(coordinate.z);
+        const auto    sample = static_cast<int>(coordinate.z);
         const Sampler sampler(m_images.view(sample), m_borderValue, 0.f, 0.f, m_images.height(sample),
                               m_images.width(sample));
         return sampler[float3{coordinate.x, coordinate.y, 0.f}];

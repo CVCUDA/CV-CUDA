@@ -41,6 +41,11 @@ cvcuda_python_add_module(
     PACKAGE_DIR cvcuda
     SOURCES
         # NVCV core types
+        operators/OpDebayer.cpp
+        operators/OpLUT.cpp
+        operators/OpAlphaComposite.cpp
+        operators/OpPaste.cpp
+        operators/OpElastic.cpp
         operators/OpMerge.cpp
         operators/OpSplit.cpp
         operators/OpTvResize.cpp

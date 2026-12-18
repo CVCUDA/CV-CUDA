@@ -26,12 +26,15 @@ import cvcuda_util as util
 import cupy
 
 
+RNG = np.random.default_rng(0)
+
+
 def rand_shape(rank, low=1, high=10):
-    return np.random.randint(low=low, high=high, size=rank)
+    return RNG.integers(low=low, high=high, size=rank, dtype=int)
 
 
 def rand_cuda_buffer(dtype, rank):
-    return cupy.asarray(np.random.random(size=rand_shape(rank)).astype(dtype))
+    return cupy.asarray(RNG.random(size=rand_shape(rank)).astype(dtype))
 
 
 def random_tensors(n, dtype, rank, layout):
@@ -50,7 +53,7 @@ def test_tensorbatch_creation_works():
 
     # range must be empty
     cnt = 0
-    for i in batch:
+    for _ in batch:
         cnt += 1
     assert cnt == 0
 
@@ -83,25 +86,25 @@ def test_tensorbatch_one_tensor():
 
 def test_tensorbatch_change_layout():
     batch = cvcuda.TensorBatch(10)
-    tensorsA = random_tensors(5, np.float32, 3, "HWC")
-    batch.pushback(tensorsA)
-    assert list(batch) == tensorsA
+    tensors_a = random_tensors(5, np.float32, 3, "HWC")
+    batch.pushback(tensors_a)
+    assert list(batch) == tensors_a
     assert batch.layout == "HWC"
     assert batch.dtype == np.float32
     assert batch.ndim == 3
 
-    batch.popback(len(tensorsA))
+    batch.popback(len(tensors_a))
     assert list(batch) == []
     assert batch.layout is None
     assert batch.dtype is None
     assert batch.ndim == -1
 
-    tensorsB = [
+    tensors_b = [
         cvcuda.as_tensor(cvcuda.Image(rand_shape(2), cvcuda.Format.RGBA8))
         for _ in range(7)
     ]
-    batch.pushback(tensorsB)
-    assert list(batch) == tensorsB
+    batch.pushback(tensors_b)
+    assert list(batch) == tensors_b
     assert batch.layout == "NHWC"
     assert batch.dtype == np.uint8
     assert batch.ndim == 4
@@ -115,43 +118,43 @@ def test_tensorbatch_change_layout():
 
 def test_tensorbatch_multiply_tensors():
     N = 10
-    tensorsA = random_tensors(5, np.int16, 3, "HWC")
-    batch = cvcuda.TensorBatch(len(tensorsA) * N)
+    tensors_a = random_tensors(5, np.int16, 3, "HWC")
+    batch = cvcuda.TensorBatch(len(tensors_a) * N)
     for _ in range(N):
-        batch.pushback(tensorsA)
+        batch.pushback(tensors_a)
 
-    assert list(batch) == tensorsA * N
+    assert list(batch) == tensors_a * N
     assert batch.layout == "HWC"
     assert batch.dtype == np.int16
     assert batch.ndim == 3
 
 
 def test_tensorbatch_subscript():
-    tensorsA = random_tensors(10, np.float32, 3, "HWC")
+    tensors_a = random_tensors(10, np.float32, 3, "HWC")
     batch = cvcuda.TensorBatch(10)
-    batch.pushback(tensorsA)
+    batch.pushback(tensors_a)
 
     # test get item
     for i in range(len(batch)):
-        assert batch[i] is tensorsA[i]
+        assert batch[i] is tensors_a[i]
 
     # out of bounds subscript
     with t.raises(
         RuntimeError,
-        match=f"Cannot get tensor at index {len(tensorsA)}. Batch has only {len(tensorsA)} elements.",
+        match=f"Cannot get tensor at index {len(tensors_a)}. Batch has only {len(tensors_a)} elements.",
     ):
-        batch[len(tensorsA)]
+        batch[len(tensors_a)]
 
     # test set item
-    tensorsB = random_tensors(5, np.float32, 3, "HWC")
-    for i in range(len(tensorsB)):
-        batch[i] = tensorsB[i]
+    tensors_b = random_tensors(5, np.float32, 3, "HWC")
+    for i in range(len(tensors_b)):
+        batch[i] = tensors_b[i]
 
     for i in range(len(batch)):
-        if i < len(tensorsB):
-            assert batch[i] is tensorsB[i]
+        if i < len(tensors_b):
+            assert batch[i] is tensors_b[i]
         else:
-            assert batch[i] is tensorsA[i]
+            assert batch[i] is tensors_a[i]
 
 
 def test_tensorbatch_iterator_is_lazy_and_keeps_batch_alive():
@@ -188,7 +191,7 @@ def test_tensorbatch_wrap_buffers():
     assert batch.ndim == 3
 
     # from CUDA buffer, with layout
-    buffers = [rand_cuda_buffer(np.int16, 4) for i in range(5)]
+    buffers = [rand_cuda_buffer(np.int16, 4) for _ in range(5)]
     batch = cvcuda.as_tensors(buffers, layout="NHWC")
     assert batch.capacity == len(buffers)
     assert len(batch) == len(buffers)

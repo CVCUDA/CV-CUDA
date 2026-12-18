@@ -58,18 +58,18 @@ RNG = np.random.default_rng(0)
     ],
 )
 def test_op_bilateral_filter(tensor_args, diameter, sigma_color, sigma_space, border):
-    input = cvcuda.Tensor(*tensor_args)
+    input_tensor = cvcuda.Tensor(*tensor_args)
     out = cvcuda.bilateral_filter(
-        input, diameter, sigma_color, sigma_space, border=border
+        input_tensor, diameter, sigma_color, sigma_space, border=border
     )
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    assert out.layout == input_tensor.layout
+    assert out.shape == input_tensor.shape
+    assert out.dtype == input_tensor.dtype
 
     stream = cvcuda.Stream()
-    out = cvcuda.Tensor(input.shape, input.dtype, input.layout)
+    out = cvcuda.Tensor(input_tensor.shape, input_tensor.dtype, input_tensor.layout)
     tmp = cvcuda.bilateral_filter_into(
-        src=input,
+        src=input_tensor,
         dst=out,
         diameter=diameter,
         sigma_color=sigma_color,
@@ -78,9 +78,9 @@ def test_op_bilateral_filter(tensor_args, diameter, sigma_color, sigma_space, bo
         stream=stream,
     )
     assert tmp is out
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    assert out.layout == input_tensor.layout
+    assert out.shape == input_tensor.shape
+    assert out.dtype == input_tensor.dtype
 
 
 @pytest.mark.parametrize(
@@ -139,7 +139,7 @@ def test_op_bilateral_filtervarshape(
     border,
 ):
 
-    input = util.create_image_batch(
+    input_batch = util.create_image_batch(
         nimages, format, max_size=max_size, max_random=max_pixel, rng=RNG
     )
 
@@ -155,20 +155,20 @@ def test_op_bilateral_filtervarshape(
         (nimages), np.float32, "N", max_random=max_ss, rng=RNG
     )
     out = cvcuda.bilateral_filter(
-        input, diameter, sigma_color, sigma_space, border=border
+        input_batch, diameter, sigma_color, sigma_space, border=border
     )
 
-    assert len(out) == len(input)
-    assert out.capacity == input.capacity
-    assert out.uniqueformat == input.uniqueformat
-    assert out.maxsize == input.maxsize
+    assert len(out) == len(input_batch)
+    assert out.capacity == input_batch.capacity
+    assert out.uniqueformat == input_batch.uniqueformat
+    assert out.maxsize == input_batch.maxsize
 
     stream = cvcuda.Stream()
 
-    out = util.clone_image_batch(input)
+    out = util.clone_image_batch(input_batch)
 
     tmp = cvcuda.bilateral_filter_into(
-        src=input,
+        src=input_batch,
         dst=out,
         diameter=diameter,
         sigma_color=sigma_color,
@@ -177,10 +177,10 @@ def test_op_bilateral_filtervarshape(
         stream=stream,
     )
     assert tmp is out
-    assert len(out) == len(input)
-    assert out.capacity == input.capacity
-    assert out.uniqueformat == input.uniqueformat
-    assert out.maxsize == input.maxsize
+    assert len(out) == len(input_batch)
+    assert out.capacity == input_batch.capacity
+    assert out.uniqueformat == input_batch.uniqueformat
+    assert out.maxsize == input_batch.maxsize
 
 
 def _bilateralfilter_params(dtype, layout, channels):

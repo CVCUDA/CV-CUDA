@@ -404,3 +404,84 @@ def test_hqresize_3d_tensorbatch_cache_hit_and_invalidation():
         assert_uniform(shape_dst_array, 71)
         """
     )
+
+
+@pytest.mark.parametrize("planar", [False, True])
+def test_hqresize_varshape_cache_uses_live_shapes_formats_and_pixels(planar):
+    _run_isolated(
+        """
+        src = cvcuda.ImageBatchVarShape(3)
+        dst = cvcuda.ImageBatchVarShape(3)
+        stream = cvcuda.Stream()
+
+        for shapes, output_shapes, channels, value in [
+            ([(16, 24)], [(8, 12)], 3, 37),
+            ([(16, 24)], [(8, 12)], 3, 83),
+            ([(256, 192)], [(128, 96)], 3, 91),
+            ([(23, 31), (37, 29)], [(11, 17), (19, 13)], 3, 117),
+            ([(23, 31), (37, 29)], [(11, 17), (19, 13)], 4, 143),
+        ]:
+            if planar:
+                fmt = cvcuda.Format.RGB8p if channels == 3 else cvcuda.Format.RGBA8p
+            else:
+                fmt = cvcuda.Format.RGB8 if channels == 3 else cvcuda.Format.RGBA8
+            src.clear()
+            dst.clear()
+            inputs = []
+            outputs = []
+            for index, ((height, width), (out_height, out_width)) in enumerate(zip(shapes, output_shapes)):
+                image = cvcuda.Image((width, height), fmt)
+                inputs.append(cupy.asarray(image.cuda()))
+                inputs[-1].fill(value + index)
+                src.pushback(image)
+                output = cvcuda.Image((out_width, out_height), fmt)
+                outputs.append(cupy.asarray(output.cuda()))
+                outputs[-1].fill(0)
+                dst.pushback(output)
+            cupy.cuda.get_current_stream().synchronize()
+            for _repeat in range(2):
+                run_cubic(dst, src, stream)
+                for index, output in enumerate(outputs):
+                    assert_uniform(output, value + index)
+        """,
+        planar=planar,
+    )
+
+
+@pytest.mark.parametrize("changed_parameter", ["roi", "antialias", "interpolation"])
+def test_hqresize_varshape_cache_invalidates_parameters(changed_parameter):
+    _run_isolated(
+        """
+        src = cvcuda.ImageBatchVarShape(1)
+        dst = cvcuda.ImageBatchVarShape(1)
+        image = cvcuda.Image((256, 256), cvcuda.Format.U8)
+        pixels = cupy.asarray(image.cuda())
+        pixels[...] = cupy.arange(pixels.size, dtype=cupy.uint8).reshape(pixels.shape)
+        src.pushback(image)
+        output = cvcuda.Image((32, 32), cvcuda.Format.U8)
+        dst.pushback(output)
+        stream = cvcuda.Stream()
+        cupy.cuda.get_current_stream().synchronize()
+        options = dict(interpolation=cvcuda.Interp.LINEAR, antialias=False, roi=[(0, 0, 256, 256)])
+        if changed_parameter == "roi":
+            options["roi"] = [(120, 120, 136, 136)]
+        elif changed_parameter == "interpolation":
+            options["antialias"] = True
+        run_resize(dst, src, stream, **options)
+        if changed_parameter == "roi":
+            options["roi"] = [(0, 0, 256, 256)]
+        elif changed_parameter == "antialias":
+            options["antialias"] = True
+        else:
+            options["interpolation"] = cvcuda.Interp.LANCZOS
+        run_resize(dst, src, stream, **options)
+        actual = cupy.asnumpy(cupy.asarray(output.cuda()))
+        cvcuda.clear_cache()
+        fresh = cvcuda.ImageBatchVarShape(1)
+        fresh_image = cvcuda.Image((32, 32), cvcuda.Format.U8)
+        fresh.pushback(fresh_image)
+        run_resize(fresh, src, stream, **options)
+        numpy.testing.assert_array_equal(actual, cupy.asnumpy(cupy.asarray(fresh_image.cuda())))
+        """,
+        changed_parameter=changed_parameter,
+    )

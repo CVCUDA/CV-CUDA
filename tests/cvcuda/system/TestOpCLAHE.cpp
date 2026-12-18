@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+#include "CvtColorUtils.hpp"
 #include "Definitions.hpp"
 #include "PlanarParityUtils.hpp"
 
@@ -27,6 +28,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <random>
 
 namespace test = nvcv::test;
@@ -43,9 +45,9 @@ int Reflect101(int p, int len)
     {
         return 0;
     }
-    while (p >= len)
+    while (p < 0 || p >= len)
     {
-        p = 2 * len - p - 2;
+        p = p < 0 ? -p : 2 * len - p - 2;
     }
     return p;
 }
@@ -110,7 +112,7 @@ void StoreLut(std::vector<uint8_t> &luts, const Histogram &hist, int tileIndex, 
 }
 
 std::vector<uint8_t> RefCLAHE(const std::vector<uint8_t> &src, int width, int height, double clipLimit, int tilesX,
-                              int tilesY)
+                              int tilesY, bool fusedInterpolation = false)
 {
     const int padW     = (tilesX - (width % tilesX)) % tilesX;
     const int padH     = (tilesY - (height % tilesY)) % tilesY;
@@ -138,8 +140,8 @@ std::vector<uint8_t> RefCLAHE(const std::vector<uint8_t> &src, int width, int he
     {
         for (int x = 0; x < width; ++x)
         {
-            float gx = (float)x / (float)tileW - 0.5f;
-            float gy = (float)y / (float)tileH - 0.5f;
+            float gx = (fusedInterpolation ? (float)x * (1.f / (float)tileW) : (float)x / (float)tileW) - 0.5f;
+            float gy = (fusedInterpolation ? (float)y * (1.f / (float)tileH) : (float)y / (float)tileH) - 0.5f;
             gx       = std::min(std::max(gx, 0.0f), (float)(tilesX - 1));
             gy       = std::min(std::max(gy, 0.0f), (float)(tilesY - 1));
 
@@ -161,7 +163,12 @@ std::vector<uint8_t> RefCLAHE(const std::vector<uint8_t> &src, int width, int he
             const float w01 = (1.0f - fx) * fy;
             const float w11 = fx * fy;
 
-            const float value  = w00 * luts[idx00] + w10 * luts[idx10] + w01 * luts[idx01] + w11 * luts[idx11];
+            const float value
+                = fusedInterpolation
+                    ? std::fma(w11, static_cast<float>(luts[idx11]),
+                               std::fma(w01, static_cast<float>(luts[idx01]),
+                                        std::fma(w00, static_cast<float>(luts[idx00]), w10 * luts[idx10])))
+                    : w00 * luts[idx00] + w10 * luts[idx10] + w01 * luts[idx01] + w11 * luts[idx11];
             out[y * width + x] = (uint8_t)(value + 0.5f);
         }
     }
@@ -175,8 +182,97 @@ void ExpectNearVec(const std::vector<uint8_t> &got, const std::vector<uint8_t> &
     for (size_t i = 0; i < got.size(); ++i)
     {
         const int diff = std::abs((int)got[i] - (int)gold[i]);
-        EXPECT_LE(diff, maxAbsDiff);
+        EXPECT_LE(diff, maxAbsDiff) << "index=" << i << " got=" << static_cast<int>(got[i])
+                                    << " gold=" << static_cast<int>(gold[i]);
     }
+}
+
+void ExpectRGBCLAHE(const std::vector<uint8_t> &got, const std::vector<uint8_t> &gold, bool lumaOnly)
+{
+    if (lumaOnly)
+        // Independent CPU gold and device quantized RGB/Lab round-trips can differ by at most 1 LSB.
+        ExpectNearVec(got, gold, 1);
+    else
+        EXPECT_EQ(got, gold);
+}
+
+std::vector<uint8_t> RefRGBCLAHE(const std::vector<uint8_t> &source, int width, int height, float clip, int tilesX,
+                                 int tilesY, bool lumaOnly)
+{
+    std::vector<uint8_t> working(source.size());
+    if (lumaOnly)
+        convertRGBtoLab(working, source, static_cast<size_t>(width) * height, false, true);
+    else
+        working = source;
+    for (int channel = 0; channel < (lumaOnly ? 1 : 3); ++channel)
+    {
+        std::vector<uint8_t> plane(width * height);
+        for (size_t pixel = 0; pixel < plane.size(); ++pixel) plane[pixel] = working[3 * pixel + channel];
+        const auto equalized = RefCLAHE(plane, width, height, clip, tilesX, tilesY, true);
+        for (size_t pixel = 0; pixel < plane.size(); ++pixel) working[3 * pixel + channel] = equalized[pixel];
+    }
+    if (lumaOnly)
+    {
+        std::vector<uint8_t> result(source.size());
+        convertLabToRGB(result, working, static_cast<size_t>(width) * height, false, true);
+        return result;
+    }
+    return working;
+}
+
+std::vector<uint8_t> RGBTestInput(int width, int height, int sample)
+{
+    std::vector<uint8_t>                        source(width * height * 3);
+    const std::array<std::array<uint8_t, 3>, 8> colors{
+        {{0, 0, 0},
+         {255, 255, 255},
+         {255, 0, 0},
+         {0, 255, 0},
+         {0, 0, 255},
+         {29, 61, 103},
+         {85, 47, 12},
+         {127, 127, 127}}
+    };
+    for (int pixel = 0; pixel < width * height; ++pixel)
+    {
+        const auto &color = colors[(pixel * 7 + sample) % colors.size()];
+        std::ranges::copy(color, source.begin() + pixel * 3);
+    }
+    return source;
+}
+
+void SetRGBImagePixels(nvcv::Image &image, const std::vector<uint8_t> &source)
+{
+    const auto size   = image.size();
+    const auto format = image.format();
+    const auto planes = test::planar::DeinterleaveToPlanes(source, size.w, size.h, 3, 1);
+    auto       data   = image.exportData<nvcv::ImageDataStridedCuda>();
+    ASSERT_TRUE(data);
+    for (int plane = 0; plane < format.numPlanes(); ++plane)
+    {
+        const int   pitch  = size.w * (format.numPlanes() == 1 ? 3 : 1);
+        const auto *pixels = format.numPlanes() == 1 ? source.data() : planes.data() + plane * size.w * size.h;
+        ASSERT_EQ(cudaSuccess, cudaMemcpy2D(data->plane(plane).basePtr, data->plane(plane).rowStride, pixels, pitch,
+                                            pitch, size.h, cudaMemcpyHostToDevice));
+    }
+}
+
+void GetRGBImagePixels(const nvcv::Image &image, std::vector<uint8_t> &result)
+{
+    const auto size   = image.size();
+    const auto format = image.format();
+    result.resize(size.w * size.h * 3);
+    auto data = image.exportData<nvcv::ImageDataStridedCuda>();
+    ASSERT_TRUE(data);
+    for (int plane = 0; plane < format.numPlanes(); ++plane)
+    {
+        const int pitch  = size.w * (format.numPlanes() == 1 ? 3 : 1);
+        auto     *pixels = result.data() + plane * size.w * size.h;
+        ASSERT_EQ(cudaSuccess, cudaMemcpy2D(pixels, pitch, data->plane(plane).basePtr, data->plane(plane).rowStride,
+                                            pitch, size.h, cudaMemcpyDeviceToHost));
+    }
+    if (format.numPlanes() == 3)
+        result = test::planar::InterleaveFromPlanes(result, size.w, size.h, 3, 1);
 }
 
 void RunTensorLayoutParity(const char *interleavedLayout, const char *planarLayout, int width, int height, int batches,
@@ -273,7 +369,7 @@ TEST_P(OpCLAHE, tensor_correct_output)
     nvcv::Tensor in  = util::CreateTensor(batches, width, height, nvcv::FMT_U8);
     nvcv::Tensor out = util::CreateTensor(batches, width, height, nvcv::FMT_U8);
 
-    std::default_random_engine    rng(0);
+    std::default_random_engine    rng(0); // NOSONAR: test data only.
     std::uniform_int_distribution rand(0, 255);
     for (int i = 0; i < batches; ++i) // NOSONAR
     {
@@ -314,7 +410,7 @@ TEST(OpCLAHE, varshape_correct_output)
     std::vector<nvcv::Image>          dstImages;
     std::vector<std::vector<uint8_t>> srcVec(batches);
 
-    std::default_random_engine    rng(0);
+    std::default_random_engine    rng(0); // NOSONAR: test data only.
     std::uniform_int_distribution randVal(0, 255);
     std::uniform_int_distribution randW(31, 97);
     std::uniform_int_distribution randH(29, 111);
@@ -367,6 +463,206 @@ TEST(OpCLAHE, varshape_correct_output)
 TEST(OpCLAHEPlanar, tensor_nchw_matches_interleaved)
 {
     RunTensorLayoutParity("NHWC", "NCHW", 101, 67, 2, 2.0, 7, 9);
+}
+
+TEST(OpCLAHE, rgb_default_mode_accepts_tensor_and_varshape)
+{
+    cvcuda::CLAHE        op(1, 2, 2);
+    nvcv::Tensor         input  = util::CreateTensor(1, 17, 19, nvcv::FMT_RGB8);
+    nvcv::Tensor         output = util::CreateTensor(1, 17, 19, nvcv::FMT_RGB8);
+    std::vector<uint8_t> pixels(17 * 19 * 3, 64);
+    util::SetImageTensorFromVector<uint8_t>(input.exportData(), pixels, 0);
+    EXPECT_NO_THROW(op(nullptr, input, output, 2.f));
+
+    nvcv::ImageBatchVarShape batchInput(1);
+    nvcv::ImageBatchVarShape batchOutput(1);
+    nvcv::Image              imageInput({17, 19}, nvcv::FMT_RGB8);
+    nvcv::Image              imageOutput({17, 19}, nvcv::FMT_RGB8);
+    auto                     imageData = imageInput.exportData<nvcv::ImageDataStridedCuda>();
+    ASSERT_TRUE(imageData);
+    ASSERT_EQ(cudaSuccess, cudaMemcpy2D(imageData->plane(0).basePtr, imageData->plane(0).rowStride, pixels.data(),
+                                        17 * 3, 17 * 3, 19, cudaMemcpyHostToDevice));
+    batchInput.pushBack(imageInput);
+    batchOutput.pushBack(imageOutput);
+    EXPECT_NO_THROW(op(nullptr, batchInput, batchOutput, 2.f));
+    ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
+}
+
+TEST(OpCLAHEColor, cpu_reference_preserves_coordinate_rounding)
+{
+    for (int sample = 0; sample < 2; ++sample)
+    {
+        SCOPED_TRACE(sample);
+        const auto source = RGBTestInput(40, 24, sample);
+        const auto result = RefRGBCLAHE(source, 40, 24, 2.f, 8, 8, true);
+        const int  pixel  = sample == 0 ? 285 : 310;
+
+        // At row 7 with 3-pixel tiles, a contracted coordinate changes L=229 to L=230.
+        // The separately rounded coordinate maps this green pixel to RGB=(33,255,22).
+        EXPECT_EQ(result[3 * pixel], 33);
+        EXPECT_EQ(result[3 * pixel + 1], 255);
+        EXPECT_EQ(result[3 * pixel + 2], 22);
+    }
+}
+
+TEST(OpCLAHEColor, tensor_matches_independent_cpu_reference)
+{
+    for (bool lumaOnly : {false, true})
+    {
+        SCOPED_TRACE(lumaOnly);
+        for (const nvcv::Size2D size : {
+                 nvcv::Size2D{  1,  1},
+                 {  2,  3},
+                 { 17, 19},
+                 { 40, 24},
+                 {101, 67}
+        })
+        {
+            SCOPED_TRACE(size.w);
+            cvcuda::CLAHE op(2, 8, 8);
+            nvcv::Tensor  input  = util::CreateTensor(2, size.w, size.h, nvcv::FMT_RGB8);
+            nvcv::Tensor  output = util::CreateTensor(2, size.w, size.h, nvcv::FMT_RGB8);
+            for (int sample = 0; sample < 2; ++sample)
+            {
+                auto source = RGBTestInput(size.w, size.h, sample);
+                util::SetImageTensorFromVector<uint8_t>(input.exportData(), source, sample);
+            }
+            op(nullptr, input, output, 2.f, lumaOnly);
+            ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
+            for (int sample = 0; sample < 2; ++sample)
+            {
+                std::vector<uint8_t> result;
+                util::GetImageVectorFromTensor(output.exportData(), sample, result);
+                const auto expected
+                    = RefRGBCLAHE(RGBTestInput(size.w, size.h, sample), size.w, size.h, 2.f, 8, 8, lumaOnly);
+                ExpectRGBCLAHE(result, expected, lumaOnly);
+            }
+        }
+    }
+}
+
+TEST(OpCLAHEColor, tensor_planar_u8_matches_independent_cpu_reference)
+{
+    constexpr int           width   = 17;
+    constexpr int           height  = 19;
+    constexpr int           samples = 2;
+    const nvcv::TensorShape shape({samples, 3, height, width}, "NCHW");
+    nvcv::Tensor            input(shape, nvcv::TYPE_U8);
+    nvcv::Tensor            output(shape, nvcv::TYPE_U8);
+    for (int sample = 0; sample < samples; ++sample)
+    {
+        auto source = test::planar::DeinterleaveToPlanes(RGBTestInput(width, height, sample), width, height, 3, 1);
+        util::SetImageTensorFromVector<uint8_t>(input.exportData(), source, sample);
+    }
+    cvcuda::CLAHE op(samples, 7, 9);
+    for (bool lumaOnly : {false, true})
+    {
+        SCOPED_TRACE(lumaOnly);
+        op(nullptr, input, output, 2.f, lumaOnly);
+        ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
+        for (int sample = 0; sample < samples; ++sample)
+        {
+            std::vector<uint8_t> planes;
+            util::GetImageVectorFromTensor(output.exportData(), sample, planes);
+            const auto result   = test::planar::InterleaveFromPlanes(planes, width, height, 3, 1);
+            const auto expected = RefRGBCLAHE(RGBTestInput(width, height, sample), width, height, 2.f, 7, 9, lumaOnly);
+            ExpectRGBCLAHE(result, expected, lumaOnly);
+        }
+    }
+}
+
+TEST(OpCLAHEColor, tensor_and_varshape_native_planar_are_bit_exact)
+{
+    for (bool lumaOnly : {false, true})
+    {
+        SCOPED_TRACE(lumaOnly);
+        test::planar::RunTensorParity(nvcv::FMT_RGB8p, nvcv::FMT_RGB8, 101, 67, 101, 67, 2,
+                                      [lumaOnly](cudaStream_t stream, const nvcv::Tensor &source,
+                                                 const nvcv::Tensor &destination, nvcv::ImageFormat)
+                                      {
+                                          cvcuda::CLAHE op(2, 7, 9);
+                                          op(stream, source, destination, 2.f, lumaOnly);
+                                      });
+        test::planar::RunVarShapeParity(nvcv::FMT_RGB8p, nvcv::FMT_RGB8,
+                                        std::vector<nvcv::Size2D>{
+                                            { 1,  1},
+                                            { 2,  3},
+                                            {17, 19},
+                                            {40, 24}
+        },
+                                        std::vector<nvcv::Size2D>{{1, 1}, {2, 3}, {17, 19}, {40, 24}},
+                                        [lumaOnly](cudaStream_t stream, const nvcv::ImageBatchVarShape &source,
+                                                   const nvcv::ImageBatchVarShape &destination, nvcv::ImageFormat)
+                                        {
+                                            cvcuda::CLAHE op(4, 8, 8);
+                                            op(stream, source, destination, 2.f, lumaOnly);
+                                        });
+    }
+}
+
+TEST(OpCLAHEColor, varshape_matches_independent_cpu_reference)
+{
+    for (bool lumaOnly : {false, true})
+    {
+        for (auto format : {nvcv::FMT_RGB8, nvcv::FMT_RGB8p})
+        {
+            std::vector<nvcv::Image>        sourceImages;
+            std::vector<nvcv::Image>        destinationImages;
+            const std::vector<nvcv::Size2D> sizes{
+                { 1,  1},
+                { 2,  3},
+                {17, 19},
+                {40, 24}
+            };
+            for (size_t sample = 0; sample < sizes.size(); ++sample)
+            {
+                const auto size = sizes[sample];
+                sourceImages.emplace_back(size, format);
+                destinationImages.emplace_back(size, format);
+                const auto source = RGBTestInput(size.w, size.h, static_cast<int>(sample));
+                ASSERT_NO_FATAL_FAILURE(SetRGBImagePixels(sourceImages.back(), source));
+            }
+            nvcv::ImageBatchVarShape source(4);
+            nvcv::ImageBatchVarShape destination(4);
+            source.pushBack(sourceImages.begin(), sourceImages.end());
+            destination.pushBack(destinationImages.begin(), destinationImages.end());
+            cvcuda::CLAHE op(4, 8, 8);
+            op(nullptr, source, destination, 2.f, lumaOnly);
+            ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
+            for (size_t sample = 0; sample < sizes.size(); ++sample)
+            {
+                const auto           size = sizes[sample];
+                std::vector<uint8_t> result;
+                ASSERT_NO_FATAL_FAILURE(GetRGBImagePixels(destinationImages[sample], result));
+                const auto expected = RefRGBCLAHE(RGBTestInput(size.w, size.h, static_cast<int>(sample)), size.w,
+                                                  size.h, 2.f, 8, 8, lumaOnly);
+                ExpectRGBCLAHE(result, expected, lumaOnly);
+            }
+        }
+    }
+}
+
+TEST(OpCLAHEColor, explicit_mode_and_nonfinite_clip_validation)
+{
+    cvcuda::CLAHE op(1, 8, 8);
+    nvcv::Tensor  input  = util::CreateTensor(1, 17, 19, nvcv::FMT_RGB8);
+    nvcv::Tensor  output = util::CreateTensor(1, 17, 19, nvcv::FMT_RGB8);
+    for (int mode : {-1, 2})
+        EXPECT_EQ(NVCV_ERROR_INVALID_ARGUMENT,
+                  cvcudaCLAHESubmitEx(op.handle(), nullptr, input.handle(), output.handle(), 2.f, mode));
+    nvcv::ImageBatchVarShape source(1);
+    nvcv::ImageBatchVarShape destination(1);
+    source.pushBack(nvcv::Image({17, 19}, nvcv::FMT_RGB8));
+    destination.pushBack(nvcv::Image({17, 19}, nvcv::FMT_RGB8));
+    for (float clip : {std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()})
+    {
+        EXPECT_EQ(NVCV_ERROR_INVALID_ARGUMENT,
+                  cvcudaCLAHESubmitEx(op.handle(), nullptr, input.handle(), output.handle(), clip, 1));
+        EXPECT_EQ(NVCV_ERROR_INVALID_ARGUMENT,
+                  cvcudaCLAHEVarShapeSubmitEx(op.handle(), nullptr, source.handle(), destination.handle(), clip, 1));
+    }
+    EXPECT_EQ(NVCV_ERROR_INVALID_ARGUMENT,
+              cvcudaCLAHEVarShapeSubmitEx(op.handle(), nullptr, source.handle(), destination.handle(), 2.f, 2));
 }
 
 TEST(OpCLAHEPlanar, tensor_chw_matches_interleaved)
@@ -522,10 +818,10 @@ TEST(OpCLAHE_Negative, tensor_and_varshape_validation_edges)
     }
     {
         std::vector<nvcv::Image> srcImages{
-            nvcv::Image{{32, 32}, nvcv::FMT_RGB8}
+            nvcv::Image{{32, 32}, nvcv::FMT_RGBA8}
         };
         std::vector<nvcv::Image> dstImages{
-            nvcv::Image{{32, 32}, nvcv::FMT_RGB8}
+            nvcv::Image{{32, 32}, nvcv::FMT_RGBA8}
         };
         nvcv::ImageBatchVarShape src(1);
         nvcv::ImageBatchVarShape dst(1);
@@ -543,8 +839,8 @@ TEST(OpCLAHE_Negative, invalid_input_format_or_type)
     cvcuda::CLAHE op(2, 8, 8);
 
     {
-        nvcv::Tensor in  = util::CreateTensor(2, 32, 32, nvcv::FMT_RGB8);
-        nvcv::Tensor out = util::CreateTensor(2, 32, 32, nvcv::FMT_RGB8);
+        nvcv::Tensor in  = util::CreateTensor(2, 32, 32, nvcv::FMT_RGBA8);
+        nvcv::Tensor out = util::CreateTensor(2, 32, 32, nvcv::FMT_RGBA8);
         EXPECT_EQ(NVCV_ERROR_INVALID_ARGUMENT,
                   nvcv::ProtectCall([&op, &stream, &in, &out] { op(stream, in, out, 40.0); }));
     }

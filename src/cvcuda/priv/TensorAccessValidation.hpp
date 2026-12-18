@@ -123,17 +123,15 @@ inline void RequirePerImageParam(const nvcv::TensorDataStridedCuda &data, nvcv::
 
     const bool packedForm = data.rank() == 1 && dtype == packed;
 
-    const bool splitForm = data.rank() == 2 && data.shape(1) == components && dtype.numChannels() == 1
-                        && dtype.dataKind() == packed.dataKind()
-                        && dtype.bitsPerChannel()[0] == packed.bitsPerChannel()[0];
-
-    if (!packedForm && !splitForm)
+    if (const bool splitForm = data.rank() == 2 && data.shape(1) == components && dtype.numChannels() == 1
+                            && dtype.dataKind() == packed.dataKind()
+                            && dtype.bitsPerChannel()[0] == packed.bitsPerChannel()[0];
+        !packedForm && !splitForm)
     {
         throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT,
                               "%s must be a rank-1 %s tensor or a rank-2 (N, %d) tensor of its element type, got "
                               "rank-%d %s",
-                              name, nvcvDataTypeGetName(packed), components, (int)data.rank(),
-                              nvcvDataTypeGetName(dtype));
+                              name, nvcvDataTypeGetName(packed), components, data.rank(), nvcvDataTypeGetName(dtype));
     }
 
     if (data.shape(0) < numImages)
@@ -151,12 +149,12 @@ inline void RequirePerImageParam(const nvcv::TensorDataStridedCuda &data, nvcv::
 class ImageHandleBatch
 {
 public:
-    ImageHandleBatch(NVCVImageBatchHandle batch, int32_t numImages)
+    ImageHandleBatch(NVCVImageBatchHandle batch, int32_t numImages, int32_t begIndex = 0)
         : m_handles(numImages > 0 ? static_cast<size_t>(numImages) : 0u)
     {
         if (numImages > 0)
         {
-            nvcv::detail::CheckThrow(nvcvImageBatchVarShapeGetImages(batch, 0, m_handles.data(), numImages));
+            nvcv::detail::CheckThrow(nvcvImageBatchVarShapeGetImages(batch, begIndex, m_handles.data(), numImages));
         }
     }
 
@@ -178,7 +176,8 @@ public:
 
     nvcv::Size2D size(int32_t index) const
     {
-        int32_t width = 0, height = 0;
+        int32_t width  = 0;
+        int32_t height = 0;
         nvcv::detail::CheckThrow(nvcvImageGetSize(m_handles[index], &width, &height));
         return {width, height};
     }
@@ -258,7 +257,8 @@ inline void RequireSameVarShapeImageSizes(const nvcv::ImageBatchVarShape &in, co
 
     for (int32_t i = 0; i < numImages; ++i)
     {
-        const nvcv::Size2D inSize = inHandles.size(i), outSize = outHandles.size(i);
+        const nvcv::Size2D inSize  = inHandles.size(i);
+        const nvcv::Size2D outSize = outHandles.size(i);
 
         if (inSize != outSize)
         {

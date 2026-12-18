@@ -134,7 +134,12 @@ def _stage_source(root: Path, *, flat: bool) -> Path:
         )
     )
     (config / "operators" / "resize.json").write_text(json.dumps(_operator_document()))
-    for filename in ("sku_map.json", "load_config.py", "axis_order.py"):
+    for filename in (
+        "sku_map.json",
+        "load_config.py",
+        "axis_order.py",
+        "workload_axes.py",
+    ):
         (config / filename).write_text(
             "{}\n" if filename.endswith(".json") else "# helper\n"
         )
@@ -168,6 +173,7 @@ def test_stage_benchmark_harness_supports_source_and_installed_layout(tmp_path, 
     compare_wheels.stage_benchmark_harness(source, destination)
 
     assert (destination / "run_bench.py").is_file()
+    assert (destination / "_internal" / "raw_capture.py").is_file()
     for filename in compare_wheels.INTERNAL_FILES:
         assert (destination / "_internal" / filename).is_file()
     assert (destination / "python_bench_utils.py").is_file()

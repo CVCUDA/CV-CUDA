@@ -305,6 +305,32 @@ def test_opminmaxloc_varshape_api(num_images, img_format, max_size):
         assert ret is out
 
 
+def _minmaxloc_tensor_source(n_img, l_min_loc, l_max_loc):
+    shape = (n_img, 1080, 1920, 1)
+    a_src = RNG.integers(1, high=255, size=shape, dtype=np.uint8)
+    for i in range(n_img):
+        for min_loc in l_min_loc:
+            a_src[i, min_loc[1] + i, min_loc[0] + i, 0] = 0
+        for max_loc in l_max_loc:
+            a_src[i, max_loc[1] - i, max_loc[0] - i, 0] = 255
+
+    return util.to_cvcuda_tensor(a_src, "NHWC")
+
+
+def _minmaxloc_image_batch_source(n_img, l_min_loc, l_max_loc):
+    src = cvcuda.ImageBatchVarShape(n_img)
+    for i in range(n_img):
+        shape = (1080 - i, 1920 - i, 1)
+        a_img = RNG.integers(1, high=255, size=shape, dtype=np.uint8)
+        for min_loc in l_min_loc:
+            a_img[min_loc[1] + i, min_loc[0] + i, 0] = 0
+        for max_loc in l_max_loc:
+            a_img[max_loc[1] - i, max_loc[0] - i, 0] = 255
+
+        src.pushback(util.to_cvcuda_image(a_img))
+    return src
+
+
 @pytest.mark.parametrize("input_type", ["tensor", "image_batch"])
 def test_opminmaxloc_content(input_type):
     # Test with fixed number of images and lists of minimum and maximum locations,
@@ -315,27 +341,10 @@ def test_opminmaxloc_content(input_type):
 
     src = None
     if input_type == "tensor":
-        shape = (n_img, 1080, 1920, 1)
-        a_src = RNG.integers(1, high=255, size=shape, dtype=np.uint8)
-        for i in range(n_img):
-            for min_loc in l_min_loc:
-                a_src[i, min_loc[1] + i, min_loc[0] + i, 0] = 0
-            for max_loc in l_max_loc:
-                a_src[i, max_loc[1] - i, max_loc[0] - i, 0] = 255
-
-        src = util.to_cvcuda_tensor(a_src, "NHWC")
+        src = _minmaxloc_tensor_source(n_img, l_min_loc, l_max_loc)
 
     elif input_type == "image_batch":
-        src = cvcuda.ImageBatchVarShape(n_img)
-        for i in range(n_img):
-            shape = (1080 - i, 1920 - i, 1)
-            a_img = RNG.integers(1, high=255, size=shape, dtype=np.uint8)
-            for min_loc in l_min_loc:
-                a_img[min_loc[1] + i, min_loc[0] + i, 0] = 0
-            for max_loc in l_max_loc:
-                a_img[max_loc[1] - i, max_loc[0] - i, 0] = 255
-
-            src.pushback(util.to_cvcuda_image(a_img))
+        src = _minmaxloc_image_batch_source(n_img, l_min_loc, l_max_loc)
 
     outputs = cvcuda.min_max_loc(src, max_locations=len(l_min_loc))
 

@@ -23,15 +23,54 @@
 
 #include <nvbench/nvbench.cuh>
 
+#include <string_view>
 #include <type_traits>
+
+template<typename BT>
+inline void RunScalarBrightnessContrast(nvbench::state &state, int3 shape, std::string_view layout, int ch,
+                                        cvcuda::BrightnessContrast &op)
+{
+    if constexpr (std::is_same_v<BT, long long>)
+    {
+        if (layout != "NHWC" || ch != 4)
+        {
+            state.skip("Scalar-clamped BrightnessContrast coverage requires NHWC S64 C4 tensors");
+            return;
+        }
+        nvcv::Tensor src(
+            {
+                {shape.x, shape.y, shape.z, ch},
+                "NHWC"
+        },
+            nvcv::TYPE_S64);
+        nvcv::Tensor dst(
+            {
+                {shape.x, shape.y, shape.z, ch},
+                "NHWC"
+        },
+            nvcv::TYPE_S64);
+        // Both signs exercise the clamp while keeping affine results finite.
+        benchutils::FillTensor<long long>(src, benchutils::CheckerboardValues<long long>(4096, -4096));
+        benchutils::warmup_and_exec(state, BENCH_BRIGHTNESSCONTRAST_WARMUP_ITERATIONS,
+                                    [&op, &src, &dst](cudaStream_t s)
+                                    { op(s, src, dst, 1.75, 1.25, -0.5, 1024.5, true); });
+    }
+    else
+    {
+        state.skip("Scalar-clamped BrightnessContrast coverage requires NHWC S64 C4 tensors");
+    }
+}
 
 template<typename T>
 inline void brightnesscontrast(nvbench::state &state, nvbench::type_list<T>)
 try
 {
-    int3                        shape     = benchutils::GetShape<3, int3>(state.get_string("shape"));
-    auto                        layout    = benchutils::GetStringParam(state, "layout", "NHWC");
-    const benchutils::InputKind inputKind = benchutils::GetInputKind(state.get_string("inputKind"));
+    int3                        shape         = benchutils::GetShape<3, int3>(state.get_string("shape"));
+    auto                        layout        = benchutils::GetStringParam(state, "layout", "NHWC");
+    const std::string           inputKindName = state.get_string("inputKind");
+    const bool                  scalarParams  = inputKindName == "TensorScalar";
+    const benchutils::InputKind inputKind
+        = scalarParams ? benchutils::InputKind::Tensor : benchutils::GetInputKind(inputKindName);
 
     using BT = typename nvcv::cuda::BaseType<T>;
 
@@ -58,7 +97,7 @@ try
     using ArgT
         = std::conditional_t<(std::is_integral_v<BT> && sizeof(BT) >= 4) || std::is_same_v<BT, double>, double, float>;
     const long bytes    = static_cast<long>(shape.x) * shape.y * shape.z * sizeof(T);
-    const long argBytes = static_cast<long>(shape.x) * sizeof(ArgT) * 4;
+    const long argBytes = scalarParams ? 0 : static_cast<long>(shape.x) * sizeof(ArgT) * 4;
     if (isFakePlanar)
     {
         state.add_global_memory_reads(3 * bytes + argBytes);
@@ -71,6 +110,12 @@ try
     }
 
     cvcuda::BrightnessContrast op;
+
+    if (scalarParams)
+    {
+        RunScalarBrightnessContrast<BT>(state, shape, layout, ch, op);
+        return;
+    }
 
     // clang-format off
 

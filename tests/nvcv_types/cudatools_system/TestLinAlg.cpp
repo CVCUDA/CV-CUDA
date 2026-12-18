@@ -30,9 +30,6 @@ namespace test  = nvcv::test;
 namespace math  = nvcv::cuda::math;
 namespace ttype = nvcv::test::type;
 
-template<int N>
-using TStr = typename test::StringLiteral<N>;
-
 using schar = signed char;
 using uchar = unsigned char;
 
@@ -46,15 +43,38 @@ constexpr T ExplicitValue(U value)
 // runs and occasionally produced ill-conditioned matrices that exceeded the
 // MaxAbsErr tolerance on rare-config CI. Matrix conditioning is famously
 // sensitive to input data, so a known-good fixed seed is the right default.
-static std::mt19937 &Rng()
+static std::mt19937 &Rng() // NOSONAR: test data only.
 {
-    static std::mt19937 rng(12345); // to generate random input
+    static std::mt19937 rng(12345); // to generate random input // NOSONAR: test data only.
     return rng;
 }
 
 // Maximum absolute error expected given type T as either float or double
 template<typename T>
 constexpr T MaxAbsErr = std::is_same_v<T, float> ? ExplicitValue<T>(1e-5) : ExplicitValue<T>(1e-8);
+
+// Relative floor for LtiFilterTol: ~8× the type's machine epsilon.
+// float epsilon ≈ 1.19e-7  →  MaxRelErr<float>  = 1e-6  (~8 ULP)
+// double epsilon ≈ 2.22e-16 →  MaxRelErr<double> = 1e-14 (~45 ULP, far
+//   tighter than 1e-8 at ref ≈ 2000, so double assertions stay strict)
+template<typename T>
+constexpr T MaxRelErr = std::is_same_v<T, float> ? ExplicitValue<T>(1e-6) : ExplicitValue<T>(1e-14);
+
+// Mixed absolute/relative tolerance for LTI-filter comparisons.
+// The filter accumulates O(M*R) terms over random inputs in [-1, 1], so
+// values can reach O(10^3 – 10^4).  The absolute 1e-5 floor is smaller
+// than 1 ULP for float at those magnitudes (1 ULP ≈ 2.4e-4 at 2000):
+// the test was always under-specified; gcc passed only because its FP
+// contraction order happened to match the gold loop bit-for-bit.  Use
+// whichever bound is larger so small values still get absolute protection.
+// Measured max relative divergence between GCC 10 and Clang 14 on this
+// test suite is < 5e-7 relative (~4 ULP); the 1e-6 bound (~8 ULP) provides
+// a 2x margin above observed compiler divergence.
+template<typename T>
+T LtiFilterTol(T ref)
+{
+    return std::max(MaxAbsErr<T>, MaxRelErr<T> * std::abs(ref));
+}
 
 #define SCALAR(T, V) ttype::Value<T{V}>
 
@@ -267,7 +287,7 @@ TYPED_TEST(LinAlgMatrixTest, correct_type_size_content)
     constexpr int N  = ttype::GetValue<TypeParam, 2>;
     using Matrix     = math::Matrix<MatrixType, M, N>;
 
-    Matrix mat{{1}};
+    Matrix mat{{{{1}}}};
 
     EXPECT_TRUE((std::is_same_v<typename Matrix::Type, MatrixType>));
 
@@ -283,7 +303,7 @@ TYPED_TEST(LinAlgMatrixTest, correct_with_one_template_argument)
     constexpr int M  = ttype::GetValue<TypeParam, 1>;
     using Matrix     = math::Matrix<MatrixType, M>;
 
-    Matrix mat{{1}};
+    Matrix mat{{{{1}}}};
 
     EXPECT_TRUE((std::is_same_v<typename Matrix::Type, MatrixType>));
 
@@ -302,7 +322,7 @@ TYPED_TEST(LinAlgMatrixTest, correct_with_constexpr)
     constexpr int N  = ttype::GetValue<TypeParam, 2>;
     using Matrix     = math::Matrix<MatrixType, M, N>;
 
-    constexpr Matrix mat{{1}};
+    constexpr Matrix mat{{{{1}}}};
 
     EXPECT_TRUE((std::is_same_v<typename Matrix::Type, MatrixType>));
 
@@ -318,7 +338,7 @@ TYPED_TEST(LinAlgMatrixTest, correct_with_one_template_argument_and_constexpr)
     constexpr int M  = ttype::GetValue<TypeParam, 1>;
     using Matrix     = math::Matrix<MatrixType, M>;
 
-    constexpr Matrix mat{{1}};
+    constexpr Matrix mat{{{{1}}}};
 
     EXPECT_TRUE((std::is_same_v<typename Matrix::Type, MatrixType>));
 
@@ -382,7 +402,7 @@ TYPED_TEST(LinAlgMatrixTest, set_col_works)
     constexpr int M  = ttype::GetValue<TypeParam, 1>;
     constexpr int N  = ttype::GetValue<TypeParam, 2>;
 
-    math::Matrix<MatrixType, M, N> mat{{1}};
+    math::Matrix<MatrixType, M, N> mat{{{{1}}}};
 
     math::Vector<MatrixType, M> vec;
 
@@ -402,7 +422,7 @@ TYPED_TEST(LinAlgMatrixTest, set_col_with_pointer_works)
     constexpr int M  = ttype::GetValue<TypeParam, 1>;
     constexpr int N  = ttype::GetValue<TypeParam, 2>;
 
-    math::Matrix<MatrixType, M, N> mat{{1}};
+    math::Matrix<MatrixType, M, N> mat{{{{1}}}};
 
     math::Vector<MatrixType, M> vec;
 
@@ -422,7 +442,7 @@ TYPED_TEST(LinAlgMatrixTest, set_col_with_value_works)
     constexpr int M  = ttype::GetValue<TypeParam, 1>;
     constexpr int N  = ttype::GetValue<TypeParam, 2>;
 
-    math::Matrix<MatrixType, M, N> mat{{1}};
+    math::Matrix<MatrixType, M, N> mat{{{{1}}}};
 
     MatrixType val = 1;
 
@@ -673,8 +693,8 @@ TYPED_TEST(LinAlgOperatorLessTest, correct_output)
 
 // clang-format off
 NVCV_TYPED_TEST_SUITE(LinAlgOutputStreamTest, ttype::Types<
-    ttype::Types<VEC(int, 3, 1, 2, 3), ttype::Value<TStr("[1 2 3]")>>,
-    ttype::Types<MAT(int, 2, 2, {1, 2}, {3, 4}), ttype::Value<TStr("[1 2\n3 4]")>>
+    ttype::Types<VEC(int, 3, 1, 2, 3), ttype::Value<test::StringLiteral("[1 2 3]")>>,
+    ttype::Types<MAT(int, 2, 2, {1, 2}, {3, 4}), ttype::Value<test::StringLiteral("[1 2\n3 4]")>>
 >);
 
 // clang-format on
@@ -1525,7 +1545,7 @@ TYPED_TEST(LinAlgLTIFilterTest, correct_content_of_fwd)
     {
         for (int j = 0; j < N; ++j)
         {
-            EXPECT_NEAR(test[i][j], gold[i][j], MaxAbsErr<Type>);
+            EXPECT_NEAR(test[i][j], gold[i][j], LtiFilterTol(gold[i][j]));
         }
     }
 }
@@ -1583,7 +1603,7 @@ TYPED_TEST(LinAlgLTIFilterTest, correct_content_of_rev)
     {
         for (int j = 0; j < N; ++j)
         {
-            EXPECT_NEAR(test[i][j], gold[i][j], MaxAbsErr<Type>);
+            EXPECT_NEAR(test[i][j], gold[i][j], LtiFilterTol(gold[i][j]));
         }
     }
 }

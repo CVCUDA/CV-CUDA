@@ -287,21 +287,23 @@ def test_op_copymakeborder_hwc_rgb8_constant_correct_output():
 def test_op_copymakeborder(
     input_args, top, bottom, left, right, border_mode, border_value
 ):
-    input = cvcuda.Tensor(*input_args)
-    out_shape = [i for i in input.shape]
+    input_tensor = cvcuda.Tensor(*input_args)
+    out_shape = list(input_tensor.shape)
     cdim = len(out_shape) - 1
     out_shape[cdim - 2] += top + bottom
     out_shape[cdim - 1] += left + right
     out_shape = tuple(out_shape)
-    out = cvcuda.copymakeborder(input, top=top, bottom=bottom, left=left, right=right)
-    assert out.layout == input.layout
+    out = cvcuda.copymakeborder(
+        input_tensor, top=top, bottom=bottom, left=left, right=right
+    )
+    assert out.layout == input_tensor.layout
     assert out.shape == out_shape
-    assert out.dtype == input.dtype
+    assert out.dtype == input_tensor.dtype
 
     stream = cvcuda.Stream()
-    out = cvcuda.Tensor(out_shape, input.dtype, input.layout)
+    out = cvcuda.Tensor(out_shape, input_tensor.dtype, input_tensor.layout)
     tmp = cvcuda.copymakeborder_into(
-        src=input,
+        src=input_tensor,
         dst=out,
         top=top,
         left=left,
@@ -310,9 +312,9 @@ def test_op_copymakeborder(
         stream=stream,
     )
     assert tmp is out
-    assert out.layout == input.layout
+    assert out.layout == input_tensor.layout
     assert out.shape == out_shape
-    assert out.dtype == input.dtype
+    assert out.dtype == input_tensor.dtype
 
 
 @pytest.mark.parametrize(
@@ -379,20 +381,20 @@ def test_op_copymakeborder(
 def test_op_copymakeborder_varshape(
     num_images, format, min_out_size, max_out_size, border_mode, border_value
 ):
-    max_out_w = randint(min_out_size[0], max_out_size[0])
-    max_out_h = randint(min_out_size[1], max_out_size[1])
+    max_out_w = randint(min_out_size[0], max_out_size[0])  # NOSONAR(S2245) test data.
+    max_out_h = randint(min_out_size[1], max_out_size[1])  # NOSONAR(S2245) test data.
 
-    input = cvcuda.ImageBatchVarShape(num_images)
+    input_tensor = cvcuda.ImageBatchVarShape(num_images)
     varshape_out = cvcuda.ImageBatchVarShape(num_images)
     out_heights = []
     out_widths = []
     for _ in range(num_images):
-        w = randint(1, max_out_w)
-        h = randint(1, max_out_h)
+        w = randint(1, max_out_w)  # NOSONAR(S2245) test data only.
+        h = randint(1, max_out_h)  # NOSONAR(S2245) test data only.
         img_i = cvcuda.Image([w, h], format)
-        input.pushback(img_i)
-        w_out = randint(w, max_out_size[0])
-        h_out = randint(h, max_out_size[1])
+        input_tensor.pushback(img_i)
+        w_out = randint(w, max_out_size[0])  # NOSONAR(S2245) test data only.
+        h_out = randint(h, max_out_size[1])  # NOSONAR(S2245) test data only.
         img_o = cvcuda.Image([w_out, h_out], format)
         varshape_out.pushback(img_o)
         out_heights.append(h_out)
@@ -408,7 +410,7 @@ def test_op_copymakeborder_varshape(
     tensor_out = cvcuda.Tensor(num_images, [max_out_w, max_out_h], format)
 
     out = cvcuda.copymakeborderstack(
-        input,
+        input_tensor,
         top=top_tensor,
         left=left_tensor,
         out_height=max_out_h,
@@ -420,7 +422,7 @@ def test_op_copymakeborder_varshape(
 
     stream = cvcuda.Stream()
     tmp = cvcuda.copymakeborderstack_into(
-        src=input,
+        src=input_tensor,
         dst=tensor_out,
         top=top_tensor,
         left=left_tensor,
@@ -431,7 +433,7 @@ def test_op_copymakeborder_varshape(
     assert tmp is tensor_out
 
     out = cvcuda.copymakeborder(
-        src=input,
+        src=input_tensor,
         top=top_tensor,
         left=left_tensor,
         out_heights=out_heights,
@@ -445,7 +447,7 @@ def test_op_copymakeborder_varshape(
         assert res.format == ref.format
 
     tmp = cvcuda.copymakeborder_into(
-        src=input,
+        src=input_tensor,
         dst=varshape_out,
         top=top_tensor,
         left=left_tensor,
@@ -516,9 +518,9 @@ globals().update(
 def test_op_copymakeborder_varshape_widths_mismatch_raises():
     num_images = 3
     fmt = cvcuda.Format.RGB8
-    input = cvcuda.ImageBatchVarShape(num_images)
+    input_tensor = cvcuda.ImageBatchVarShape(num_images)
     for _ in range(num_images):
-        input.pushback(cvcuda.Image([16, 16], fmt))
+        input_tensor.pushback(cvcuda.Image([16, 16], fmt))
 
     top = util.to_cvcuda_tensor(np.zeros((1, 1, num_images, 1), dtype=np.int32), "NHWC")
     left = util.to_cvcuda_tensor(
@@ -530,7 +532,7 @@ def test_op_copymakeborder_varshape_widths_mismatch_raises():
 
     with pytest.raises(RuntimeError, match="out_widths"):
         cvcuda.copymakeborder(
-            src=input,
+            src=input_tensor,
             top=top,
             left=left,
             out_heights=out_heights,

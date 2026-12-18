@@ -18,12 +18,15 @@ Contract tests run the CLI against the live tree (real operators); helper tests 
 directly to exercise the deterministic primitives. No GPU/build is required.
 """
 
+import math
 import hashlib
 import importlib.util
 import json
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 REPO = Path(__file__).resolve().parent.parent.parent
 TOOL = REPO / "tools" / "refactor_op.py"
@@ -156,7 +159,7 @@ def test_jaccard_identical_near_distinct():
     def sh(lines):
         return m.shingle_hashes([m.normalize_line(x) for x in lines])
 
-    assert m.jaccard(sh(base), sh(base)) == 1.0
+    assert math.isclose(m.jaccard(sh(base), sh(base)), 1.0, rel_tol=0.0, abs_tol=0.0)
     assert m.jaccard(sh(base), sh(near)) >= m.SIM_THRESHOLD
     assert m.jaccard(sh(base), sh(distinct)) < 0.3
 
@@ -178,6 +181,194 @@ __global__ void Kernel(int *p, int n) {
     blocks = m.extract_blocks(src, "cpp")
     names = [b.name for b in blocks]
     assert "Kernel" in names
+
+
+def test_extract_blocks_finds_lambda_inside_parenthesized_calls():
+    module = _module()
+    body = """
+    int value = 0;
+    value += 1;
+    if (value > 0) {
+        value += 2;
+    }
+    value += 3;
+    return value;
+"""
+    for registration in (
+        'bindings.def("run", [](int input) {%s});',
+        'bindings.def("run", wrap([&](int input) {%s}));',
+        'bindings.def("run", [](int input) -> int {%s});',
+    ):
+        blocks = module.extract_blocks(registration % body, "cpp", min_lines=1)
+
+        assert [block.name for block in blocks] == ["lambda"]
+        assert any("return" in line for line in blocks[0].norm)
+
+
+def test_extract_blocks_skips_initializers_inside_parenthesized_calls():
+    module = _module()
+    source = 'bindings.def("run", options(factory(), Option{1, 2}));'
+
+    assert module.extract_blocks(source, "cpp", min_lines=1) == []
+
+
+def test_extract_blocks_skips_initializer_inside_parenthesized_lambda():
+    module = _module()
+    source = (
+        'bindings.def("run", [](int input) { int data[] = {1, 2}; return input; });'
+    )
+
+    blocks = module.extract_blocks(source, "cpp", min_lines=1)
+
+    assert [block.name for block in blocks] == ["lambda"]
+    assert any("return" in line for line in blocks[0].norm)
+
+
+@pytest.mark.parametrize(
+    "default",
+    (
+        "{}",
+        "Position{}",
+        "Position{factory(), 2}",
+        "Position{{1, 2}, {3, 4}}",
+        "Position{/* ) { ; */ 1,\n // } ; (\n 2}",
+    ),
+)
+def test_extract_blocks_preserves_braced_default_declarations(default):
+    module = _module()
+    source = (
+        f"void Apply(Position pos = {default}) {{\n"
+        "    process(pos);\n"
+        "    finish();\n"
+        "}\n"
+        "void After() { complete(); }\n"
+    )
+
+    blocks = module.extract_blocks(source, "cpp", min_lines=1)
+
+    assert [block.name for block in blocks] == ["Apply", "After"]
+    assert blocks[0].norm == ["process(pos);", "finish();"]
+    assert blocks[0].start == default.count("\n") + 1
+
+
+@pytest.mark.parametrize(
+    ("source", "names"),
+    (
+        (
+            'bindings.def("run", [](Position pos = {}) { return process(pos); });',
+            ["lambda"],
+        ),
+        (
+            "void Apply(Callback callback = [](Position pos = {}) "
+            "{ return process(pos); }) { callback(); }",
+            ["lambda", "Apply"],
+        ),
+        (
+            "void Apply(Options opts = Options{factory(), [](int input) "
+            "{ return input; }}) { process(opts); }",
+            ["lambda", "Apply"],
+        ),
+        (
+            "void Apply(Callback callback = [](int input) { return input; }, "
+            "Position pos = Position{\n1,\n2\n}) { process(pos); }",
+            ["lambda", "Apply"],
+        ),
+        (
+            'bindings.def("run", [](int input) { return input; }, '
+            "Options{\n1,\n2\n});",
+            ["lambda"],
+        ),
+    ),
+)
+def test_extract_blocks_distinguishes_default_initializers_and_lambdas(source, names):
+    module = _module()
+
+    blocks = module.extract_blocks(source, "cpp", min_lines=1)
+
+    assert [block.name for block in blocks] == names
+
+
+def test_extract_blocks_preserves_constructor_and_member_initializers():
+    module = _module()
+    source = (
+        "struct Carrier { Carrier(Position pos = {}) { initialize(pos); } "
+        "Position member{1, 2}; void After() { finish(); } };"
+    )
+
+    blocks = module.extract_blocks(source, "cpp", min_lines=1)
+
+    assert [block.name for block in blocks] == ["Carrier", "After"]
+    assert blocks[0].norm == ["initialize(pos);"]
+
+
+@pytest.mark.parametrize("parameters", ("", "Position pos = {}"))
+def test_extract_blocks_does_not_name_lambda_member_initializers_as_functions(
+    parameters,
+):
+    module = _module()
+    source = (
+        f"Carrier::Carrier({parameters}) : member([](int value) {{ return value; }}) "
+        "{ initialize(); }"
+    )
+
+    blocks = module.extract_blocks(source, "cpp", min_lines=1)
+
+    assert [block.name for block in blocks] == ["lambda"]
+
+
+@pytest.mark.parametrize("name", ("Apply", "Tail"))
+def test_variants_preserves_lut_carrier_braced_default_definitions(name):
+    module = _module()
+    path = REPO / "src/cvcuda/priv/ElementStreamCommon.cuh"
+    source = path.read_text()
+    signature = source.index(f" {name}(", source.index("struct LutCarrier"))
+    body_start = source.index("\n    {", signature) + 1
+    expected_line = source.count("\n", 0, body_start) + 1
+    member = f"{path.relative_to(REPO)}:{expected_line}"
+
+    report = run("--variants", name, "--format", "json")
+    assert report.returncode == 0, report.stderr
+    members = [
+        member
+        for variant in json.loads(report.stdout)["variants"]
+        for member in variant["members"]
+    ]
+    assert members.count(member) == 1
+
+    corpus = module.cross_op_blocks(module.resolve_op("OSD"), module.read, min_lines=1)
+    assert (
+        sum(
+            corpus_path == path and block.name == name and block.start == expected_line
+            for corpus_path, block in corpus
+        )
+        == 1
+    )
+
+
+def test_check_api_detects_duplicate_parenthesized_lambda_bodies():
+    module = _module()
+    paths = module.resolve_op("OSD")
+    body = """
+    int value = 0;
+    value += 1;
+    value += 2;
+    value += 3;
+    value += 4;
+    return value;
+"""
+    source = "\n".join(
+        'bindings.def("%s", [](int input) {%s});' % (name, body)
+        for name in ("run", "run_into")
+    )
+
+    findings = module.check_api(
+        paths, {"allowlist": {}, "sim": 0.8}, reader=lambda _path: source
+    )
+
+    assert len(findings) == 1
+    assert findings[0].id == "RED-6"
+    assert findings[0].status == module.REC
+    assert "Duplicated binding bodies" in findings[0].summary
 
 
 def test_extract_blocks_skips_namespace_and_control():
@@ -532,9 +723,19 @@ def test_min_block_lines_below_the_shingle_window_still_fingerprints():
     short = [m.normalize_line(x) for x in ["return a + b;", "// noop"]]
     assert len(short) < m.SHINGLE_K
     assert m.shingle_hashes(short), "a sub-window body must still produce a fingerprint"
-    assert m.jaccard(m.shingle_hashes(short), m.shingle_hashes(list(short))) == 1.0
+    assert math.isclose(
+        m.jaccard(m.shingle_hashes(short), m.shingle_hashes(list(short))),
+        1.0,
+        rel_tol=0.0,
+        abs_tol=0.0,
+    )
     other = [m.normalize_line("return a - b;")]
-    assert m.jaccard(m.shingle_hashes(short), m.shingle_hashes(other)) == 0.0
+    assert math.isclose(
+        m.jaccard(m.shingle_hashes(short), m.shingle_hashes(other)),
+        0.0,
+        rel_tol=0.0,
+        abs_tol=0.0,
+    )
 
 
 def test_invalid_min_block_lines_is_a_usage_error():

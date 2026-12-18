@@ -51,7 +51,7 @@ def main() -> None:
         border=cvcuda.Border.REFLECT,
     )
     write_image(output_image, args.output)
-    # docs_tag: end_bilateral_filter
+    # End of the bilateral filter sample.
     # docs_tag: end_main
 
 

@@ -387,6 +387,19 @@ def test_merge_pillow_oracle(fixture):
     assert_bits_equal(read(merged), expected)
 
 
+def _assert_merge_tensor_layout_parity(index, gold, values, allocated_images, stream):
+    for layout in LAYOUTS:
+        source_layout = "HWC" if len(layout) == 3 else "NHWC"
+        tensors = []
+        for band in values:
+            value = band[index] if len(layout) == 3 else band[index][None]
+            tensors.append(upload(transpose(value, source_layout, layout), layout))
+        tensor = cvcuda.merge(tensors, layout=layout, stream=stream)
+        stream.sync()
+        actual = transpose(read(tensor), layout, source_layout).reshape(gold.shape)
+        assert_bits_equal(actual, read_image(allocated_images[index]))
+
+
 @pytest.mark.parametrize("dtype,channels,planar", VARSHAPE_MATRIX)
 def test_merge_varshape_bit_exact_cpu_gold_and_tensor_parity(dtype, channels, planar):
     values = [
@@ -439,20 +452,9 @@ def test_merge_varshape_bit_exact_cpu_gold_and_tensor_parity(dtype, channels, pl
             buffer.put(gold)
             buffer.check()
         if not planar:
-            for layout in LAYOUTS:
-                source_layout = "HWC" if len(layout) == 3 else "NHWC"
-                tensors = []
-                for band in values:
-                    value = band[index] if len(layout) == 3 else band[index][None]
-                    tensors.append(
-                        upload(transpose(value, source_layout, layout), layout)
-                    )
-                tensor = cvcuda.merge(tensors, layout=layout, stream=stream)
-                stream.sync()
-                actual = transpose(read(tensor), layout, source_layout).reshape(
-                    gold.shape
-                )
-                assert_bits_equal(actual, read_image(allocated_images[index]))
+            _assert_merge_tensor_layout_parity(
+                index, gold, values, allocated_images, stream
+            )
     for band in buffers:
         for buffer in band:
             buffer.check()
@@ -482,7 +484,9 @@ def test_merge_varshape_repeated_sources_physical_order_and_streams(
             [values[0]] * format.channels if repeated else values, axis=2
         )
         destinations = [
-            ImageBuffer(gold, format.planes > 1, index, initialize=False, format=format)
+            ImageBuffer(
+                gold, format.planes > 1, index, initialize=False, image_format=format
+            )
             for index in range(2)
         ]
         output = image_batch(buffer.image for buffer in destinations)
@@ -516,7 +520,7 @@ def test_merge_varshape_invalid_metadata_leaves_all_destinations_untouched():
     wrong_size = ImageBuffer(image_pattern(np.uint8, 1, 9, 3))
     wrong_type = ImageBuffer(image_pattern(np.int8, 1, 7, 3))
     wrong_format = ImageBuffer(
-        image_pattern(np.uint8, 1, 7, 3), format=cvcuda.Format.Y8
+        image_pattern(np.uint8, 1, 7, 3), image_format=cvcuda.Format.Y8
     )
     empty = image_batch([])
     invalid = [

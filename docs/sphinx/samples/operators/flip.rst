@@ -76,7 +76,7 @@ Horizontal Flip
 .. literalinclude:: ../../../../samples/operators/flip.py
    :language: python
    :start-after: docs_tag: begin_flip
-   :end-before: docs_tag: end_flip
+   :end-before: End of the flip sample.
    :dedent:
 
 Key points:

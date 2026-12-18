@@ -66,6 +66,24 @@ inline __host__ __device__ BT StoreSaturation(float v)
     {
         return static_cast<BT>(fminf(fmaxf(v, 0.0f), 1.0f));
     }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000 || __CUDA_ARCH__ == 800)
+    else if constexpr (std::is_same_v<BT, unsigned char>)
+    {
+        // One saturating cvt instead of FRND.TRUNC + cvt, exact against the generic path over all 2^32 floats.
+        // Per-arch because the u8 cvt asm doubled sm_80 planar spills, and either form slowed sm_90 NHWC by 10%.
+#    if __CUDA_ARCH__ >= 1000
+        unsigned int out;
+        asm("cvt.rzi.sat.u8.f32 %0, %1;" : "=r"(out) : "f"(v));
+        __builtin_assume(out <= 255u);
+        return static_cast<BT>(out);
+#    else
+        unsigned int out;
+        // PTX defines out-of-range clamping and NaN-to-zero; __float2uint_rz does not.
+        asm("cvt.rzi.u32.f32 %0, %1;" : "=r"(out) : "f"(v));
+        return static_cast<BT>(min(out, 255u));
+#    endif
+    }
+#endif
     else
     {
         return cuda::SaturateCast<BT>(cuda::round<cuda::RoundMode::ZERO>(v));
@@ -80,16 +98,25 @@ inline __host__ __device__ void AdjustSaturationChannels(BT r, BT g, BT b, float
     const float fg = static_cast<float>(g);
     const float fb = static_cast<float>(b);
 
-    float gray = (kR2Y * fr + kG2Y * fg) + kB2Y * fb;
+    // Explicit fma mirrors torchvision's CUDA `add_(x, alpha=a)` (= fma(a, x, acc)) bit-exactly.
+    float gray = fmaf(kB2Y, fb, fmaf(kG2Y, fg, kR2Y * fr));
     // Match torchvision: floor integer grayscale before blending, but never floor __half or other floats.
     if constexpr (!cuda::detail::IsFloatingPointV<BT>)
     {
         gray = floorf(gray);
     }
 
-    outR = StoreSaturation<BT>(ratio * fr + oneMinus * gray);
-    outG = StoreSaturation<BT>(ratio * fg + oneMinus * gray);
-    outB = StoreSaturation<BT>(ratio * fb + oneMinus * gray);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    // Packed RN mul/fma round each lane exactly like the scalar ops; pairing R,G halves their issue cost.
+    const float2 rg = __ffma2_rn(make_float2(oneMinus, oneMinus), make_float2(gray, gray),
+                                 __fmul2_rn(make_float2(ratio, ratio), make_float2(fr, fg)));
+    outR            = StoreSaturation<BT>(rg.x);
+    outG            = StoreSaturation<BT>(rg.y);
+#else
+    outR                                 = StoreSaturation<BT>(fmaf(oneMinus, gray, ratio * fr));
+    outG                                 = StoreSaturation<BT>(fmaf(oneMinus, gray, ratio * fg));
+#endif
+    outB = StoreSaturation<BT>(fmaf(oneMinus, gray, ratio * fb));
 }
 
 // Core per-pixel saturation blend, shared by the interleaved and planar paths (and mirrored by the
@@ -119,7 +146,12 @@ inline __host__ __device__ T AdjustSaturationPixel(T pixel, float ratio, float o
 struct SaturationGroupOp
 {
     // Keep enough U8 groups resident; the stream caps this request to each SM's thread capacity.
+    // On sm_80, 8 x 256 threads caps the kernel at 32 registers, and the 16-byte planar group then spills heavily.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
+    static constexpr int kMinBlocksPerMP = 6;
+#else
     static constexpr int kMinBlocksPerMP = 8;
+#endif
 
     struct Param
     {
@@ -132,6 +164,15 @@ struct SaturationGroupOp
     {
         AdjustSaturationChannels<BT>(r, g, b, p.ratio, p.oneMinus, outR, outG, outB);
     }
+};
+
+template<bool kPlanar, bool kVarShape>
+struct SaturationGroupLayoutOp : SaturationGroupOp
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+    // Hopper needs more registers for planar groups; interleaved tensor and batch paths have different optima.
+    static constexpr int kMinBlocksPerMP = kPlanar ? 6 : (kVarShape ? 8 : 4);
+#endif
 };
 
 inline constexpr int kSatGroupBytes = 16;
@@ -286,14 +327,16 @@ inline void RunTensor(cudaStream_t stream, const nvcv::TensorDataStridedCuda &sr
         {
             if (isPlanar)
             {
-                ranGroup = elem_stream::TryRunPixelGroup<kSatGroupBytes, BT, true, SaturationGroupOp>(
-                    stream, srcData, dstData, *srcAccess, *dstAccess, param);
+                ranGroup
+                    = elem_stream::TryRunPixelGroup<kSatGroupBytes, BT, true, SaturationGroupLayoutOp<true, false>>(
+                        stream, srcData, dstData, *srcAccess, *dstAccess, param);
             }
             else
             {
                 if constexpr (sizeof(BT) == 1)
                 {
-                    ranGroup = elem_stream::TryRunPixelGroup<kSatGroupBytes, BT, false, SaturationGroupOp>(
+                    ranGroup = elem_stream::TryRunPixelGroup<kSatGroupBytes, BT, false,
+                                                             SaturationGroupLayoutOp<false, false>>(
                         stream, srcData, dstData, *srcAccess, *dstAccess, param);
                 }
             }
@@ -338,14 +381,16 @@ inline void RunVarShape(cudaStream_t stream, const nvcv::ImageBatchVarShapeDataS
         bool                           ranGroup = false;
         if (isPlanar)
         {
-            ranGroup = elem_stream::TryRunPixelGroupVarShape<kSatGroupBytes, BT, true, SaturationGroupOp>(
-                stream, srcData, dstData, groupInfo, param);
+            ranGroup
+                = elem_stream::TryRunPixelGroupVarShape<kSatGroupBytes, BT, true, SaturationGroupLayoutOp<true, true>>(
+                    stream, srcData, dstData, groupInfo, param);
         }
         else
         {
             if constexpr (sizeof(BT) == 1)
             {
-                ranGroup = elem_stream::TryRunPixelGroupVarShape<kSatGroupBytes, BT, false, SaturationGroupOp>(
+                ranGroup = elem_stream::TryRunPixelGroupVarShape<kSatGroupBytes, BT, false,
+                                                                 SaturationGroupLayoutOp<false, true>>(
                     stream, srcData, dstData, groupInfo, param);
             }
         }

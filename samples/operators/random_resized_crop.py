@@ -55,7 +55,7 @@ def main() -> None:
     min_ratio: float = 0.75
     max_ratio: float = 1.3333333
     seed: int = 42
-    # docs_tag: end_random_resized_crop_setup
+    # End of the random resized crop setup sample.
 
     # docs_tag: begin_random_resized_crop
     # Apply a random crop of a random area/aspect-ratio sub-region, then resize it
@@ -74,7 +74,7 @@ def main() -> None:
     # Remove the batch dimension before writing so write_image receives an HWC tensor.
     hwc_output: cvcuda.Tensor = output_image.reshape((output_h, output_w, c), "HWC")
     write_image(hwc_output, args.output)
-    # docs_tag: end_random_resized_crop
+    # End of the random resized crop sample.
     # docs_tag: end_main
 
 

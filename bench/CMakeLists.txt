@@ -34,6 +34,8 @@ set(CONFIG_LOADER_SOURCE "${CONFIG_SOURCE_DIR}/load_config.py")
 set(CONFIG_LOADER_DEST "${CONFIG_DEST_DIR}/load_config.py")
 set(CONFIG_AXIS_ORDER_SOURCE "${CONFIG_SOURCE_DIR}/axis_order.py")
 set(CONFIG_AXIS_ORDER_DEST "${CONFIG_DEST_DIR}/axis_order.py")
+set(CONFIG_WORKLOAD_AXES_SOURCE "${CONFIG_SOURCE_DIR}/workload_axes.py")
+set(CONFIG_WORKLOAD_AXES_DEST "${CONFIG_DEST_DIR}/workload_axes.py")
 file(GLOB CONFIG_OPERATOR_SOURCES CONFIGURE_DEPENDS "${CONFIG_SOURCE_DIR}/operators/*.json")
 
 file(MAKE_DIRECTORY "${CONFIG_DEST_DIR}")
@@ -65,6 +67,14 @@ add_custom_command(
 )
 
 add_custom_command(
+    OUTPUT "${CONFIG_WORKLOAD_AXES_DEST}"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CONFIG_WORKLOAD_AXES_SOURCE}" "${CONFIG_WORKLOAD_AXES_DEST}"
+    DEPENDS "${CONFIG_WORKLOAD_AXES_SOURCE}"
+    COMMENT "Copying benchmark workload resolver to build directory"
+    VERBATIM
+)
+
+add_custom_command(
     OUTPUT "${CONFIG_SKU_MAP_DEST}"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CONFIG_SKU_MAP_SOURCE}" "${CONFIG_SKU_MAP_DEST}"
     DEPENDS "${CONFIG_SKU_MAP_SOURCE}"
@@ -89,7 +99,7 @@ endforeach()
 # Create a custom target that depends on the copied files
 add_custom_target(copy_bench_config ALL
     DEPENDS "${CONFIG_JSON_DEST}" "${CONFIG_LOADER_DEST}" "${CONFIG_AXIS_ORDER_DEST}"
-            "${CONFIG_SKU_MAP_DEST}" ${CONFIG_OPERATOR_DESTS}
+            "${CONFIG_SKU_MAP_DEST}" "${CONFIG_WORKLOAD_AXES_DEST}" ${CONFIG_OPERATOR_DESTS}
 )
 
 # Install benchmark config files
@@ -98,6 +108,7 @@ install(FILES
         config/sku_map.json
         config/load_config.py
         config/axis_order.py
+        config/workload_axes.py
         DESTINATION ${CMAKE_INSTALL_BINDIR}/config
         COMPONENT bench)
 

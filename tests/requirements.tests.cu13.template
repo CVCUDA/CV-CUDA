@@ -18,4 +18,8 @@
 
 # CUDA 13 test dependencies for NumPy 2.x
 cupy-cuda13x==${cupy_cu13}
+# CuPy takes NVRTC headers from site-packages before the system toolkit; without
+# these, a CUDA 12 runtime wheel from another package shadows them and NVRTC 13
+# kernels fail on the incomplete __nv_fp8_e8m0 type.
+cuda-toolkit[cudart,nvrtc]==${cuda_toolkit_cu13}
 cuda-python==${cuda_python_cu13}

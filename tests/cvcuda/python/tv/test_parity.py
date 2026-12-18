@@ -18,16 +18,14 @@ InterpolationMode = pytest.importorskip("torchvision.transforms").InterpolationM
 @images(dtypes=("uint8", "uint16", "float16", "float32", "float64"), channels=(1, 3))
 @pytest.mark.parametrize("factor", [0.0, 0.5, 1.0, 5.0])
 def test_adjust_brightness(assert_tv_parity, tvf, image, factor):
+    if image.is_floating_point() and image.element_size() == 2:
+        atol = 0.001
+    elif image.is_floating_point():
+        atol = 1e-06
+    else:
+        atol = 1
     assert_tv_parity(
-        cvcuda_tv.adjust_brightness,
-        tvf.adjust_brightness,
-        image,
-        factor,
-        atol=(
-            1e-3
-            if image.is_floating_point() and image.element_size() == 2
-            else 1e-6 if image.is_floating_point() else 1
-        ),
+        cvcuda_tv.adjust_brightness, tvf.adjust_brightness, image, factor, atol=atol
     )
 
 
@@ -35,16 +33,14 @@ def test_adjust_brightness(assert_tv_parity, tvf, image, factor):
 @images(dtypes=("uint8", "float32", "float16"), channels=(1, 3))
 def test_adjust_contrast(assert_tv_parity, tvf, image, factor):
     # Torchvision computes in half while CV-CUDA widens to float before the blend.
+    if image.is_floating_point() and image.element_size() == 2:
+        atol = 0.005
+    elif image.is_floating_point():
+        atol = 1e-06
+    else:
+        atol = 1
     assert_tv_parity(
-        cvcuda_tv.adjust_contrast,
-        tvf.adjust_contrast,
-        image,
-        factor,
-        atol=(
-            5e-3
-            if (image.is_floating_point() and image.element_size() == 2)
-            else (1e-6 if image.is_floating_point() else 1)
-        ),
+        cvcuda_tv.adjust_contrast, tvf.adjust_contrast, image, factor, atol=atol
     )
 
 
@@ -52,17 +48,14 @@ def test_adjust_contrast(assert_tv_parity, tvf, image, factor):
 @pytest.mark.parametrize("gain", [0.1, 1.0, 2.0])
 @images(dtypes=("uint8", "float16", "float32"), channels=(1, 3, 4))
 def test_adjust_gamma(assert_tv_parity, tvf, image, gamma, gain):
+    if image.is_floating_point() and image.element_size() == 2:
+        atol = 0.004
+    elif image.is_floating_point():
+        atol = 5e-07
+    else:
+        atol = 0
     assert_tv_parity(
-        cvcuda_tv.adjust_gamma,
-        tvf.adjust_gamma,
-        image,
-        gamma,
-        gain=gain,
-        atol=(
-            4e-3
-            if (image.is_floating_point() and image.element_size() == 2)
-            else 5e-7 if image.is_floating_point() else 0
-        ),
+        cvcuda_tv.adjust_gamma, tvf.adjust_gamma, image, gamma, gain=gain, atol=atol
     )
 
 
@@ -70,34 +63,27 @@ def test_adjust_gamma(assert_tv_parity, tvf, image, gamma, gain):
 @images(dtypes=("uint8", "float32", "float16"), channels=(1, 3))
 def test_adjust_hue(assert_tv_parity, tvf, image, factor):
     # The half-precision torchvision HSV round-trip accumulates error in both conversions.
-    assert_tv_parity(
-        cvcuda_tv.adjust_hue,
-        tvf.adjust_hue,
-        image,
-        factor,
-        atol=(
-            1e-2
-            if (image.is_floating_point() and image.element_size() == 2)
-            else (2e-6 if image.is_floating_point() else 1)
-        ),
-    )
+    if image.is_floating_point() and image.element_size() == 2:
+        atol = 0.01
+    elif image.is_floating_point():
+        atol = 2e-06
+    else:
+        atol = 1
+    assert_tv_parity(cvcuda_tv.adjust_hue, tvf.adjust_hue, image, factor, atol=atol)
 
 
 @pytest.mark.parametrize("factor", [0.1, 0.5, 1.0])
 @images(dtypes=("uint8", "float32", "float16"), channels=(1, 3))
 def test_adjust_saturation(assert_tv_parity, tvf, image, factor):
     # Torchvision computes the F16 luma blend in half; CV-CUDA computes it in float.
+    if image.is_floating_point() and image.element_size() == 2:
+        atol = 0.005
+    elif image.is_floating_point():
+        atol = 1e-06
+    else:
+        atol = 0
     assert_tv_parity(
-        cvcuda_tv.adjust_saturation,
-        tvf.adjust_saturation,
-        image,
-        factor,
-        # uint8 atol=1 until the native blend-order fix lands (then 0).
-        atol=(
-            5e-3
-            if (image.is_floating_point() and image.element_size() == 2)
-            else (1e-6 if image.is_floating_point() else 1)
-        ),
+        cvcuda_tv.adjust_saturation, tvf.adjust_saturation, image, factor, atol=atol
     )
 
 
@@ -109,16 +95,14 @@ def test_adjust_saturation(assert_tv_parity, tvf, image, factor):
 )
 def test_adjust_sharpness(assert_tv_parity, tvf, image, factor):
     # Torchvision's F16 convolution accumulates in half; CV-CUDA accumulates in float.
+    if image.is_floating_point() and image.element_size() == 2:
+        atol = 0.005
+    elif image.is_floating_point():
+        atol = 1e-06
+    else:
+        atol = 0
     assert_tv_parity(
-        cvcuda_tv.adjust_sharpness,
-        tvf.adjust_sharpness,
-        image,
-        factor,
-        atol=(
-            5e-3
-            if (image.is_floating_point() and image.element_size() == 2)
-            else (1e-6 if image.is_floating_point() else 0)
-        ),
+        cvcuda_tv.adjust_sharpness, tvf.adjust_sharpness, image, factor, atol=atol
     )
 
 
@@ -142,11 +126,26 @@ def test_affine(
     assert_tv_parity, tvf, image, angle, translate, scale, shear, interpolation, fill
 ):
     half = image.is_floating_point() and image.element_size() == 2
-    magnitude = (
-        0
-        if fill is None
-        else abs(float(fill[0] if isinstance(fill, list) else fill)) + 1
-    )
+    if fill is None:
+        magnitude = 0
+    else:
+        if isinstance(fill, list):
+            magnitude_part = fill[0]
+        else:
+            magnitude_part = fill
+        magnitude = abs(float(magnitude_part)) + 1
+    if half:
+        tolerance = 0.003
+    elif image.is_floating_point():
+        tolerance = 1e-05
+    else:
+        tolerance = 1
+    if half:
+        relative_tolerance = 0.05
+    elif image.is_floating_point():
+        relative_tolerance = 2e-05
+    else:
+        relative_tolerance = 0
     assert_tv_parity(
         cvcuda_tv.affine,
         tvf.affine,
@@ -157,8 +156,7 @@ def test_affine(
         shear,
         interpolation=interpolation,
         fill=fill,
-        atol=(3e-3 if half else 1e-5 if image.is_floating_point() else 1)
-        + magnitude * (5e-2 if half else 2e-5 if image.is_floating_point() else 0),
+        atol=tolerance + magnitude * relative_tolerance,
         max_bad_frac=0.1 if half else 0,
     )
 
@@ -198,16 +196,13 @@ def test_affine(
     channels=(1, 3),
 )
 def test_autocontrast(assert_tv_parity, tvf, image):
-    assert_tv_parity(
-        cvcuda_tv.autocontrast,
-        tvf.autocontrast,
-        image,
-        atol=(
-            2e-3
-            if image.is_floating_point() and image.element_size() == 2
-            else 0 if image.is_floating_point() else 1
-        ),
-    )
+    if image.is_floating_point() and image.element_size() == 2:
+        atol = 0.002
+    elif image.is_floating_point():
+        atol = 0
+    else:
+        atol = 1
+    assert_tv_parity(cvcuda_tv.autocontrast, tvf.autocontrast, image, atol=atol)
 
 
 @images(
@@ -250,14 +245,13 @@ def test_elastic(assert_tv_parity, torch, tvf, image, interpolation):
     displacement = (
         torch.rand((1, height, width, 2), device=image.device).mul_(0.1).sub_(0.05)
     )
-    half = image.dtype == torch.float16
     assert_tv_parity(
         cvcuda_tv.elastic,
         tvf.elastic,
         image,
         displacement,
         interpolation=interpolation,
-        atol=4.5e-3 if half else (1e-5 if image.is_floating_point() else 0),
+        atol=0,
     )
 
 
@@ -323,22 +317,26 @@ def test_five_crop(assert_tv_parity, tvf, image, size):
 @images(dtypes=("uint8", "uint16", "float16", "float32"), channels=(1, 3, 4))
 def test_gaussian_blur(assert_tv_parity, tvf, image, kernel_size, sigma):
     # Torchvision's F16 separable convolution accumulates in half; CV-CUDA uses float.
+    if image.is_floating_point() and image.element_size() == 2:
+        atol = 0.005
+    elif image.is_floating_point():
+        atol = 1e-06
+    else:
+        atol = 1
+    if image.is_floating_point() and image.element_size() == 2:
+        rtol = 0
+    elif image.is_floating_point():
+        rtol = 1e-06
+    else:
+        rtol = 0
     assert_tv_parity(
         cvcuda_tv.gaussian_blur,
         tvf.gaussian_blur,
         image,
         kernel_size,
         sigma,
-        atol=(
-            5e-3
-            if (image.is_floating_point() and image.element_size() == 2)
-            else (1e-6 if image.is_floating_point() else 1)
-        ),
-        rtol=(
-            0
-            if (image.is_floating_point() and image.element_size() == 2)
-            else (1e-6 if image.is_floating_point() else 0)
-        ),
+        atol=atol,
+        rtol=rtol,
     )
 
 
@@ -372,16 +370,13 @@ def test_horizontal_flip(assert_tv_parity, tvf, image):
     channels=(1, 3),
 )
 def test_invert(assert_tv_parity, tvf, image):
-    assert_tv_parity(
-        cvcuda_tv.invert,
-        tvf.invert,
-        image,
-        atol=(
-            5e-4
-            if (image.is_floating_point() and image.element_size() == 2)
-            else 1e-6 if image.is_floating_point() else 0
-        ),
-    )
+    if image.is_floating_point() and image.element_size() == 2:
+        atol = 0.0005
+    elif image.is_floating_point():
+        atol = 1e-06
+    else:
+        atol = 0
+    assert_tv_parity(cvcuda_tv.invert, tvf.invert, image, atol=atol)
 
 
 @images(dtypes=("uint8",), channels=(1, 3), sizes=((16, 20),), batches=(None, 2))
@@ -472,11 +467,26 @@ def test_perspective(
     assert_tv_parity, tvf, image, startpoints, endpoints, interpolation, fill
 ):
     half = image.is_floating_point() and image.element_size() == 2
-    magnitude = (
-        0
-        if fill is None
-        else abs(float(fill[0] if isinstance(fill, list) else fill)) + 1
-    )
+    if fill is None:
+        magnitude = 0
+    else:
+        if isinstance(fill, list):
+            magnitude_part = fill[0]
+        else:
+            magnitude_part = fill
+        magnitude = abs(float(magnitude_part)) + 1
+    if half:
+        tolerance = 0.003
+    elif image.is_floating_point():
+        tolerance = 1e-05
+    else:
+        tolerance = 1
+    if half:
+        relative_tolerance = 0.05
+    elif image.is_floating_point():
+        relative_tolerance = 2e-05
+    else:
+        relative_tolerance = 0
     assert_tv_parity(
         cvcuda_tv.perspective,
         tvf.perspective,
@@ -485,8 +495,7 @@ def test_perspective(
         endpoints,
         interpolation=interpolation,
         fill=fill,
-        atol=(3e-3 if half else 1e-5 if image.is_floating_point() else 1)
-        + magnitude * (5e-2 if half else 2e-5 if image.is_floating_point() else 0),
+        atol=tolerance + magnitude * relative_tolerance,
         max_bad_frac=0.1 if half else 0,
     )
 
@@ -576,11 +585,14 @@ def test_resized_crop(
     half = image.dtype == torch.float16
     if image.dtype == torch.int16 and interpolation is InterpolationMode.BICUBIC:
         image = image.remainder(256)
-    atol = (
-        0
-        if interpolation in (InterpolationMode.NEAREST, InterpolationMode.NEAREST_EXACT)
-        else 3e-3 if half else 3e-5 if image.is_floating_point() else 1
-    )
+    if interpolation in (InterpolationMode.NEAREST, InterpolationMode.NEAREST_EXACT):
+        atol = 0
+    elif half:
+        atol = 0.003
+    elif image.is_floating_point():
+        atol = 3e-05
+    else:
+        atol = 1
     assert_tv_parity(
         cvcuda_tv.resized_crop,
         tvf.resized_crop,
@@ -602,17 +614,54 @@ def test_rgb_to_grayscale(assert_tv_parity, tvf, image, num_output_channels):
     # Tolerance only matters for the 3-channel path (luma conversion); the
     # 1-channel short-circuit is a pass-through or GRAY2RGB replication with
     # zero numeric error.
+    if image.is_floating_point() and image.element_size() == 2:
+        atol = 0.002
+    elif image.is_floating_point():
+        atol = 0.00011
+    else:
+        atol = 1
     assert_tv_parity(
         cvcuda_tv.rgb_to_grayscale,
         tvf.rgb_to_grayscale,
         image,
         num_output_channels=num_output_channels,
-        atol=(
-            2e-3
-            if (image.is_floating_point() and image.element_size() == 2)
-            else (1.1e-4 if image.is_floating_point() else 1)
-        ),
+        atol=atol,
     )
+
+
+def _rotation_fill_magnitude(fill):
+    if fill is None:
+        return 0
+    if isinstance(fill, list):
+        magnitude_part = fill[0]
+    else:
+        magnitude_part = fill
+    return abs(float(magnitude_part)) + 1
+
+
+def _rotation_tolerances(image, interpolation, fill):
+    half = image.is_floating_point() and image.element_size() == 2
+    if half:
+        atol_base = 0.003
+    elif image.is_floating_point():
+        atol_base = 1e-05
+    else:
+        atol_base = 1
+    magnitude = _rotation_fill_magnitude(fill)
+    if half:
+        atol_relative = 0.05
+    elif image.is_floating_point():
+        atol_relative = 2e-05
+    else:
+        atol_relative = 0
+    atol = atol_base + magnitude * atol_relative
+    if half:
+        max_bad_frac = 0.1
+    elif interpolation is InterpolationMode.NEAREST:
+        max_bad_frac = 0.05
+    else:
+        max_bad_frac = 0
+    return atol, max_bad_frac
 
 
 @images(dtypes=("uint8", "uint16", "float16", "float32"), channels=(1, 3, 4))
@@ -626,15 +675,7 @@ def test_rgb_to_grayscale(assert_tv_parity, tvf, image, num_output_channels):
 def test_rotate(
     assert_tv_parity, tvf, image, angle, center, interpolation, fill, expand
 ):
-    half = image.is_floating_point() and image.element_size() == 2
-    magnitude = (
-        0
-        if fill is None
-        else abs(float(fill[0] if isinstance(fill, list) else fill)) + 1
-    )
-    atol = (3e-3 if half else 1e-5 if image.is_floating_point() else 1) + magnitude * (
-        5e-2 if half else 2e-5 if image.is_floating_point() else 0
-    )
+    atol, max_bad_frac = _rotation_tolerances(image, interpolation, fill)
     assert_tv_parity(
         cvcuda_tv.rotate,
         tvf.rotate,
@@ -645,9 +686,7 @@ def test_rotate(
         fill=fill,
         expand=expand,
         atol=atol if interpolation is InterpolationMode.BILINEAR else 0,
-        max_bad_frac=(
-            0.1 if half else 0.05 if interpolation is InterpolationMode.NEAREST else 0
-        ),
+        max_bad_frac=max_bad_frac,
     )
 
 
@@ -685,13 +724,19 @@ def test_ten_crop(assert_tv_parity, tvf, image, size, vertical_flip):
 @pytest.mark.parametrize("scale", [True, False])
 @images(dtypes=("uint8", "float16", "float32", "float64"), channels=(1, 3))
 def test_to_dtype(assert_tv_parity, tvf, torch, image, target, scale):
+    if target == "float16":
+        atol = 0.001
+    elif target.startswith("float"):
+        atol = 1e-06
+    else:
+        atol = 1
     assert_tv_parity(
         cvcuda_tv.to_dtype,
         tvf.to_dtype,
         image,
         dtype=getattr(torch, target),
         scale=scale,
-        atol=1e-3 if target == "float16" else 1e-6 if target.startswith("float") else 1,
+        atol=atol,
     )
 
 

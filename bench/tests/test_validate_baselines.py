@@ -330,6 +330,27 @@ def test_python_only_sku_policy_rejects_cpp_metrics(tmp_path):
     assert any("unexpected metric field" in error for error in errors)
 
 
+@pytest.mark.parametrize(
+    "extra_field", ["gpu_time_us_pythno", "gpu_time_us", "metadata"]
+)
+@pytest.mark.parametrize("languages", [["cpp", "python"], ["python"]])
+def test_committed_baselines_reject_unknown_metric_keys(
+    tmp_path, extra_field, languages
+):
+    payload = _payload()
+    metrics = payload["configs"]["resize_basic"]["baselines"][_case()]["TESTSKU"]
+    if "cpp" not in languages:
+        for field in ("gpu_time_us_cpp", "gpu_noise_us_cpp", "gpu_bwutil_cpp"):
+            del metrics[field]
+    metrics[extra_field] = 1.0
+
+    errors = _write_tree(tmp_path, payload, baseline_policy={"languages": languages})
+
+    assert any(
+        "unexpected metric field" in error and extra_field in error for error in errors
+    )
+
+
 def test_valid_optional_paired_gap_stddev_passes(tmp_path):
     payload = _payload()
     payload["configs"]["resize_basic"]["baselines"][_case()]["TESTSKU"][

@@ -54,40 +54,60 @@ TEST_P(CheckStatusMacroTests, return_value)
 {
     const NVCVStatus status = GetParam();
 
-    int a = 0; // so that we have a colon in the macro
+    int a = 0; // captured so that the macro argument contains a comma
 
-    NVCV_EXPECT_STATUS(status, [a, status] { return status; })
-    NVCV_ASSERT_STATUS(status, [a, status] { return status; })
+    NVCV_EXPECT_STATUS(status,
+                       [a, status]
+                       {
+                           (void)a;
+                           return status;
+                       }())
+    NVCV_ASSERT_STATUS(status,
+                       [a, status]
+                       {
+                           (void)a;
+                           return status;
+                       }())
 }
 
 TEST_P(CheckStatusMacroTests, throw_return_void)
 {
     const NVCVStatus status = GetParam();
 
-    int a = 0; // so that we have a colon in the macro
+    int a = 0; // captured so that the macro argument contains a comma
 
-    NVCV_EXPECT_STATUS(status, [a, status] { throw priv::Exception(status, "."); })
-    NVCV_ASSERT_STATUS(status, [a, status] { throw priv::Exception(status, "."); })
+    NVCV_EXPECT_STATUS(status,
+                       [a, status]
+                       {
+                           (void)a;
+                           throw priv::Exception(status, ".");
+                       }())
+    NVCV_ASSERT_STATUS(status,
+                       [a, status]
+                       {
+                           (void)a;
+                           throw priv::Exception(status, ".");
+                       }())
 }
 
 TEST_P(CheckStatusMacroTests, throw_return_something_else)
 {
     const NVCVStatus status = GetParam();
 
-    int a = 0; // so that we have a colon in the macro
+    int a = 0; // captured so that the macro argument contains a comma
 
     NVCV_EXPECT_STATUS(status,
                        [a, status]
                        {
                            throw priv::Exception(status, ".");
                            return a;
-                       })
+                       }())
     NVCV_ASSERT_STATUS(status,
                        [a, status]
                        {
                            throw priv::Exception(status, ".");
                            return a;
-                       })
+                       }())
 }
 
 TEST(CheckStatusMacroTests, throw_with_extra_string)

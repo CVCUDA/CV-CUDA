@@ -67,14 +67,14 @@ def resize(state):
         return None
 
     try:
-        _, dst_H, dst_W = get_resize_output_shape(shape, resize_type)
+        _, dst_height, dst_width = get_resize_output_shape(shape, resize_type)
     except ValueError as error:
         state.skip(str(error))
         return None
 
     dtype_size = get_dtype_size(dtype_str)
     src_bytes = N * H * W * dtype_size
-    dst_bytes = N * dst_H * dst_W * dtype_size
+    dst_bytes = N * dst_height * dst_width * dtype_size
     if is_fake_planar:
         # reformat(NCHW->NHWC) + resize + reformat(NHWC->NCHW)
         state.add_global_memory_reads(2 * src_bytes + dst_bytes)
@@ -95,10 +95,10 @@ def resize(state):
             (N, H, W, nc), dtype, device_id, layout="NHWC", fill_mode=0
         )
         inter_dst = create_tensor(
-            (N, dst_H, dst_W, nc), dtype, device_id, layout="NHWC", fill_mode=0
+            (N, dst_height, dst_width, nc), dtype, device_id, layout="NHWC", fill_mode=0
         )
         dst = create_tensor(
-            (N, nc, dst_H, dst_W), dtype, device_id, layout="NCHW", fill_mode=0
+            (N, nc, dst_height, dst_width), dtype, device_id, layout="NCHW", fill_mode=0
         )
 
         def run_fake(launch):
@@ -111,7 +111,11 @@ def resize(state):
 
     if input_kind == "Tensor":
         src_shape = (N, nc, H, W) if is_planar else (N, H, W, nc)
-        dst_shape = (N, nc, dst_H, dst_W) if is_planar else (N, dst_H, dst_W, nc)
+        dst_shape = (
+            (N, nc, dst_height, dst_width)
+            if is_planar
+            else (N, dst_height, dst_width, nc)
+        )
         src = create_tensor(
             src_shape, dtype, device_id, layout=layout, fill_mode="checkerboard"
         )
@@ -127,7 +131,7 @@ def resize(state):
             fill_mode="checkerboard",
         )
         dst = create_image_batch_varshape(
-            (N, dst_H, dst_W, nc),
+            (N, dst_height, dst_width, nc),
             0,
             img_format,
             dtype=dtype,

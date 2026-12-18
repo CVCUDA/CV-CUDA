@@ -259,23 +259,67 @@ inline int ExpandGamma(const nvcv::TensorDataStridedCuda &gammas, int numImages,
 // Tensor kernels
 // ---------------------------------------------------------------------------------------------
 
-// Interleaved (NHWC/HWC) tensor gamma contrast: one thread per output pixel, applying the per-channel
-// gamma vector gamma_[sample] -- the same dense [sample*channels] layout the var-shape path uses, so
-// results are bit-exact with the var-shape kernel.
-template<typename D, typename gamma_type, class SrcWrapper, class DstWrapper>
+// Interleaved (NHWC/HWC) tensor gamma contrast: each thread applies the per-channel gamma vector
+// gamma_[sample] to kPixels columns. The dense [sample*channels] layout matches the var-shape path,
+// so results are bit-exact with the var-shape kernel.
+template<bool kFloating, typename D, typename gamma_type, class SrcWrapper, class DstWrapper, int kPixels = 1>
 __global__ void gamma_contrast_tensor_kernel(SrcWrapper src, DstWrapper dst,
                                              const cuda::Tensor1DWrap<gamma_type> gamma_, int2 size)
 {
-    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int x = blockIdx.x * (blockDim.x * kPixels) + threadIdx.x;
     const int y = blockIdx.y * blockDim.y + threadIdx.y;
     const int z = blockIdx.z;
     if (x >= size.x || y >= size.y)
         return;
 
     gamma_type gamma = gamma_[z];
-    gamma_type tmp   = (src[int3{x, y, z}] + 0.0f) / 255.0f;
-
-    dst[int3{x, y, z}] = nvcv::cuda::SaturateCast<D>(cuda::pow(tmp, gamma) * 255.0f);
+    // Separate loop pragmas preserve sibling kernel code generation.
+    if constexpr (kFloating && std::is_same_v<D, half3> && std::is_same_v<gamma_type, float3> && kPixels == 2)
+    {
+#pragma unroll 1
+        for (int pixel = 0; pixel < kPixels; ++pixel)
+        {
+            const int column = x + pixel * blockDim.x;
+            if constexpr (kPixels > 1)
+            {
+                if (column >= size.x)
+                    continue;
+            }
+            if constexpr (kFloating)
+            {
+                dst[int3{column, y, z}] = nvcv::cuda::SaturateCast<D>(
+                    cuda::clamp(cuda::pow(cuda::StaticCast<float>(src[int3{column, y, z}]), gamma), 0.f, 1.f));
+            }
+            else
+            {
+                gamma_type tmp          = (src[int3{column, y, z}] + 0.0f) / 255.0f;
+                dst[int3{column, y, z}] = nvcv::cuda::SaturateCast<D>(cuda::pow(tmp, gamma) * 255.0f);
+            }
+        }
+    }
+    else
+    {
+#pragma unroll
+        for (int pixel = 0; pixel < kPixels; ++pixel)
+        {
+            const int column = x + pixel * blockDim.x;
+            if constexpr (kPixels > 1)
+            {
+                if (column >= size.x)
+                    continue;
+            }
+            if constexpr (kFloating)
+            {
+                dst[int3{column, y, z}] = nvcv::cuda::SaturateCast<D>(
+                    cuda::clamp(cuda::pow(cuda::StaticCast<float>(src[int3{column, y, z}]), gamma), 0.f, 1.f));
+            }
+            else
+            {
+                gamma_type tmp          = (src[int3{column, y, z}] + 0.0f) / 255.0f;
+                dst[int3{column, y, z}] = nvcv::cuda::SaturateCast<D>(cuda::pow(tmp, gamma) * 255.0f);
+            }
+        }
+    }
 }
 
 template<typename D, typename gamma_type, class SrcWrapper, class DstWrapper, int NIX>
@@ -301,41 +345,120 @@ __global__ void gamma_contrast_tensor_u8_batched_kernel(SrcWrapper src, DstWrapp
     }
 }
 
-template<typename D, typename gamma_type, class SrcWrapper, class DstWrapper>
-__global__ void gamma_contrast_tensor_float_kernel(SrcWrapper src, DstWrapper dst,
-                                                   const cuda::Tensor1DWrap<gamma_type> gamma_, int2 size)
-{
-    const int x = blockIdx.x * blockDim.x + threadIdx.x;
-    const int y = blockIdx.y * blockDim.y + threadIdx.y;
-    const int z = blockIdx.z;
-    if (x >= size.x || y >= size.y)
-        return;
-
-    gamma_type gamma = gamma_[z];
-
-    dst[int3{x, y, z}] = nvcv::cuda::SaturateCast<D>(
-        cuda::clamp(cuda::pow(cuda::StaticCast<float>(src[int3{x, y, z}]), gamma), 0.f, 1.f));
-}
-
-// Planar (NCHW/CHW) tensor gamma contrast: one thread per output pixel, looping the channel planes and
+// Planar (NCHW/CHW) tensor gamma contrast: each thread visits horizontal pixels and channel planes,
 // reading the per-channel gamma as gammaArray[sample*channels + plane]. Bit-exact with the interleaved
 // and var-shape paths per channel.
-template<typename D, class SrcWrapper, class DstWrapper>
+template<bool kFloating, typename D, class SrcWrapper, class DstWrapper, int kChannels = 0, int kPixels = 1>
 __global__ void gamma_contrast_tensor_planar_kernel(SrcWrapper src, DstWrapper dst,
                                                     const cuda::Tensor1DWrap<float> gamma_, int2 size, int channels)
 {
-    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int x = blockIdx.x * (blockDim.x * kPixels) + threadIdx.x;
     const int y = blockIdx.y * blockDim.y + threadIdx.y;
     const int z = blockIdx.z;
     if (x >= size.x || y >= size.y)
         return;
 
-    for (int plane = 0; plane < channels; ++plane)
+    if constexpr (kChannels > 0)
+        channels = kChannels;
+
+    if constexpr (kFloating && kChannels == 3 && kPixels == 4)
+    {
+        const int  tileWidth = blockDim.x * kPixels;
+        const int  tileBase  = blockIdx.x * tileWidth;
+        const auto aligned
+            = (reinterpret_cast<std::uintptr_t>(&src[int4{tileBase, y, 0, z}])
+               | reinterpret_cast<std::uintptr_t>(&dst[int4{tileBase, y, 0, z}])
+               | static_cast<std::uintptr_t>(src.strides()[1]) | static_cast<std::uintptr_t>(dst.strides()[1]))
+            & (alignof(ushort4) - 1);
+        if (size.x - tileBase >= tileWidth && aligned == 0)
+        {
+            const int packedX = tileBase + threadIdx.x * kPixels;
+            ushort4   inputs[kChannels];
+#pragma unroll
+            for (int plane = 0; plane < kChannels; ++plane)
+            {
+                inputs[plane] = *reinterpret_cast<const ushort4 *>(&src[int4{packedX, y, plane, z}]);
+            }
+#pragma unroll
+            for (int plane = 0; plane < kChannels; ++plane)
+            {
+                const float   gamma           = gamma_[z * channels + plane];
+                const ushort4 input           = inputs[plane];
+                const D       values[kPixels] = {__ushort_as_half(input.x), __ushort_as_half(input.y),
+                                                 __ushort_as_half(input.z), __ushort_as_half(input.w)};
+                D             output[kPixels];
+#pragma unroll
+                for (int pixel = 0; pixel < kPixels; ++pixel)
+                {
+                    output[pixel] = nvcv::cuda::SaturateCast<D>(
+                        cuda::clamp(cuda::pow(cuda::StaticCast<float>(values[pixel]), gamma), 0.f, 1.f));
+                }
+                const ushort4 packedOutput = make_ushort4(__half_as_ushort(output[0]), __half_as_ushort(output[1]),
+                                                          __half_as_ushort(output[2]), __half_as_ushort(output[3]));
+                *reinterpret_cast<ushort4 *>(&dst[int4{packedX, y, plane, z}]) = packedOutput;
+            }
+            return;
+        }
+    }
+
+    auto applyPlane = [&](int plane)
     {
         const float gamma = gamma_[z * channels + plane];
-        const float tmp   = (src[int4{x, y, plane, z}] + 0.0f) / 255.0f;
+        if constexpr (kFloating && kChannels == 3 && kPixels == 4)
+        {
+            // Stage independent inputs before the long pow chains consume them.
+            D values[kPixels];
+#pragma unroll
+            for (int pixel = 0; pixel < kPixels; ++pixel)
+            {
+                const int column = x + pixel * blockDim.x;
+                if (column < size.x)
+                    values[pixel] = src[int4{column, y, plane, z}];
+            }
+#pragma unroll
+            for (int pixel = 0; pixel < kPixels; ++pixel)
+            {
+                const int column = x + pixel * blockDim.x;
+                if (column < size.x)
+                {
+                    dst[int4{column, y, plane, z}] = nvcv::cuda::SaturateCast<D>(
+                        cuda::clamp(cuda::pow(cuda::StaticCast<float>(values[pixel]), gamma), 0.f, 1.f));
+                }
+            }
+        }
+        else
+        {
+#pragma unroll
+            for (int pixel = 0; pixel < kPixels; ++pixel)
+            {
+                const int column = x + pixel * blockDim.x;
+                if constexpr (kPixels > 1)
+                {
+                    if (column >= size.x)
+                        continue;
+                }
+                if constexpr (kFloating)
+                {
+                    dst[int4{column, y, plane, z}] = nvcv::cuda::SaturateCast<D>(cuda::clamp(
+                        cuda::pow(cuda::StaticCast<float>(src[int4{column, y, plane, z}]), gamma), 0.f, 1.f));
+                }
+                else
+                {
+                    const float tmp                = (src[int4{column, y, plane, z}] + 0.0f) / 255.0f;
+                    dst[int4{column, y, plane, z}] = nvcv::cuda::SaturateCast<D>(cuda::pow(tmp, gamma) * 255.0f);
+                }
+            }
+        }
+    };
 
-        dst[int4{x, y, plane, z}] = nvcv::cuda::SaturateCast<D>(cuda::pow(tmp, gamma) * 255.0f);
+    if constexpr (kChannels > 0)
+    {
+#pragma unroll
+        for (int plane = 0; plane < kChannels; ++plane) applyPlane(plane);
+    }
+    else
+    {
+        for (int plane = 0; plane < channels; ++plane) applyPlane(plane);
     }
 }
 
@@ -389,26 +512,6 @@ __global__ void gamma_contrast_tensor_planar_u8_kernel(SrcWrapper src, DstWrappe
     }
 }
 
-template<typename D, class SrcWrapper, class DstWrapper>
-__global__ void gamma_contrast_tensor_planar_float_kernel(SrcWrapper src, DstWrapper dst,
-                                                          const cuda::Tensor1DWrap<float> gamma_, int2 size,
-                                                          int channels)
-{
-    const int x = blockIdx.x * blockDim.x + threadIdx.x;
-    const int y = blockIdx.y * blockDim.y + threadIdx.y;
-    const int z = blockIdx.z;
-    if (x >= size.x || y >= size.y)
-        return;
-
-    for (int plane = 0; plane < channels; ++plane)
-    {
-        const float gamma = gamma_[z * channels + plane];
-
-        dst[int4{x, y, plane, z}] = nvcv::cuda::SaturateCast<D>(
-            cuda::clamp(cuda::pow(cuda::StaticCast<float>(src[int4{x, y, plane, z}]), gamma), 0.f, 1.f));
-    }
-}
-
 // Scalar (host-float) gamma/gain variants. The gamma and gain are passed by value as kernel launch
 // arguments (no device gamma array, no ExpandGamma copy) and applied as out = gain * in**gamma -- the
 // torchvision adjust_gamma formula. Nearest rounding with gain == 1.0f (an exact IEEE no-op) is
@@ -424,7 +527,7 @@ __device__ __forceinline__ D gamma_contrast_saturate_cast(U value)
     return nvcv::cuda::SaturateCast<D>(value);
 }
 
-template<bool kTruncate, typename D, typename gamma_type, class SrcWrapper, class DstWrapper>
+template<bool kFloating, bool kTruncate, typename D, typename gamma_type, class SrcWrapper, class DstWrapper>
 __global__ void gamma_contrast_tensor_scalar_kernel(SrcWrapper src, DstWrapper dst, float gamma, float gain, int2 size)
 {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
@@ -433,29 +536,20 @@ __global__ void gamma_contrast_tensor_scalar_kernel(SrcWrapper src, DstWrapper d
     if (x >= size.x || y >= size.y)
         return;
 
-    gamma_type g   = nvcv::cuda::SetAll<gamma_type>(gamma);
-    gamma_type tmp = (src[int3{x, y, z}] + 0.0f) / 255.0f;
-
-    dst[int3{x, y, z}] = gamma_contrast_saturate_cast<kTruncate, D>(cuda::pow(tmp, g) * gain * 255.0f);
-}
-
-template<typename D, typename gamma_type, class SrcWrapper, class DstWrapper>
-__global__ void gamma_contrast_tensor_scalar_float_kernel(SrcWrapper src, DstWrapper dst, float gamma, float gain,
-                                                          int2 size)
-{
-    const int x = blockIdx.x * blockDim.x + threadIdx.x;
-    const int y = blockIdx.y * blockDim.y + threadIdx.y;
-    const int z = blockIdx.z;
-    if (x >= size.x || y >= size.y)
-        return;
-
     gamma_type g = nvcv::cuda::SetAll<gamma_type>(gamma);
-
-    dst[int3{x, y, z}] = nvcv::cuda::SaturateCast<D>(
-        cuda::clamp(cuda::pow(cuda::StaticCast<float>(src[int3{x, y, z}]), g) * gain, 0.f, 1.f));
+    if constexpr (kFloating)
+    {
+        dst[int3{x, y, z}] = nvcv::cuda::SaturateCast<D>(
+            cuda::clamp(cuda::pow(cuda::StaticCast<float>(src[int3{x, y, z}]), g) * gain, 0.f, 1.f));
+    }
+    else
+    {
+        gamma_type tmp     = (src[int3{x, y, z}] + 0.0f) / 255.0f;
+        dst[int3{x, y, z}] = gamma_contrast_saturate_cast<kTruncate, D>(cuda::pow(tmp, g) * gain * 255.0f);
+    }
 }
 
-template<bool kTruncate, typename D, class SrcWrapper, class DstWrapper>
+template<bool kFloating, bool kTruncate, typename D, class SrcWrapper, class DstWrapper>
 __global__ void gamma_contrast_tensor_planar_scalar_kernel(SrcWrapper src, DstWrapper dst, float gamma, float gain,
                                                            int2 size, int channels)
 {
@@ -467,26 +561,17 @@ __global__ void gamma_contrast_tensor_planar_scalar_kernel(SrcWrapper src, DstWr
 
     for (int plane = 0; plane < channels; ++plane)
     {
-        const float tmp = (src[int4{x, y, plane, z}] + 0.0f) / 255.0f;
-
-        dst[int4{x, y, plane, z}] = gamma_contrast_saturate_cast<kTruncate, D>(cuda::pow(tmp, gamma) * gain * 255.0f);
-    }
-}
-
-template<typename D, class SrcWrapper, class DstWrapper>
-__global__ void gamma_contrast_tensor_planar_scalar_float_kernel(SrcWrapper src, DstWrapper dst, float gamma,
-                                                                 float gain, int2 size, int channels)
-{
-    const int x = blockIdx.x * blockDim.x + threadIdx.x;
-    const int y = blockIdx.y * blockDim.y + threadIdx.y;
-    const int z = blockIdx.z;
-    if (x >= size.x || y >= size.y)
-        return;
-
-    for (int plane = 0; plane < channels; ++plane)
-    {
-        dst[int4{x, y, plane, z}] = nvcv::cuda::SaturateCast<D>(
-            cuda::clamp(cuda::pow(cuda::StaticCast<float>(src[int4{x, y, plane, z}]), gamma) * gain, 0.f, 1.f));
+        if constexpr (kFloating)
+        {
+            dst[int4{x, y, plane, z}] = nvcv::cuda::SaturateCast<D>(
+                cuda::clamp(cuda::pow(cuda::StaticCast<float>(src[int4{x, y, plane, z}]), gamma) * gain, 0.f, 1.f));
+        }
+        else
+        {
+            const float tmp = (src[int4{x, y, plane, z}] + 0.0f) / 255.0f;
+            dst[int4{x, y, plane, z}]
+                = gamma_contrast_saturate_cast<kTruncate, D>(cuda::pow(tmp, gamma) * gain * 255.0f);
+        }
     }
 }
 
@@ -526,7 +611,7 @@ inline bool gamma_contrast_tensor_u8_lut(const nvcv::TensorDataStridedCuda &inDa
 {
     constexpr int kNCH = kUniform ? 1 : C;
     using Table        = GammaLutTable<kNCH, kPlanar, kTruncate>;
-    using Carrier      = elem_stream::LutCarrier<Table>;
+    using Carrier      = elem_stream::LutCarrier<Table, kNCH == 3>;
     using ValueT       = std::conditional_t<kPlanar, uchar, cuda::MakeType<uchar, C>>;
 
     auto srcAccess = nvcv::TensorDataAccessStridedImagePlanar::Create(inData);
@@ -593,6 +678,56 @@ inline bool gamma_contrast_tensor_u8_lut_dispatch(const nvcv::TensorDataStridedC
 #undef GAMMA_CONTRAST_LUT_CASE
 }
 
+// U8 tensors guarantee byte alignment, which is weaker than uchar2/uchar4 pixel alignment.
+// Reuse the LUT entry expression when its wide carrier and the typed-pixel fallback both decline.
+template<bool kTruncate>
+__global__ void gamma_contrast_tensor_u8_unaligned_kernel(cuda::Tensor4DWrap<const uchar, int64_t>           src,
+                                                          cuda::Tensor4DWrap<uchar, int64_t>                 dst,
+                                                          typename GammaLutTable<1, false, kTruncate>::Param param,
+                                                          int2                                               size)
+{
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    const int n = blockIdx.z;
+    if (x >= size.x || y >= size.y)
+        return;
+
+    for (int c = 0; c < param.channels; ++c)
+    {
+        *dst.ptr(n, y, x, c) = GammaLutTable<1, false, kTruncate>::Entry(param, n, 0, c, *src.ptr(n, y, x, c));
+    }
+}
+
+template<bool kTruncate>
+inline bool gamma_contrast_tensor_u8_unaligned(const nvcv::TensorDataStridedCuda &inData,
+                                               const nvcv::TensorDataStridedCuda &outData, const float *gammaArray,
+                                               float scalarGamma, float gain, int channels, cudaStream_t stream)
+{
+    if (channels != 2 && channels != 4)
+        return false;
+
+    auto       srcAccess    = nvcv::TensorDataAccessStridedImagePlanar::Create(inData);
+    auto       dstAccess    = nvcv::TensorDataAccessStridedImagePlanar::Create(outData);
+    const auto pixelAligned = [channels](const auto &data, const auto &access)
+    {
+        return reinterpret_cast<uintptr_t>(data.basePtr()) % channels == 0
+            && (access.numRows() <= 1 || access.rowStride() % channels == 0)
+            && (access.numSamples() <= 1 || access.sampleStride() % channels == 0);
+    };
+    if (pixelAligned(inData, *srcAccess) && pixelAligned(outData, *dstAccess))
+        return false;
+
+    const int2 size{static_cast<int>(srcAccess->numCols()), static_cast<int>(srcAccess->numRows())};
+    const dim3 block(BLOCK, BLOCK / 4, 1);
+    const dim3 grid(util::DivUp(size.x, BLOCK), util::DivUp(size.y, BLOCK / 4), srcAccess->numSamples());
+    const typename GammaLutTable<1, false, kTruncate>::Param param{gammaArray, scalarGamma, gain, channels};
+    gamma_contrast_tensor_u8_unaligned_kernel<kTruncate>
+        <<<grid, block, 0, stream>>>(cuda::CreateTensorWrapNHWC<const uchar, int64_t>(inData),
+                                     cuda::CreateTensorWrapNHWC<uchar, int64_t>(outData), param, size);
+    NVCV_CHECK_THROW(cudaGetLastError());
+    return true;
+}
+
 // Interleaved launcher (T = vector pixel type for the channel count).
 template<typename T>
 void gamma_contrast_tensor(const nvcv::TensorDataStridedCuda &inData, const nvcv::TensorDataStridedCuda &outData,
@@ -612,7 +747,7 @@ void gamma_contrast_tensor(const nvcv::TensorDataStridedCuda &inData, const nvcv
 
     using gamma_type = cuda::ConvertBaseTypeTo<float, T>;
     cuda::Tensor1DWrap<gamma_type> gamma(gammaValues);
-    gamma_contrast_tensor_kernel<T, gamma_type><<<grid, block, 0, stream>>>(src, dst, gamma, size);
+    gamma_contrast_tensor_kernel<false, T, gamma_type><<<grid, block, 0, stream>>>(src, dst, gamma, size);
     NVCV_CHECK_THROW(cudaGetLastError());
 }
 
@@ -651,15 +786,17 @@ void gamma_contrast_tensor_float(const nvcv::TensorDataStridedCuda &inData, cons
     int2 size{static_cast<int>(srcAccess->numCols()), static_cast<int>(srcAccess->numRows())};
     int  batch = srcAccess->numSamples();
 
-    dim3 block(BLOCK, BLOCK / 4, 1);
-    dim3 grid(util::DivUp(size.x, BLOCK), util::DivUp(size.y, BLOCK / 4), batch);
+    constexpr int kPixels = std::is_same_v<T, half3> || std::is_same_v<T, half4> ? 2 : 1;
+    dim3          block(BLOCK, BLOCK / 4, 1);
+    dim3          grid(util::DivUp(size.x, BLOCK * kPixels), util::DivUp(size.y, BLOCK / 4), batch);
 
     auto src = cuda::CreateTensorWrapNHW<const T, int32_t>(inData);
     auto dst = cuda::CreateTensorWrapNHW<T, int32_t>(outData);
 
     using gamma_type = cuda::ConvertBaseTypeTo<float, T>;
     cuda::Tensor1DWrap<gamma_type> gamma(gammaValues);
-    gamma_contrast_tensor_float_kernel<T, gamma_type><<<grid, block, 0, stream>>>(src, dst, gamma, size);
+    gamma_contrast_tensor_kernel<true, T, gamma_type, decltype(src), decltype(dst), kPixels>
+        <<<grid, block, 0, stream>>>(src, dst, gamma, size);
     NVCV_CHECK_THROW(cudaGetLastError());
 }
 
@@ -685,7 +822,7 @@ void gamma_contrast_tensor_planar(const nvcv::TensorDataStridedCuda &inData, con
                                               static_cast<int32_t>(dstAccess->rowStride()));
 
     cuda::Tensor1DWrap<float> gamma(gammaValues);
-    gamma_contrast_tensor_planar_kernel<T><<<grid, block, 0, stream>>>(src, dst, gamma, size, channels);
+    gamma_contrast_tensor_planar_kernel<false, T><<<grid, block, 0, stream>>>(src, dst, gamma, size, channels);
     NVCV_CHECK_THROW(cudaGetLastError());
 }
 
@@ -738,7 +875,23 @@ void gamma_contrast_tensor_planar_float(const nvcv::TensorDataStridedCuda &inDat
                                               static_cast<int32_t>(dstAccess->rowStride()));
 
     cuda::Tensor1DWrap<float> gamma(gammaValues);
-    gamma_contrast_tensor_planar_float_kernel<T><<<grid, block, 0, stream>>>(src, dst, gamma, size, channels);
+    if constexpr (std::is_same_v<T, __half>)
+    {
+        if (channels == 3)
+        {
+            grid.x = util::DivUp(size.x, BLOCK * 4);
+            gamma_contrast_tensor_planar_kernel<true, T, decltype(src), decltype(dst), 3, 4>
+                <<<grid, block, 0, stream>>>(src, dst, gamma, size, channels);
+        }
+        else
+        {
+            gamma_contrast_tensor_planar_kernel<true, T><<<grid, block, 0, stream>>>(src, dst, gamma, size, channels);
+        }
+    }
+    else
+    {
+        gamma_contrast_tensor_planar_kernel<true, T><<<grid, block, 0, stream>>>(src, dst, gamma, size, channels);
+    }
     NVCV_CHECK_THROW(cudaGetLastError());
 }
 
@@ -763,12 +916,12 @@ void gamma_contrast_tensor_scalar(const nvcv::TensorDataStridedCuda &inData, con
     using gamma_type = cuda::ConvertBaseTypeTo<float, T>;
     if (roundMode == NVCV_ROUND_TRUNCATE)
     {
-        gamma_contrast_tensor_scalar_kernel<true, T, gamma_type>
+        gamma_contrast_tensor_scalar_kernel<false, true, T, gamma_type>
             <<<grid, block, 0, stream>>>(src, dst, gamma, gain, size);
     }
     else
     {
-        gamma_contrast_tensor_scalar_kernel<false, T, gamma_type>
+        gamma_contrast_tensor_scalar_kernel<false, false, T, gamma_type>
             <<<grid, block, 0, stream>>>(src, dst, gamma, gain, size);
     }
     NVCV_CHECK_THROW(cudaGetLastError());
@@ -792,7 +945,8 @@ void gamma_contrast_tensor_scalar_float(const nvcv::TensorDataStridedCuda &inDat
     auto dst = cuda::CreateTensorWrapNHW<T, int32_t>(outData);
 
     using gamma_type = cuda::ConvertBaseTypeTo<float, T>;
-    gamma_contrast_tensor_scalar_float_kernel<T, gamma_type><<<grid, block, 0, stream>>>(src, dst, gamma, gain, size);
+    gamma_contrast_tensor_scalar_kernel<true, false, T, gamma_type>
+        <<<grid, block, 0, stream>>>(src, dst, gamma, gain, size);
     NVCV_CHECK_THROW(cudaGetLastError());
 }
 
@@ -819,12 +973,12 @@ void gamma_contrast_tensor_planar_scalar(const nvcv::TensorDataStridedCuda &inDa
 
     if (roundMode == NVCV_ROUND_TRUNCATE)
     {
-        gamma_contrast_tensor_planar_scalar_kernel<true, T>
+        gamma_contrast_tensor_planar_scalar_kernel<false, true, T>
             <<<grid, block, 0, stream>>>(src, dst, gamma, gain, size, channels);
     }
     else
     {
-        gamma_contrast_tensor_planar_scalar_kernel<false, T>
+        gamma_contrast_tensor_planar_scalar_kernel<false, false, T>
             <<<grid, block, 0, stream>>>(src, dst, gamma, gain, size, channels);
     }
     NVCV_CHECK_THROW(cudaGetLastError());
@@ -851,7 +1005,7 @@ void gamma_contrast_tensor_planar_scalar_float(const nvcv::TensorDataStridedCuda
                                               static_cast<int32_t>(dstAccess->planeStride()),
                                               static_cast<int32_t>(dstAccess->rowStride()));
 
-    gamma_contrast_tensor_planar_scalar_float_kernel<T>
+    gamma_contrast_tensor_planar_scalar_kernel<true, false, T>
         <<<grid, block, 0, stream>>>(src, dst, gamma, gain, size, channels);
     NVCV_CHECK_THROW(cudaGetLastError());
 }
@@ -860,8 +1014,7 @@ void gamma_contrast_tensor_planar_scalar_float(const nvcv::TensorDataStridedCuda
 // Var-shape kernels
 // ---------------------------------------------------------------------------------------------
 
-// apply 255*((x/255)**gamma) on each pixel
-template<typename D, typename gamma_type>
+template<bool kFloating, typename D, typename gamma_type>
 __global__ void gamma_contrast_kernel(const cuda::ImageBatchVarShapeWrap<D> src, cuda::ImageBatchVarShapeWrap<D> dst,
                                       const cuda::Tensor1DWrap<gamma_type> gamma_)
 {
@@ -872,33 +1025,45 @@ __global__ void gamma_contrast_kernel(const cuda::ImageBatchVarShapeWrap<D> src,
         return;
 
     gamma_type gamma = gamma_[batch_idx];
-    gamma_type tmp   = (*src.ptr(batch_idx, dst_y, dst_x) + 0.0f) / 255.0f;
-
-    D out                             = nvcv::cuda::SaturateCast<D>(cuda::pow(tmp, gamma) * 255.0f);
-    *dst.ptr(batch_idx, dst_y, dst_x) = out;
+    if constexpr (kFloating)
+    {
+        *dst.ptr(batch_idx, dst_y, dst_x) = nvcv::cuda::SaturateCast<D>(
+            cuda::clamp(cuda::pow(cuda::StaticCast<float>(*src.ptr(batch_idx, dst_y, dst_x)), gamma), 0.f, 1.f));
+    }
+    else
+    {
+        gamma_type tmp                    = (*src.ptr(batch_idx, dst_y, dst_x) + 0.0f) / 255.0f;
+        D          out                    = nvcv::cuda::SaturateCast<D>(cuda::pow(tmp, gamma) * 255.0f);
+        *dst.ptr(batch_idx, dst_y, dst_x) = out;
+    }
 }
 
-// Single-channel U8 var-shape path: one thread owns sixteen adjacent pixels so image metadata and gamma
-// lookup are amortized across sixteen independent power evaluations. Misaligned rows and trailing
-// columns remain scalar.
+// Single-channel U8 var-shape path: cache the exact 256 possible results per block,
+// keeping the existing sixteen-pixel ownership for padded rows and trailing columns.
 __global__ void gamma_contrast_u8_kernel(const cuda::ImageBatchVarShapeWrap<uchar> src,
                                          cuda::ImageBatchVarShapeWrap<uchar>       dst,
                                          const cuda::Tensor1DWrap<float>           gamma_)
 {
     constexpr int NIX = 16;
 
-    const int dst_x     = (blockIdx.x * blockDim.x + threadIdx.x) * NIX;
-    const int dst_y     = blockIdx.y * blockDim.y + threadIdx.y;
-    const int batch_idx = blockIdx.z;
-    const int width     = dst.width(batch_idx);
+    const int        dst_x     = (blockIdx.x * blockDim.x + threadIdx.x) * NIX;
+    const int        dst_y     = blockIdx.y * blockDim.y + threadIdx.y;
+    const int        batch_idx = blockIdx.z;
+    const int        width     = dst.width(batch_idx);
+    __shared__ uchar lut[256];
+    const int        table_index = threadIdx.y * blockDim.x + threadIdx.x;
+    const float      gamma       = gamma_[batch_idx];
+    const uchar      value       = static_cast<uchar>(table_index);
+    const float      tmp         = (value + 0.0f) / 255.0f;
+    lut[table_index]             = nvcv::cuda::SaturateCast<uchar>(cuda::pow(tmp, gamma) * 255.0f);
+    __syncthreads();
+
     if (dst_x >= width || dst_y >= dst.height(batch_idx))
         return;
 
-    const float gamma = gamma_[batch_idx];
-    auto        apply = [gamma](uchar value)
+    auto apply = [table = lut](uchar value)
     {
-        const float tmp = (value + 0.0f) / 255.0f;
-        return nvcv::cuda::SaturateCast<uchar>(cuda::pow(tmp, gamma) * 255.0f);
+        return table[value];
     };
 
     const uchar *src_ptr = src.ptr(batch_idx, dst_y, dst_x);
@@ -935,11 +1100,48 @@ __global__ void gamma_contrast_u8_kernel(const cuda::ImageBatchVarShapeWrap<ucha
     }
 }
 
-template<typename D, typename gamma_type, int NIX>
-__global__ void gamma_contrast_u8_batched_kernel(const cuda::ImageBatchVarShapeWrap<D> src,
-                                                 cuda::ImageBatchVarShapeWrap<D>       dst,
-                                                 const cuda::Tensor1DWrap<gamma_type>  gamma_)
+template<bool kFloating, typename D, typename gamma_type, int NIX>
+__global__ void gamma_contrast_batched_kernel(const cuda::ImageBatchVarShapeWrap<D> src,
+                                              cuda::ImageBatchVarShapeWrap<D>       dst,
+                                              const cuda::Tensor1DWrap<gamma_type>  gamma_)
 {
+    if constexpr (!kFloating && std::is_same_v<D, uchar4> && std::is_same_v<gamma_type, float4> && NIX == 3)
+    {
+        __shared__ uchar lut[4][256];
+        const int        table_index = threadIdx.y * blockDim.x + threadIdx.x;
+        const int        batch_idx   = blockIdx.z;
+        const float4     gamma       = gamma_[batch_idx];
+        const uchar      value       = static_cast<uchar>(table_index);
+        const uchar4     table_input = {value, value, value, value};
+        const float4     tmp         = (table_input + 0.0f) / 255.0f;
+        const uchar4     table_value = nvcv::cuda::SaturateCast<uchar4>(cuda::pow(tmp, gamma) * 255.0f);
+        lut[0][table_index]          = table_value.x;
+        lut[1][table_index]          = table_value.y;
+        lut[2][table_index]          = table_value.z;
+        lut[3][table_index]          = table_value.w;
+        // Every thread publishes its table entries before threads outside the image return.
+        __syncthreads();
+
+        const int dst_x = (blockIdx.x * blockDim.x + threadIdx.x) * NIX;
+        const int dst_y = blockIdx.y * blockDim.y + threadIdx.y;
+        const int width = dst.width(batch_idx);
+        if (dst_x >= width || dst_y >= dst.height(batch_idx))
+            return;
+
+        const uchar4 *src_ptr = src.ptr(batch_idx, dst_y, dst_x);
+        uchar4       *dst_ptr = dst.ptr(batch_idx, dst_y, dst_x);
+#pragma unroll
+        for (int pixel = 0; pixel < NIX; ++pixel)
+        {
+            if (dst_x + pixel < width)
+            {
+                const uchar4 input = src_ptr[pixel];
+                dst_ptr[pixel]     = {lut[0][input.x], lut[1][input.y], lut[2][input.z], lut[3][input.w]};
+            }
+        }
+        return;
+    }
+
     const int dst_x     = (blockIdx.x * blockDim.x + threadIdx.x) * NIX;
     const int dst_y     = blockIdx.y * blockDim.y + threadIdx.y;
     const int batch_idx = blockIdx.z;
@@ -951,58 +1153,88 @@ __global__ void gamma_contrast_u8_batched_kernel(const cuda::ImageBatchVarShapeW
     const D         *src_ptr = src.ptr(batch_idx, dst_y, dst_x);
     D               *dst_ptr = dst.ptr(batch_idx, dst_y, dst_x);
 
-#pragma unroll
-    for (int i = 0; i < NIX; ++i)
+    // Separate unroll pragmas preserve sibling kernel code generation.
+    if constexpr (kFloating
+                  && ((std::is_same_v<D, half4> && NIX == 4)
+                      || (std::is_same_v<D, half3> && std::is_same_v<gamma_type, float3> && NIX == 2)))
     {
-        if (dst_x + i < width)
+#pragma unroll 1
+        for (int i = 0; i < NIX; ++i)
         {
-            const gamma_type tmp = (src_ptr[i] + 0.0f) / 255.0f;
-            dst_ptr[i]           = nvcv::cuda::SaturateCast<D>(cuda::pow(tmp, gamma) * 255.0f);
+            if (dst_x + i < width)
+            {
+                if constexpr (kFloating)
+                {
+                    dst_ptr[i] = nvcv::cuda::SaturateCast<D>(
+                        cuda::clamp(cuda::pow(cuda::StaticCast<float>(src_ptr[i]), gamma), 0.f, 1.f));
+                }
+                else
+                {
+                    const gamma_type tmp = (src_ptr[i] + 0.0f) / 255.0f;
+                    dst_ptr[i]           = nvcv::cuda::SaturateCast<D>(cuda::pow(tmp, gamma) * 255.0f);
+                }
+            }
+        }
+    }
+    else
+    {
+#pragma unroll
+        for (int i = 0; i < NIX; ++i)
+        {
+            if (dst_x + i < width)
+            {
+                if constexpr (kFloating)
+                {
+                    dst_ptr[i] = nvcv::cuda::SaturateCast<D>(
+                        cuda::clamp(cuda::pow(cuda::StaticCast<float>(src_ptr[i]), gamma), 0.f, 1.f));
+                }
+                else
+                {
+                    const gamma_type tmp = (src_ptr[i] + 0.0f) / 255.0f;
+                    dst_ptr[i]           = nvcv::cuda::SaturateCast<D>(cuda::pow(tmp, gamma) * 255.0f);
+                }
+            }
         }
     }
 }
 
-// apply (x**gamma) on each pixel
-template<typename D, typename gamma_type>
-__global__ void gamma_contrast_float_kernel(const cuda::ImageBatchVarShapeWrap<D> src,
-                                            cuda::ImageBatchVarShapeWrap<D>       dst,
-                                            const cuda::Tensor1DWrap<gamma_type>  gamma_)
+// Each block owns whole RGB pixels within disjoint row segments, so padded rows never affect channel phase.
+__global__ void gamma_contrast_u8_rgb_lut_kernel(const cuda::ImageBatchVarShapeWrap<uchar3> src,
+                                                 cuda::ImageBatchVarShapeWrap<uchar3>       dst,
+                                                 const cuda::Tensor1DWrap<float3>           gamma_)
 {
-    const int dst_x     = blockIdx.x * blockDim.x + threadIdx.x;
-    const int dst_y     = blockIdx.y * blockDim.y + threadIdx.y;
-    const int batch_idx = blockIdx.z;
-    if (dst_x >= dst.width(batch_idx) || dst_y >= dst.height(batch_idx))
-        return;
+    __shared__ uchar lut[3][256];
 
-    gamma_type gamma = gamma_[batch_idx];
+    constexpr int kThreads = BLOCK * (BLOCK / 4);
+    static_assert(kThreads == 256);
+    const int    thread      = threadIdx.y * blockDim.x + threadIdx.x;
+    const int    batch_idx   = blockIdx.z;
+    const float3 gamma       = gamma_[batch_idx];
+    const uchar  value       = static_cast<uchar>(thread);
+    const uchar3 table_input = {value, value, value};
+    const float3 tmp         = (table_input + 0.0f) / 255.0f;
+    const uchar3 table_value = nvcv::cuda::SaturateCast<uchar3>(cuda::pow(tmp, gamma) * 255.0f);
+    lut[0][thread]           = table_value.x;
+    lut[1][thread]           = table_value.y;
+    lut[2][thread]           = table_value.z;
 
-    *dst.ptr(batch_idx, dst_y, dst_x) = nvcv::cuda::SaturateCast<D>(
-        cuda::clamp(cuda::pow(cuda::StaticCast<float>(*src.ptr(batch_idx, dst_y, dst_x)), gamma), 0.f, 1.f));
-}
+    // Even threads past the end of a short row must publish their table entries before any pixel lookup.
+    __syncthreads();
 
-template<typename D, typename gamma_type, int NIX>
-__global__ void gamma_contrast_float_batched_kernel(const cuda::ImageBatchVarShapeWrap<D> src,
-                                                    cuda::ImageBatchVarShapeWrap<D>       dst,
-                                                    const cuda::Tensor1DWrap<gamma_type>  gamma_)
-{
-    const int dst_x     = (blockIdx.x * blockDim.x + threadIdx.x) * NIX;
-    const int dst_y     = blockIdx.y * blockDim.y + threadIdx.y;
-    const int batch_idx = blockIdx.z;
-    const int width     = dst.width(batch_idx);
-    if (dst_x >= width || dst_y >= dst.height(batch_idx))
-        return;
-
-    const gamma_type gamma   = gamma_[batch_idx];
-    const D         *src_ptr = src.ptr(batch_idx, dst_y, dst_x);
-    D               *dst_ptr = dst.ptr(batch_idx, dst_y, dst_x);
-
-#pragma unroll
-    for (int i = 0; i < NIX; ++i)
+    const int      width            = dst.width(batch_idx);
+    const int      height           = dst.height(batch_idx);
+    const uint64_t segments_per_row = (static_cast<uint64_t>(width) + kThreads - 1) / kThreads;
+    const uint64_t segments         = segments_per_row * height;
+    for (uint64_t segment = blockIdx.x; segment < segments; segment += gridDim.x)
     {
-        if (dst_x + i < width)
+        const int y = static_cast<int>(segment / segments_per_row);
+        const int x = static_cast<int>((segment % segments_per_row) * kThreads + thread);
+        if (x < width)
         {
-            dst_ptr[i] = nvcv::cuda::SaturateCast<D>(
-                cuda::clamp(cuda::pow(cuda::StaticCast<float>(src_ptr[i]), gamma), 0.f, 1.f));
+            // A complete source pixel is captured before its matching in-place destination can be written.
+            const uchar3 input        = *src.ptr(batch_idx, y, x);
+            const uchar3 output       = {lut[0][input.x], lut[1][input.y], lut[2][input.z]};
+            *dst.ptr(batch_idx, y, x) = output;
         }
     }
 }
@@ -1011,23 +1243,45 @@ __global__ void gamma_contrast_float_batched_kernel(const cuda::ImageBatchVarSha
 // other channels, so grid.z runs over images and the kernel loops the channel planes -- reading the
 // per-channel gamma as gammaValues[batch*channels + plane], exactly the value the interleaved kernel
 // pulls from its vector gamma_[batch]. Each plane's result is bit-exact with the interleaved path.
-template<typename D>
+template<bool kFloating, typename D>
 __global__ void gamma_contrast_planar_kernel(const cuda::ImageBatchVarShapeWrap<D> src,
                                              cuda::ImageBatchVarShapeWrap<D>       dst,
                                              const cuda::Tensor1DWrap<float> gamma_, int channels)
 {
-    const int dst_x     = blockIdx.x * blockDim.x + threadIdx.x;
-    const int dst_y     = blockIdx.y * blockDim.y + threadIdx.y;
-    const int batch_idx = blockIdx.z;
+    constexpr int kPixels   = kFloating && std::is_same_v<D, float> ? 2 : 1;
+    const int     dst_x     = (blockIdx.x * blockDim.x + threadIdx.x) * kPixels;
+    const int     dst_y     = blockIdx.y * blockDim.y + threadIdx.y;
+    const int     batch_idx = blockIdx.z;
     if (dst_x >= dst.width(batch_idx) || dst_y >= dst.height(batch_idx))
         return;
 
     for (int plane = 0; plane < channels; ++plane)
     {
         const float gamma = gamma_[batch_idx * channels + plane];
-        const float tmp   = (*src.ptr(batch_idx, plane, dst_y, dst_x) + 0.0f) / 255.0f;
-
-        *dst.ptr(batch_idx, plane, dst_y, dst_x) = nvcv::cuda::SaturateCast<D>(cuda::pow(tmp, gamma) * 255.0f);
+        if constexpr (kFloating && std::is_same_v<D, float>)
+        {
+            const D *src_ptr = src.ptr(batch_idx, plane, dst_y, dst_x);
+            D       *dst_ptr = dst.ptr(batch_idx, plane, dst_y, dst_x);
+#pragma unroll
+            for (int pixel = 0; pixel < kPixels; ++pixel)
+            {
+                if (dst_x + pixel < dst.width(batch_idx))
+                {
+                    dst_ptr[pixel] = nvcv::cuda::SaturateCast<D>(
+                        cuda::clamp(cuda::pow(cuda::StaticCast<float>(src_ptr[pixel]), gamma), 0.f, 1.f));
+                }
+            }
+        }
+        else if constexpr (kFloating)
+        {
+            *dst.ptr(batch_idx, plane, dst_y, dst_x) = nvcv::cuda::SaturateCast<D>(cuda::clamp(
+                cuda::pow(cuda::StaticCast<float>(*src.ptr(batch_idx, plane, dst_y, dst_x)), gamma), 0.f, 1.f));
+        }
+        else
+        {
+            const float tmp                          = (*src.ptr(batch_idx, plane, dst_y, dst_x) + 0.0f) / 255.0f;
+            *dst.ptr(batch_idx, plane, dst_y, dst_x) = nvcv::cuda::SaturateCast<D>(cuda::pow(tmp, gamma) * 255.0f);
+        }
     }
 }
 
@@ -1037,20 +1291,30 @@ __global__ void gamma_contrast_planar_u8_kernel(const cuda::ImageBatchVarShapeWr
 {
     constexpr int NIX = 16;
 
-    const int dst_x     = (blockIdx.x * blockDim.x + threadIdx.x) * NIX;
-    const int dst_y     = blockIdx.y * blockDim.y + threadIdx.y;
-    const int batch_idx = blockIdx.z;
-    const int width     = dst.width(batch_idx);
+    const int        dst_x     = (blockIdx.x * blockDim.x + threadIdx.x) * NIX;
+    const int        dst_y     = blockIdx.y * blockDim.y + threadIdx.y;
+    const int        batch_idx = blockIdx.z;
+    const int        width     = dst.width(batch_idx);
+    __shared__ uchar lut[4][256];
+    const int        table_index = threadIdx.y * blockDim.x + threadIdx.x;
+    const uchar      value       = static_cast<uchar>(table_index);
+    const float      tmp         = (value + 0.0f) / 255.0f;
+    for (int plane = 0; plane < channels; ++plane)
+    {
+        const float gamma       = gamma_[batch_idx * channels + plane];
+        lut[plane][table_index] = nvcv::cuda::SaturateCast<uchar>(cuda::pow(tmp, gamma) * 255.0f);
+    }
+    // Complete every plane table before threads outside the image return.
+    __syncthreads();
+
     if (dst_x >= width || dst_y >= dst.height(batch_idx))
         return;
 
     for (int plane = 0; plane < channels; ++plane)
     {
-        const float gamma = gamma_[batch_idx * channels + plane];
-        auto        apply = [gamma](uchar value)
+        auto apply = [table = lut[plane]](uchar value)
         {
-            const float tmp = (value + 0.0f) / 255.0f;
-            return nvcv::cuda::SaturateCast<uchar>(cuda::pow(tmp, gamma) * 255.0f);
+            return table[value];
         };
 
         const uchar *src_ptr = src.ptr(batch_idx, plane, dst_y, dst_x);
@@ -1088,27 +1352,6 @@ __global__ void gamma_contrast_planar_u8_kernel(const cuda::ImageBatchVarShapeWr
     }
 }
 
-// Planar gamma contrast for float images: apply (x**gamma) and clamp to [0, 1], per channel plane.
-template<typename D>
-__global__ void gamma_contrast_float_planar_kernel(const cuda::ImageBatchVarShapeWrap<D> src,
-                                                   cuda::ImageBatchVarShapeWrap<D>       dst,
-                                                   const cuda::Tensor1DWrap<float> gamma_, int channels)
-{
-    const int dst_x     = blockIdx.x * blockDim.x + threadIdx.x;
-    const int dst_y     = blockIdx.y * blockDim.y + threadIdx.y;
-    const int batch_idx = blockIdx.z;
-    if (dst_x >= dst.width(batch_idx) || dst_y >= dst.height(batch_idx))
-        return;
-
-    for (int plane = 0; plane < channels; ++plane)
-    {
-        const float gamma = gamma_[batch_idx * channels + plane];
-
-        *dst.ptr(batch_idx, plane, dst_y, dst_x) = nvcv::cuda::SaturateCast<D>(
-            cuda::clamp(cuda::pow(cuda::StaticCast<float>(*src.ptr(batch_idx, plane, dst_y, dst_x)), gamma), 0.f, 1.f));
-    }
-}
-
 template<typename T>
 void gamma_contrast_planar(const nvcv::ImageBatchVarShapeDataStridedCuda &in,
                            const nvcv::ImageBatchVarShapeDataStridedCuda &out, float *gammaValues, int channels,
@@ -1124,7 +1367,7 @@ void gamma_contrast_planar(const nvcv::ImageBatchVarShapeDataStridedCuda &in,
     cuda::ImageBatchVarShapeWrap<T> dst_ptr(out);
 
     cuda::Tensor1DWrap<float> gamma(gammaValues);
-    gamma_contrast_planar_kernel<T><<<grid, block, 0, stream>>>(src_ptr, dst_ptr, gamma, channels);
+    gamma_contrast_planar_kernel<false, T><<<grid, block, 0, stream>>>(src_ptr, dst_ptr, gamma, channels);
     NVCV_CHECK_THROW(cudaGetLastError());
 }
 
@@ -1154,17 +1397,18 @@ void gamma_contrast_float_planar(const nvcv::ImageBatchVarShapeDataStridedCuda &
                                  const nvcv::ImageBatchVarShapeDataStridedCuda &out, float *gammaValues, int channels,
                                  cudaStream_t stream)
 {
-    int max_width  = in.maxSize().w;
-    int max_height = in.maxSize().h;
-    int batch      = in.numImages();
+    constexpr int kPixels    = std::is_same_v<T, float> ? 2 : 1;
+    int           max_width  = in.maxSize().w;
+    int           max_height = in.maxSize().h;
+    int           batch      = in.numImages();
 
-    dim3                            block(BLOCK, BLOCK / 4, 1);
-    dim3                            grid(util::DivUp(max_width, BLOCK), util::DivUp(max_height, BLOCK / 4), batch);
+    dim3 block(BLOCK, BLOCK / 4, 1);
+    dim3 grid(util::DivUp(max_width, BLOCK * kPixels), util::DivUp(max_height, BLOCK / 4), batch);
     cuda::ImageBatchVarShapeWrap<T> src_ptr(in);
     cuda::ImageBatchVarShapeWrap<T> dst_ptr(out);
 
     cuda::Tensor1DWrap<float> gamma(gammaValues);
-    gamma_contrast_float_planar_kernel<T><<<grid, block, 0, stream>>>(src_ptr, dst_ptr, gamma, channels);
+    gamma_contrast_planar_kernel<true, T><<<grid, block, 0, stream>>>(src_ptr, dst_ptr, gamma, channels);
     NVCV_CHECK_THROW(cudaGetLastError());
 }
 
@@ -1183,7 +1427,7 @@ void gamma_contrast(const nvcv::ImageBatchVarShapeDataStridedCuda &in,
 
     using gamma_type = cuda::ConvertBaseTypeTo<float, T>;
     cuda::Tensor1DWrap<gamma_type> gamma(gammaValues);
-    gamma_contrast_kernel<T, gamma_type><<<grid, block, 0, stream>>>(src_ptr, dst_ptr, gamma);
+    gamma_contrast_kernel<false, T, gamma_type><<<grid, block, 0, stream>>>(src_ptr, dst_ptr, gamma);
     NVCV_CHECK_THROW(cudaGetLastError());
 }
 
@@ -1227,7 +1471,35 @@ void gamma_contrast_u8_batched(const nvcv::ImageBatchVarShapeDataStridedCuda &in
 
     using gamma_type = cuda::ConvertBaseTypeTo<float, T>;
     cuda::Tensor1DWrap<gamma_type> gamma(gammaValues);
-    gamma_contrast_u8_batched_kernel<T, gamma_type, NIX><<<grid, block, 0, stream>>>(src_ptr, dst_ptr, gamma);
+    gamma_contrast_batched_kernel<false, T, gamma_type, NIX><<<grid, block, 0, stream>>>(src_ptr, dst_ptr, gamma);
+    NVCV_CHECK_THROW(cudaGetLastError());
+}
+
+inline void gamma_contrast_u8_rgb_lut(const nvcv::ImageBatchVarShapeDataStridedCuda &in,
+                                      const nvcv::ImageBatchVarShapeDataStridedCuda &out, float *gammaValues,
+                                      cudaStream_t stream)
+{
+    // Preserve the previous grid.y launch limit; wrapper byte offsets are still signed int.
+    if (in.maxSize().h > 65535 * (BLOCK / 4))
+    {
+        gamma_contrast_u8_batched<uchar3>(in, out, gammaValues, stream);
+        return;
+    }
+
+    constexpr int  kThreads     = BLOCK * (BLOCK / 4);
+    constexpr int  kBlockBudget = 4096;
+    const int      batch        = in.numImages();
+    const uint64_t max_segments = ((static_cast<uint64_t>(in.maxSize().w) + kThreads - 1) / kThreads) * in.maxSize().h;
+    // A fixed cap amortizes table construction without a new device query, allocation, or parameter cache.
+    const int      max_blocks = std::max(kBlockBudget / std::max(batch, 1), 1);
+    const int      blocks     = static_cast<int>(std::min<uint64_t>(max_segments, max_blocks));
+
+    dim3                                 block(BLOCK, BLOCK / 4, 1);
+    dim3                                 grid(blocks, 1, batch);
+    cuda::ImageBatchVarShapeWrap<uchar3> src_ptr(in);
+    cuda::ImageBatchVarShapeWrap<uchar3> dst_ptr(out);
+    cuda::Tensor1DWrap<float3>           gamma(gammaValues);
+    gamma_contrast_u8_rgb_lut_kernel<<<grid, block, 0, stream>>>(src_ptr, dst_ptr, gamma);
     NVCV_CHECK_THROW(cudaGetLastError());
 }
 
@@ -1246,7 +1518,7 @@ void gamma_contrast_float(const nvcv::ImageBatchVarShapeDataStridedCuda &in,
 
     using gamma_type = cuda::ConvertBaseTypeTo<float, T>;
     cuda::Tensor1DWrap<gamma_type> gamma(gammaValues);
-    gamma_contrast_float_kernel<T, gamma_type><<<grid, block, 0, stream>>>(src_ptr, dst_ptr, gamma);
+    gamma_contrast_kernel<true, T, gamma_type><<<grid, block, 0, stream>>>(src_ptr, dst_ptr, gamma);
     NVCV_CHECK_THROW(cudaGetLastError());
 }
 
@@ -1255,7 +1527,7 @@ void gamma_contrast_float_batched(const nvcv::ImageBatchVarShapeDataStridedCuda 
                                   const nvcv::ImageBatchVarShapeDataStridedCuda &out, float *gammaValues,
                                   cudaStream_t stream)
 {
-    constexpr int NIX = 2;
+    constexpr int NIX = std::is_same_v<T, half4> ? 4 : 2;
 
     int max_width  = in.maxSize().w;
     int max_height = in.maxSize().h;
@@ -1269,7 +1541,7 @@ void gamma_contrast_float_batched(const nvcv::ImageBatchVarShapeDataStridedCuda 
 
     using gamma_type = cuda::ConvertBaseTypeTo<float, T>;
     cuda::Tensor1DWrap<gamma_type> gamma(gammaValues);
-    gamma_contrast_float_batched_kernel<T, gamma_type, NIX><<<grid, block, 0, stream>>>(src_ptr, dst_ptr, gamma);
+    gamma_contrast_batched_kernel<true, T, gamma_type, NIX><<<grid, block, 0, stream>>>(src_ptr, dst_ptr, gamma);
     NVCV_CHECK_THROW(cudaGetLastError());
 }
 
@@ -1379,6 +1651,12 @@ inline void RunTensorGamma(const nvcv::TensorDataStridedCuda &inData, const nvcv
         return;
     }
 
+    if (info.dataType == DataTypeCode::kU8 && !info.isPlanar
+        && gamma_contrast_tensor_u8_unaligned<false>(inData, outData, gammaArray, 0.0f, 1.0f, info.channels, stream))
+    {
+        return;
+    }
+
     if (info.isPlanar)
     {
         typedef void (*planar_func_t)(const nvcv::TensorDataStridedCuda &, const nvcv::TensorDataStridedCuda &, float *,
@@ -1454,6 +1732,16 @@ inline void RunTensorScalarGamma(const nvcv::TensorDataStridedCuda &inData, cons
         if (ok)
         {
             return;
+        }
+        if (!info.isPlanar)
+        {
+            const bool unaligned = roundMode == NVCV_ROUND_TRUNCATE
+                                     ? gamma_contrast_tensor_u8_unaligned<true>(inData, outData, nullptr, gamma, gain,
+                                                                                info.channels, stream)
+                                     : gamma_contrast_tensor_u8_unaligned<false>(inData, outData, nullptr, gamma, gain,
+                                                                                 info.channels, stream);
+            if (unaligned)
+                return;
         }
     }
 
@@ -1753,13 +2041,12 @@ void GammaContrast::operator()(cudaStream_t stream, const nvcv::ImageBatchVarSha
                            const nvcv::ImageBatchVarShapeDataStridedCuda &out, float *gammas, cudaStream_t stream);
 
     static const func_t funcs[5][4] = {
-        {          gamma_contrast_u8,      gamma_contrast<uchar2>, gamma_contrast_u8_batched<uchar3>,
-         gamma_contrast_u8_batched<uchar4>                                                                                   },
-        {0 /*gamma_contrast<schar>*/, 0 /*gamma_contrast<char2>*/,       0 /*gamma_contrast<char3>*/,
-         0 /*gamma_contrast<char4>*/                                                                                         },
-        {     gamma_contrast<ushort>,     gamma_contrast<ushort2>,           gamma_contrast<ushort3>, gamma_contrast<ushort4>},
-        {      gamma_contrast<short>,      gamma_contrast<short2>,            gamma_contrast<short3>,  gamma_contrast<short4>},
-        {        gamma_contrast<int>,        gamma_contrast<int2>,              gamma_contrast<int3>,    gamma_contrast<int4>},
+        {          gamma_contrast_u8,      gamma_contrast<uchar2>,   gamma_contrast_u8_rgb_lut,gamma_contrast_u8_batched<uchar4>                                                                                               },
+        {0 /*gamma_contrast<schar>*/, 0 /*gamma_contrast<char2>*/, 0 /*gamma_contrast<char3>*/,
+         0 /*gamma_contrast<char4>*/                                                                                             },
+        {     gamma_contrast<ushort>,     gamma_contrast<ushort2>,     gamma_contrast<ushort3>,           gamma_contrast<ushort4>},
+        {      gamma_contrast<short>,      gamma_contrast<short2>,      gamma_contrast<short3>,            gamma_contrast<short4>},
+        {        gamma_contrast<int>,        gamma_contrast<int2>,        gamma_contrast<int3>,              gamma_contrast<int4>},
     };
 
     static const func_t funcs_float[4] = {gamma_contrast_float_batched<float>, gamma_contrast_float<float2>,
@@ -1768,7 +2055,7 @@ void GammaContrast::operator()(cudaStream_t stream, const nvcv::ImageBatchVarSha
     // F16 instantiates the float-path kernels (pow with no /255 normalization, clamp to [0, 1])
     // with real __half image types; the gamma values remain float.
     static const func_t funcs_half[4] = {gamma_contrast_float_batched<__half>, gamma_contrast_float<__half2>,
-                                         gamma_contrast_float<half3>, gamma_contrast_float<half4>};
+                                         gamma_contrast_float_batched<half3>, gamma_contrast_float_batched<half4>};
 
     if (isPlanar)
     {

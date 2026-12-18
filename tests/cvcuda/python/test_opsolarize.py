@@ -39,20 +39,22 @@ RNG = np.random.default_rng(0)
     ],
 )
 def test_op_solarize(tensor_params, threshold):
-    input = cvcuda.Tensor(*tensor_params)
+    input_data = cvcuda.Tensor(*tensor_params)
 
-    out = cvcuda.solarize(input, threshold)
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    out = cvcuda.solarize(input_data, threshold)
+    assert out.layout == input_data.layout
+    assert out.shape == input_data.shape
+    assert out.dtype == input_data.dtype
 
     stream = cvcuda.Stream()
-    out = cvcuda.Tensor(input.shape, input.dtype, input.layout)
-    tmp = cvcuda.solarize_into(src=input, dst=out, threshold=threshold, stream=stream)
+    out = cvcuda.Tensor(input_data.shape, input_data.dtype, input_data.layout)
+    tmp = cvcuda.solarize_into(
+        src=input_data, dst=out, threshold=threshold, stream=stream
+    )
     assert tmp is out
-    assert out.layout == input.layout
-    assert out.shape == input.shape
-    assert out.dtype == input.dtype
+    assert out.layout == input_data.layout
+    assert out.shape == input_data.shape
+    assert out.dtype == input_data.dtype
 
 
 @pytest.mark.parametrize(
@@ -67,22 +69,24 @@ def test_op_solarize(tensor_params, threshold):
     ],
 )
 def test_op_solarize_varshape(num_images, img_format, img_size, max_pixel, threshold):
-    input = util.create_image_batch(
+    input_data = util.create_image_batch(
         num_images, img_format, size=img_size, max_random=max_pixel, rng=RNG
     )
 
-    out = cvcuda.solarize(input, threshold)
-    assert len(out) == len(input)
-    assert out.capacity == input.capacity
-    assert out.uniqueformat == input.uniqueformat
-    assert out.maxsize == input.maxsize
+    out = cvcuda.solarize(input_data, threshold)
+    assert len(out) == len(input_data)
+    assert out.capacity == input_data.capacity
+    assert out.uniqueformat == input_data.uniqueformat
+    assert out.maxsize == input_data.maxsize
 
     stream = cvcuda.Stream()
-    out = util.clone_image_batch(input)
-    tmp = cvcuda.solarize_into(src=input, dst=out, threshold=threshold, stream=stream)
+    out = util.clone_image_batch(input_data)
+    tmp = cvcuda.solarize_into(
+        src=input_data, dst=out, threshold=threshold, stream=stream
+    )
     assert tmp is out
-    assert len(out) == len(input)
-    assert out.capacity == input.capacity
+    assert len(out) == len(input_data)
+    assert out.capacity == input_data.capacity
 
 
 def test_op_solarize_negative_dtype():

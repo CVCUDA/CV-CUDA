@@ -9,6 +9,7 @@ import types
 from contextlib import nullcontext
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 
@@ -34,6 +35,155 @@ def _load_python_bench_utils(monkeypatch):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.mark.parametrize(
+    "dtype_name",
+    ["uint8", "uint16", "uint32", "uint64", "int8", "int16", "int32", "int64"],
+)
+@pytest.mark.parametrize("input_kind", ["Tensor", "VarShape"])
+def test_random_integer_fill_uses_dtype_bounds(monkeypatch, dtype_name, input_kind):
+    bench_utils = _load_python_bench_utils(monkeypatch)
+    bench_utils.cvcuda.Type = types.SimpleNamespace(U8="uint8")
+    fake_cupy = sys.modules["cupy"]
+    fake_cupy.iinfo = np.iinfo
+    random_state = np.random.default_rng(0)
+    bounds = []
+
+    def randint(low, high, shape, dtype):
+        bounds.append((low, high))
+        return random_state.integers(low, high, shape, dtype=dtype)
+
+    fake_cupy.random = types.SimpleNamespace(randint=randint)
+    shape = (3, 5)
+    dtype = np.dtype(dtype_name)
+    if input_kind == "Tensor":
+        data = bench_utils._make_tensor_data(shape, dtype, True, "HW", "random")
+    else:
+        data = bench_utils._make_image_data(shape, "random", dtype, True, 0)
+
+    max_value = min(65536, np.iinfo(dtype).max + 1)
+    assert bounds == [(0, max_value)]
+    assert data.dtype == dtype
+    assert data.shape == shape
+    assert np.all(data >= 0)
+    np.testing.assert_array_equal(
+        data, np.random.default_rng(0).integers(0, max_value, shape, dtype=dtype)
+    )
+
+
+@pytest.mark.parametrize("dtype", [np.float16, np.float32, np.float64])
+def test_random_float_fill_keeps_unit_interval(monkeypatch, dtype):
+    bench_utils = _load_python_bench_utils(monkeypatch)
+    fake_cupy = sys.modules["cupy"]
+    fake_cupy.random = types.SimpleNamespace(random=lambda shape: np.full(shape, 0.5))
+
+    data = bench_utils._random_fill((3, 5), dtype, False)
+
+    assert data.dtype == dtype
+    np.testing.assert_array_equal(data, np.full((3, 5), 0.5, dtype=dtype))
+
+
+@pytest.mark.parametrize(
+    "fill_mode", ["random", "gradient_h", {"random_int": (2, 5)}, 3]
+)
+def test_fill_image_data_uses_only_array_dtype(monkeypatch, fill_mode):
+    bench_utils = _load_python_bench_utils(monkeypatch)
+    fake_cupy = sys.modules["cupy"]
+    for name in ("iinfo", "int32", "arange", "broadcast_to", "full"):
+        setattr(fake_cupy, name, getattr(np, name))
+    random_state = np.random.default_rng(0)
+    fake_cupy.random = types.SimpleNamespace(
+        randint=lambda low, high, shape, dtype: random_state.integers(
+            low, high, shape, dtype=dtype
+        )
+    )
+    shape = (3, 5, 1)
+    dtype = np.uint16
+    data = np.empty(shape, dtype=dtype)
+
+    bench_utils._fill_image_data(data, fill_mode, dtype, True, 2)
+
+    if fill_mode == "random":
+        expected = np.random.default_rng(0).integers(0, 65536, shape, dtype=dtype)
+    elif fill_mode == "gradient_h":
+        expected = np.broadcast_to(
+            (255 - np.arange(5)).astype(dtype).reshape(1, 5, 1), shape
+        )
+    elif isinstance(fill_mode, dict):
+        expected = np.random.default_rng(0).integers(2, 6, shape, dtype=dtype)
+    else:
+        expected = np.full(shape, fill_mode, dtype=dtype)
+    assert data.shape == shape
+    assert data.dtype == dtype
+    np.testing.assert_array_equal(data, expected)
+
+
+@pytest.mark.parametrize(
+    "input_kind, layout",
+    [(kind, layout) for kind in ("Tensor", "VarShape") for layout in ("NHWC", "NCHW")]
+    + [("Tensor", "NCHW_FAKE")],
+)
+def test_inpaint_masks_preserve_each_input_kind_workload(
+    monkeypatch, input_kind, layout
+):
+    bench_utils = _load_python_bench_utils(monkeypatch)
+    monkeypatch.setitem(sys.modules, "python_bench_utils", bench_utils)
+    fake_cupy = sys.modules["cupy"]
+    fake_cupy.cuda.Device = lambda _device: nullcontext()
+    fake_cupy.zeros = np.zeros
+    fake_cupy.uint8 = np.uint8
+    masks = []
+
+    def capture_mask(data, _format):
+        masks.append(data.copy())
+        return data
+
+    bench_utils.cvcuda.as_tensor = capture_mask
+    bench_utils.cvcuda.as_image = capture_mask
+    bench_utils.cvcuda.Format = types.SimpleNamespace(U8="U8")
+    bench_utils.cvcuda.ImageBatchVarShape = lambda _count: types.SimpleNamespace(
+        pushback=lambda _image: None
+    )
+    spec = importlib.util.spec_from_file_location(
+        "bench_inpaint_fill_test", BENCH_DIR / "python/ops/bench_inpaint.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(module, "get_dtype", lambda _dtype: "uint8")
+    monkeypatch.setattr(module, "get_dtype_size", lambda _dtype: 1)
+    monkeypatch.setattr(module, "get_format_from_dtype", lambda *_args, **_kwargs: "U8")
+    monkeypatch.setattr(module, "create_tensor", lambda *_args, **_kwargs: object())
+    monkeypatch.setattr(
+        module, "create_image_batch_varshape", lambda *_args, **_kwargs: object()
+    )
+    axes = {
+        "shape": "2x3x5",
+        "InOutDataType": "uint8",
+        "inputKind": input_kind,
+        "layout": layout,
+    }
+    state = types.SimpleNamespace(
+        get_string=axes.__getitem__,
+        get_device=lambda: 0,
+        get_float64=lambda _name: 1.0,
+        add_global_memory_reads=lambda _count: None,
+        add_global_memory_writes=lambda _count: None,
+    )
+
+    assert callable(module.inpaint(state))
+
+    expected = np.zeros((3, 5), dtype=np.uint8)
+    if input_kind == "Tensor":
+        expected[1::2, :] = 1
+        assert len(masks) == 1
+        for sample in masks[0]:
+            np.testing.assert_array_equal(sample[..., 0], expected)
+    else:
+        expected[:, 1::2] = 1
+        assert len(masks) == 2
+        for mask in masks:
+            np.testing.assert_array_equal(mask, expected)
 
 
 def test_run_warmup_does_not_require_torch(monkeypatch):

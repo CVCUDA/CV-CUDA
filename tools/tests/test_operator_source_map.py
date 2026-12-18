@@ -153,6 +153,17 @@ def test_declarations_only_header_attributes_to_no_operator(ops):
     assert operators_for_path("src/cvcuda/priv/Types.hpp", ops) == ops
 
 
+def test_all_op_names_honours_an_explicit_repo(tmp_path, ops):
+    """resolve_op passes its `repo` through; a module-global root would ignore it."""
+    hdr = tmp_path / "src/cvcuda/include/cvcuda"
+    hdr.mkdir(parents=True)
+    (hdr / "OpMadeUp.h").touch()
+    (hdr / "Operator.h").touch()  # the base class is not an operator
+
+    assert all_op_names(tmp_path) == {"madeup"}
+    assert all_op_names() == ops  # default still reads this checkout
+
+
 def test_unowned_wins_over_a_broad_prefix(ops):
     """A scheduling gate inside a broad tree attributes to nothing, not to everything."""
     path = "bench/_internal/check_bench_sku.py"
@@ -216,6 +227,7 @@ def test_paths_outside_the_operator_tree_attribute_to_nothing(ops):
         ("src/cvcuda/priv/legacy/pad_and_stack.cu", {"padandstack"}),
         # Suffixed helpers still resolve to their operator.
         ("src/cvcuda/priv/OpHQResizeKernel.cuh", {"hqresize"}),
+        ("src/cvcuda/priv/OpHQResizeLoad.cuh", {"hqresize"}),
         ("src/cvcuda/priv/OpStackKernels.cu", {"stack"}),
         ("src/cvcuda/priv/OpEraseRegion.cu", {"erase"}),
         ("src/cvcuda/priv/InvertPolicy.hpp", {"invert"}),

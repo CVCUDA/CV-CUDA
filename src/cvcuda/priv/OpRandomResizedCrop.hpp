@@ -66,7 +66,7 @@ private:
         CropState(const CropState &)            = delete;
         CropState &operator=(const CropState &) = delete;
 
-        std::mt19937 generator;
+        std::mt19937 generator; // NOSONAR: crop augmentation only.
         std::byte   *hostParams   = nullptr;
         std::byte   *deviceParams = nullptr;
     };

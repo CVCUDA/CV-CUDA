@@ -1,16 +1,14 @@
 {
     "benchmark": "posterize",
     "configs": {
-        "posterize_float_basic": {
+        "posterize_half3_basic": {
             "tier": "basic",
             "dtypes": [
-                "half3",
-                "float3",
-                "double3"
+                "half3"
             ],
             "string_axes": {
                 "shape": [
-                    "8x1080x1920"
+                    "16x2600x3840"
                 ],
                 "layout": [
                     "NHWC",
@@ -20,332 +18,668 @@
                     "Tensor"
                 ]
             },
+            "sku_shapes": {
+                "Jetson_Orin_R36_2_MAXN_CUDA12": [
+                    "4x1920x2560"
+                ]
+            },
             "warmup_iterations": 200,
+            "metadata": {
+                "description": "Larger-resolution RGB Tensor workload; initial sizing targets 1-1.5 ms on reference GPUs, pending CI calibration."
+            },
             "baselines": {
-                "posterize_float_basic[InOutDataType=double3][shape=8x1080x1920][layout=NCHW][inputKind=Tensor]": {
+                "posterize_half3_basic[InOutDataType=half3][shape=16x2600x3840][layout=NCHW][inputKind=Tensor]": {
                     "A100_PCIE_40GB_250W_1005MHz_CUDA12": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 580.5023442649001,
-                        "gpu_time_us_python": 583.6594974384,
-                        "gpu_noise_us_cpp": 1.3909999999999998,
-                        "gpu_noise_us_python": 1.886,
-                        "gpu_bwutil_cpp": 0.881995234738387,
-                        "gpu_bwutil_python": 0.8772259532028075,
-                        "gpu_gap_stddev_us": 0.5930352907090637
+                        "gpu_time_us_cpp": 1379.90297839817,
+                        "gpu_time_us_python": 1383.343418975,
+                        "gpu_noise_us_cpp": 1.6889999999999996,
+                        "gpu_noise_us_python": 2.327,
+                        "gpu_bwutil_cpp": 0.8932463172341402,
+                        "gpu_bwutil_python": 0.8910257484299138,
+                        "gpu_gap_stddev_us": 1.1174431497206931
                     },
                     "H100_PCIe_350W_1005MHz_CUDA12": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 444.91701880879,
-                        "gpu_time_us_python": 447.61052259049995,
-                        "gpu_noise_us_cpp": 1.012,
-                        "gpu_noise_us_python": 1.9130000000000003,
-                        "gpu_bwutil_cpp": 0.8777109666448057,
-                        "gpu_bwutil_python": 0.8724297687109701,
-                        "gpu_gap_stddev_us": 0.2928757024898505
-                    },
-                    "Jetson_Orin_R36_2_MAXN_CUDA12": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 4139.8481168121,
-                        "gpu_time_us_python": 4144.83297792285,
-                        "gpu_noise_us_cpp": 19.218,
-                        "gpu_noise_us_python": 14.690999999999999,
-                        "gpu_bwutil_cpp": 2.3118021854608806,
-                        "gpu_bwutil_python": 2.3090258074419796,
-                        "gpu_gap_stddev_us": 4.022165454826567
+                        "gpu_time_us_cpp": 1052.5294387039503,
+                        "gpu_time_us_python": 1055.3870552016701,
+                        "gpu_noise_us_cpp": 1.704,
+                        "gpu_noise_us_python": 2.7199999999999998,
+                        "gpu_bwutil_cpp": 0.893194761453095,
+                        "gpu_bwutil_python": 0.89078261162256,
+                        "gpu_gap_stddev_us": 2.444051390382695
                     },
                     "A100_PCIE_40GB_250W_1005MHz": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 579.8083817264999,
-                        "gpu_time_us_python": 582.4746515946701,
-                        "gpu_noise_us_cpp": 1.9579999999999997,
-                        "gpu_noise_us_python": 2.0170000000000003,
-                        "gpu_bwutil_cpp": 0.8830512928056317,
-                        "gpu_bwutil_python": 0.8790136179755252,
-                        "gpu_gap_stddev_us": 0.9463206741968021
+                        "gpu_time_us_cpp": 1379.31957271068,
+                        "gpu_time_us_python": 1382.5870869079401,
+                        "gpu_noise_us_cpp": 1.5970000000000002,
+                        "gpu_noise_us_python": 3.0039999999999996,
+                        "gpu_bwutil_cpp": 0.893623958246723,
+                        "gpu_bwutil_python": 0.8915153765978596,
+                        "gpu_gap_stddev_us": 2.3584679939987065
                     },
                     "H100_PCIe_350W_1005MHz": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 444.77433468675997,
-                        "gpu_time_us_python": 447.26006480165006,
-                        "gpu_noise_us_cpp": 1.019,
-                        "gpu_noise_us_python": 2.145,
-                        "gpu_bwutil_cpp": 0.8779925401731171,
-                        "gpu_bwutil_python": 0.8731136757158445,
-                        "gpu_gap_stddev_us": 0.4101741969046849
+                        "gpu_time_us_cpp": 1051.92510821236,
+                        "gpu_time_us_python": 1054.46679419462,
+                        "gpu_noise_us_cpp": 1.6789999999999998,
+                        "gpu_noise_us_python": 1.9329999999999998,
+                        "gpu_bwutil_cpp": 0.8937073046407187,
+                        "gpu_bwutil_python": 0.8915548140140694,
+                        "gpu_gap_stddev_us": 1.233999881404322
                     }
                 },
-                "posterize_float_basic[InOutDataType=double3][shape=8x1080x1920][layout=NHWC][inputKind=Tensor]": {
+                "posterize_half3_basic[InOutDataType=half3][shape=16x2600x3840][layout=NHWC][inputKind=Tensor]": {
                     "A100_PCIE_40GB_250W_1005MHz_CUDA12": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 580.36810291711,
-                        "gpu_time_us_python": 583.5921170991099,
-                        "gpu_noise_us_cpp": 1.2340000000000004,
-                        "gpu_noise_us_python": 1.887,
-                        "gpu_bwutil_cpp": 0.8821991214360283,
-                        "gpu_bwutil_python": 0.8773268072468632,
-                        "gpu_gap_stddev_us": 0.5801545295437178
+                        "gpu_time_us_cpp": 1379.79894286979,
+                        "gpu_time_us_python": 1383.14777078805,
+                        "gpu_noise_us_cpp": 1.655,
+                        "gpu_noise_us_python": 2.28,
+                        "gpu_bwutil_cpp": 0.8933135878407995,
+                        "gpu_bwutil_python": 0.8911513969178744,
+                        "gpu_gap_stddev_us": 0.8926907527832758
                     },
                     "H100_PCIe_350W_1005MHz_CUDA12": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 444.4504497,
-                        "gpu_time_us_python": 447.42210694642,
-                        "gpu_noise_us_cpp": 0.8940000000000001,
-                        "gpu_noise_us_python": 1.4810000000000003,
-                        "gpu_bwutil_cpp": 0.8786322876743053,
-                        "gpu_bwutil_python": 0.8727968670575201,
-                        "gpu_gap_stddev_us": 0.20843333144204626
-                    },
-                    "Jetson_Orin_R36_2_MAXN_CUDA12": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 4138.172432633661,
-                        "gpu_time_us_python": 4145.25822397132,
-                        "gpu_noise_us_cpp": 12.48,
-                        "gpu_noise_us_python": 8.350999999999999,
-                        "gpu_bwutil_cpp": 2.3127390603247227,
-                        "gpu_bwutil_python": 2.308784175955915,
-                        "gpu_gap_stddev_us": 2.9484440864072927
+                        "gpu_time_us_cpp": 1052.17176650748,
+                        "gpu_time_us_python": 1055.9234031148,
+                        "gpu_noise_us_cpp": 1.052,
+                        "gpu_noise_us_python": 2.7640000000000002,
+                        "gpu_bwutil_cpp": 0.8934980017427095,
+                        "gpu_bwutil_python": 0.8903243628548342,
+                        "gpu_gap_stddev_us": 1.0624803509218166
                     },
                     "A100_PCIE_40GB_250W_1005MHz": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 579.7398405282399,
-                        "gpu_time_us_python": 582.44650630412,
-                        "gpu_noise_us_cpp": 1.589,
-                        "gpu_noise_us_python": 2.015,
-                        "gpu_bwutil_cpp": 0.8831557776539516,
-                        "gpu_bwutil_python": 0.8790539763129821,
-                        "gpu_gap_stddev_us": 0.6531086553163024
+                        "gpu_time_us_cpp": 1379.1372766861102,
+                        "gpu_time_us_python": 1381.79317234379,
+                        "gpu_noise_us_cpp": 1.587,
+                        "gpu_noise_us_python": 2.4379999999999997,
+                        "gpu_bwutil_cpp": 0.8937420268199677,
+                        "gpu_bwutil_python": 0.892024958418852,
+                        "gpu_gap_stddev_us": 0.8423448712801709
                     },
                     "H100_PCIe_350W_1005MHz": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 444.31570307818004,
-                        "gpu_time_us_python": 447.2375317596,
-                        "gpu_noise_us_cpp": 1.379,
-                        "gpu_noise_us_python": 1.969,
-                        "gpu_bwutil_cpp": 0.8788987662006698,
-                        "gpu_bwutil_python": 0.8731575167015059,
-                        "gpu_gap_stddev_us": 0.3179465674468378
+                        "gpu_time_us_cpp": 1051.8929733949099,
+                        "gpu_time_us_python": 1054.8854330917,
+                        "gpu_noise_us_cpp": 1.072,
+                        "gpu_noise_us_python": 2.261,
+                        "gpu_bwutil_cpp": 0.8937346550263982,
+                        "gpu_bwutil_python": 0.8911996295685467,
+                        "gpu_gap_stddev_us": 0.6545313659254746
                     }
                 },
-                "posterize_float_basic[InOutDataType=float3][shape=8x1080x1920][layout=NCHW][inputKind=Tensor]": {
-                    "A100_PCIE_40GB_250W_1005MHz_CUDA12": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 296.58367301228,
-                        "gpu_time_us_python": 299.80434256416004,
-                        "gpu_noise_us_cpp": 1.1459999999999997,
-                        "gpu_noise_us_python": 1.634,
-                        "gpu_bwutil_cpp": 0.8631634186504031,
-                        "gpu_bwutil_python": 0.8538964695294238,
-                        "gpu_gap_stddev_us": 0.6342843569151285
-                    },
-                    "H100_PCIe_350W_1005MHz_CUDA12": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 228.12964764262,
-                        "gpu_time_us_python": 231.40262069126,
-                        "gpu_noise_us_cpp": 0.861,
-                        "gpu_noise_us_python": 1.6069999999999998,
-                        "gpu_bwutil_cpp": 0.8558933984360004,
-                        "gpu_bwutil_python": 0.8437899454559504,
-                        "gpu_gap_stddev_us": 0.3216956297717185
-                    },
+                "posterize_half3_basic[InOutDataType=half3][shape=4x1920x2560][layout=NCHW][inputKind=Tensor]": {
                     "Jetson_Orin_R36_2_MAXN_CUDA12": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 2077.99162052217,
-                        "gpu_time_us_python": 2089.3107992126397,
-                        "gpu_noise_us_cpp": 9.72,
-                        "gpu_noise_us_python": 8.133,
-                        "gpu_bwutil_cpp": 2.302822545371479,
-                        "gpu_bwutil_python": 2.290351352259651,
-                        "gpu_gap_stddev_us": 2.784471476220109
-                    },
-                    "A100_PCIE_40GB_250W_1005MHz": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 295.90078308579,
-                        "gpu_time_us_python": 298.53179384201,
-                        "gpu_noise_us_cpp": 1.5560000000000003,
-                        "gpu_noise_us_python": 1.558,
-                        "gpu_bwutil_cpp": 0.8651587696404428,
-                        "gpu_bwutil_python": 0.8575433879598237,
-                        "gpu_gap_stddev_us": 0.6698342368903556
-                    },
-                    "H100_PCIe_350W_1005MHz": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 227.73720608791,
-                        "gpu_time_us_python": 230.6476006774,
-                        "gpu_noise_us_cpp": 1.16,
-                        "gpu_noise_us_python": 1.389,
-                        "gpu_bwutil_cpp": 0.8573691577169846,
-                        "gpu_bwutil_python": 0.8465620445964971,
-                        "gpu_gap_stddev_us": 0.5887568307925833
+                        "gpu_time_us_cpp": 1229.44812488318,
+                        "gpu_time_us_python": 1243.7002072538999,
+                        "gpu_noise_us_cpp": 3.6330000000000005,
+                        "gpu_noise_us_python": 4.636,
+                        "gpu_bwutil_cpp": 2.3064767329555558,
+                        "gpu_bwutil_python": 2.2800468330906916,
+                        "gpu_gap_stddev_us": 1.3166879509329814
                     }
                 },
-                "posterize_float_basic[InOutDataType=float3][shape=8x1080x1920][layout=NHWC][inputKind=Tensor]": {
-                    "A100_PCIE_40GB_250W_1005MHz_CUDA12": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 296.56588267304994,
-                        "gpu_time_us_python": 299.98571223860006,
-                        "gpu_noise_us_cpp": 1.1900000000000002,
-                        "gpu_noise_us_python": 2.1430000000000002,
-                        "gpu_bwutil_cpp": 0.8632151790809985,
-                        "gpu_bwutil_python": 0.8533835186626264,
-                        "gpu_gap_stddev_us": 0.9361161185695787
-                    },
-                    "H100_PCIe_350W_1005MHz_CUDA12": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 228.28703053618,
-                        "gpu_time_us_python": 231.30346338597005,
-                        "gpu_noise_us_cpp": 1.0090000000000001,
-                        "gpu_noise_us_python": 1.6220000000000003,
-                        "gpu_bwutil_cpp": 0.855302766066929,
-                        "gpu_bwutil_python": 0.844153642641249,
-                        "gpu_gap_stddev_us": 0.4258850801952402
-                    },
+                "posterize_half3_basic[InOutDataType=half3][shape=4x1920x2560][layout=NHWC][inputKind=Tensor]": {
                     "Jetson_Orin_R36_2_MAXN_CUDA12": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 2078.45066900255,
-                        "gpu_time_us_python": 2088.4258609425196,
-                        "gpu_noise_us_cpp": 9.135000000000002,
-                        "gpu_noise_us_python": 7.7,
-                        "gpu_bwutil_cpp": 2.302314587005154,
-                        "gpu_bwutil_python": 2.291321182570352,
-                        "gpu_gap_stddev_us": 2.184711178685468
-                    },
-                    "A100_PCIE_40GB_250W_1005MHz": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 295.86277286731007,
-                        "gpu_time_us_python": 298.55827888787996,
-                        "gpu_noise_us_cpp": 1.0949999999999998,
-                        "gpu_noise_us_python": 1.459,
-                        "gpu_bwutil_cpp": 0.8652700729477913,
-                        "gpu_bwutil_python": 0.8574707404578893,
-                        "gpu_gap_stddev_us": 0.8512796724416603
-                    },
-                    "H100_PCIe_350W_1005MHz": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 227.96470713162998,
-                        "gpu_time_us_python": 230.53610302859002,
-                        "gpu_noise_us_cpp": 1.1079999999999999,
-                        "gpu_noise_us_python": 1.238,
-                        "gpu_bwutil_cpp": 0.8565138118519509,
-                        "gpu_bwutil_python": 0.8469756073776404,
-                        "gpu_gap_stddev_us": 0.7434291369254272
-                    }
-                },
-                "posterize_float_basic[InOutDataType=half3][shape=8x1080x1920][layout=NCHW][inputKind=Tensor]": {
-                    "A100_PCIE_40GB_250W_1005MHz_CUDA12": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 154.0482563919,
-                        "gpu_time_us_python": 157.32670872323,
-                        "gpu_noise_us_cpp": 1.0530000000000002,
-                        "gpu_noise_us_python": 1.9700000000000002,
-                        "gpu_bwutil_cpp": 0.8309108445437661,
-                        "gpu_bwutil_python": 0.8136149671397819,
-                        "gpu_gap_stddev_us": 0.6077408791419251
-                    },
-                    "H100_PCIe_350W_1005MHz_CUDA12": {
-                        "n_runs": 9,
-                        "gpu_time_us_cpp": 120.7576222121,
-                        "gpu_time_us_python": 123.77743311546666,
-                        "gpu_noise_us_cpp": 0.7922222222222223,
-                        "gpu_noise_us_python": 2.057777777777778,
-                        "gpu_bwutil_cpp": 0.8084558006599722,
-                        "gpu_bwutil_python": 0.7887333717037872,
-                        "gpu_gap_stddev_us": 0.2899229389599005
-                    },
-                    "Jetson_Orin_R36_2_MAXN_CUDA12": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 1045.54927582122,
-                        "gpu_time_us_python": 1060.03560443154,
-                        "gpu_noise_us_cpp": 4.494999999999999,
-                        "gpu_noise_us_python": 11.66,
-                        "gpu_bwutil_cpp": 2.2883854411399236,
-                        "gpu_bwutil_python": 2.257113487713535,
-                        "gpu_gap_stddev_us": 0.809329623338376
-                    },
-                    "A100_PCIE_40GB_250W_1005MHz": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 153.37674229021,
-                        "gpu_time_us_python": 156.03121828448,
-                        "gpu_noise_us_cpp": 0.9259999999999999,
-                        "gpu_noise_us_python": 1.488,
-                        "gpu_bwutil_cpp": 0.8345609386865318,
-                        "gpu_bwutil_python": 0.8203882372770694,
-                        "gpu_gap_stddev_us": 0.5741470336036549
-                    },
-                    "H100_PCIe_350W_1005MHz": {
-                        "n_runs": 9,
-                        "gpu_time_us_cpp": 120.28991878661112,
-                        "gpu_time_us_python": 122.78266240378889,
-                        "gpu_noise_us_cpp": 1.0144444444444443,
-                        "gpu_noise_us_python": 1.3266666666666669,
-                        "gpu_bwutil_cpp": 0.8116164322879433,
-                        "gpu_bwutil_python": 0.7951809162639367,
-                        "gpu_gap_stddev_us": 0.5375985048272064
-                    }
-                },
-                "posterize_float_basic[InOutDataType=half3][shape=8x1080x1920][layout=NHWC][inputKind=Tensor]": {
-                    "A100_PCIE_40GB_250W_1005MHz_CUDA12": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 154.47653051057,
-                        "gpu_time_us_python": 157.25734972256,
-                        "gpu_noise_us_cpp": 1.284,
-                        "gpu_noise_us_python": 1.56,
-                        "gpu_bwutil_cpp": 0.828609106733308,
-                        "gpu_bwutil_python": 0.8139712771229132,
-                        "gpu_gap_stddev_us": 0.47511058501716097
-                    },
-                    "H100_PCIe_350W_1005MHz_CUDA12": {
-                        "n_runs": 9,
-                        "gpu_time_us_cpp": 120.79161714470001,
-                        "gpu_time_us_python": 123.80817855956667,
-                        "gpu_noise_us_cpp": 0.8877777777777779,
-                        "gpu_noise_us_python": 1.6111111111111112,
-                        "gpu_bwutil_cpp": 0.8082285488360145,
-                        "gpu_bwutil_python": 0.7885374085535332,
-                        "gpu_gap_stddev_us": 0.20157578038564544
-                    },
-                    "Jetson_Orin_R36_2_MAXN_CUDA12": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 1047.29375901602,
-                        "gpu_time_us_python": 1058.4308137440798,
-                        "gpu_noise_us_cpp": 11.834,
-                        "gpu_noise_us_python": 5.558,
-                        "gpu_bwutil_cpp": 2.284570727932151,
-                        "gpu_bwutil_python": 2.260537686320629,
-                        "gpu_gap_stddev_us": 2.0285948339694624
-                    },
-                    "A100_PCIE_40GB_250W_1005MHz": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 153.77724859346003,
-                        "gpu_time_us_python": 156.01431732694,
-                        "gpu_noise_us_cpp": 1.7619999999999998,
-                        "gpu_noise_us_python": 1.529,
-                        "gpu_bwutil_cpp": 0.83239007610205,
-                        "gpu_bwutil_python": 0.8204926667311423,
-                        "gpu_gap_stddev_us": 0.6777533697608726
-                    },
-                    "H100_PCIe_350W_1005MHz": {
-                        "n_runs": 9,
-                        "gpu_time_us_cpp": 120.07616606677779,
-                        "gpu_time_us_python": 122.59114561872222,
-                        "gpu_noise_us_cpp": 1.2233333333333332,
-                        "gpu_noise_us_python": 1.5633333333333335,
-                        "gpu_bwutil_cpp": 0.813063728997612,
-                        "gpu_bwutil_python": 0.7964203301403012,
-                        "gpu_gap_stddev_us": 0.5414558004003466
+                        "gpu_time_us_cpp": 1229.37599958152,
+                        "gpu_time_us_python": 1242.77964627541,
+                        "gpu_noise_us_cpp": 2.127,
+                        "gpu_noise_us_python": 7.0550000000000015,
+                        "gpu_bwutil_cpp": 2.306611279247372,
+                        "gpu_bwutil_python": 2.2817347228451155,
+                        "gpu_gap_stddev_us": 1.031988203626319
                     }
                 }
             }
         },
-        "posterize_float_varshape_advanced": {
-            "tier": "advanced",
+        "posterize_float3_basic": {
+            "tier": "basic",
             "dtypes": [
-                "half3",
-                "float3",
+                "float3"
+            ],
+            "string_axes": {
+                "shape": [
+                    "8x2592x3840"
+                ],
+                "layout": [
+                    "NHWC",
+                    "NCHW"
+                ],
+                "inputKind": [
+                    "Tensor"
+                ]
+            },
+            "sku_shapes": {
+                "Jetson_Orin_R36_2_MAXN_CUDA12": [
+                    "2x1920x2560"
+                ]
+            },
+            "warmup_iterations": 200,
+            "metadata": {
+                "description": "Larger-resolution RGB Tensor workload; initial sizing targets 1-1.5 ms on reference GPUs, pending CI calibration."
+            },
+            "baselines": {
+                "posterize_float3_basic[InOutDataType=float3][shape=8x2592x3840][layout=NCHW][inputKind=Tensor]": {
+                    "A100_PCIE_40GB_250W_1005MHz_CUDA12": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1377.63389846776,
+                        "gpu_time_us_python": 1380.93543058927,
+                        "gpu_noise_us_cpp": 1.467,
+                        "gpu_noise_us_python": 2.054,
+                        "gpu_bwutil_cpp": 0.8919644121654944,
+                        "gpu_bwutil_python": 0.8898324623021319,
+                        "gpu_gap_stddev_us": 0.6422115439593417
+                    },
+                    "H100_PCIe_350W_1005MHz_CUDA12": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1048.1794416654598,
+                        "gpu_time_us_python": 1052.05302458009,
+                        "gpu_noise_us_cpp": 1.273,
+                        "gpu_noise_us_python": 2.428,
+                        "gpu_bwutil_cpp": 0.8941418704948972,
+                        "gpu_bwutil_python": 0.8908517495845587,
+                        "gpu_gap_stddev_us": 1.194831619093508
+                    },
+                    "A100_PCIE_40GB_250W_1005MHz": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1377.0802590217602,
+                        "gpu_time_us_python": 1379.91520382071,
+                        "gpu_noise_us_cpp": 1.4060000000000001,
+                        "gpu_noise_us_python": 2.7150000000000003,
+                        "gpu_bwutil_cpp": 0.8923229596595442,
+                        "gpu_bwutil_python": 0.8904907419406889,
+                        "gpu_gap_stddev_us": 1.171237939791304
+                    },
+                    "H100_PCIe_350W_1005MHz": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1047.86210528971,
+                        "gpu_time_us_python": 1051.2816488599801,
+                        "gpu_noise_us_cpp": 1.1380000000000001,
+                        "gpu_noise_us_python": 2.5949999999999998,
+                        "gpu_bwutil_cpp": 0.894412434203581,
+                        "gpu_bwutil_python": 0.8915039381617454,
+                        "gpu_gap_stddev_us": 0.7225971120278559
+                    }
+                },
+                "posterize_float3_basic[InOutDataType=float3][shape=8x2592x3840][layout=NHWC][inputKind=Tensor]": {
+                    "A100_PCIE_40GB_250W_1005MHz_CUDA12": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1377.57088240681,
+                        "gpu_time_us_python": 1380.9061478304302,
+                        "gpu_noise_us_cpp": 1.518,
+                        "gpu_noise_us_python": 2.335,
+                        "gpu_bwutil_cpp": 0.8920052323164512,
+                        "gpu_bwutil_python": 0.8898513959307932,
+                        "gpu_gap_stddev_us": 0.7300370665625513
+                    },
+                    "H100_PCIe_350W_1005MHz_CUDA12": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1048.44352834887,
+                        "gpu_time_us_python": 1051.90342618587,
+                        "gpu_noise_us_cpp": 1.464,
+                        "gpu_noise_us_python": 3.082,
+                        "gpu_bwutil_cpp": 0.8939165745861816,
+                        "gpu_bwutil_python": 0.8909777052649126,
+                        "gpu_gap_stddev_us": 1.0307389532819222
+                    },
+                    "A100_PCIE_40GB_250W_1005MHz": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1377.10726542783,
+                        "gpu_time_us_python": 1379.5563248783703,
+                        "gpu_noise_us_cpp": 1.9120000000000001,
+                        "gpu_noise_us_python": 2.017,
+                        "gpu_bwutil_cpp": 0.8923055089351175,
+                        "gpu_bwutil_python": 0.8907221700833672,
+                        "gpu_gap_stddev_us": 0.8411293075282475
+                    },
+                    "H100_PCIe_350W_1005MHz": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1048.2185907443097,
+                        "gpu_time_us_python": 1051.04850026891,
+                        "gpu_noise_us_cpp": 1.6199999999999999,
+                        "gpu_noise_us_python": 1.56,
+                        "gpu_bwutil_cpp": 0.8941081719510675,
+                        "gpu_bwutil_python": 0.8917015832203304,
+                        "gpu_gap_stddev_us": 0.7668920643989059
+                    }
+                },
+                "posterize_float3_basic[InOutDataType=float3][shape=2x1920x2560][layout=NCHW][inputKind=Tensor]": {
+                    "Jetson_Orin_R36_2_MAXN_CUDA12": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1230.3729660983397,
+                        "gpu_time_us_python": 1243.7139845470697,
+                        "gpu_noise_us_cpp": 7.184,
+                        "gpu_noise_us_python": 5.388,
+                        "gpu_bwutil_cpp": 2.304743559443635,
+                        "gpu_bwutil_python": 2.2800203002704547,
+                        "gpu_gap_stddev_us": 0.9516541620197846
+                    }
+                },
+                "posterize_float3_basic[InOutDataType=float3][shape=2x1920x2560][layout=NHWC][inputKind=Tensor]": {
+                    "Jetson_Orin_R36_2_MAXN_CUDA12": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1231.12736170464,
+                        "gpu_time_us_python": 1243.2486788021397,
+                        "gpu_noise_us_cpp": 7.475999999999999,
+                        "gpu_noise_us_python": 7.126,
+                        "gpu_bwutil_cpp": 2.303330053408026,
+                        "gpu_bwutil_python": 2.280873882014209,
+                        "gpu_gap_stddev_us": 0.45901162040705784
+                    }
+                }
+            }
+        },
+        "posterize_double3_basic": {
+            "tier": "basic",
+            "dtypes": [
                 "double3"
             ],
             "string_axes": {
                 "shape": [
-                    "8x1080x1920"
+                    "4x2560x3840"
+                ],
+                "layout": [
+                    "NHWC",
+                    "NCHW"
+                ],
+                "inputKind": [
+                    "Tensor"
+                ]
+            },
+            "sku_shapes": {
+                "Jetson_Orin_R36_2_MAXN_CUDA12": [
+                    "2x1280x1920"
+                ]
+            },
+            "warmup_iterations": 200,
+            "metadata": {
+                "description": "Larger-resolution RGB Tensor workload; initial sizing targets 1-1.5 ms on reference GPUs, pending CI calibration."
+            },
+            "baselines": {
+                "posterize_double3_basic[InOutDataType=double3][shape=4x2560x3840][layout=NCHW][inputKind=Tensor]": {
+                    "A100_PCIE_40GB_250W_1005MHz_CUDA12": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1359.27292360187,
+                        "gpu_time_us_python": 1362.7392030280002,
+                        "gpu_noise_us_cpp": 2.009,
+                        "gpu_noise_us_python": 2.42,
+                        "gpu_bwutil_cpp": 0.8928524563252775,
+                        "gpu_bwutil_python": 0.8905820335493976,
+                        "gpu_gap_stddev_us": 0.7402128519924699
+                    },
+                    "H100_PCIe_350W_1005MHz_CUDA12": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1035.13787827211,
+                        "gpu_time_us_python": 1038.72852634036,
+                        "gpu_noise_us_cpp": 1.246,
+                        "gpu_noise_us_python": 2.0000000000000004,
+                        "gpu_bwutil_cpp": 0.8942291700664233,
+                        "gpu_bwutil_python": 0.8911386123516962,
+                        "gpu_gap_stddev_us": 0.6809938760429474
+                    },
+                    "A100_PCIE_40GB_250W_1005MHz": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1358.7485441568601,
+                        "gpu_time_us_python": 1361.0852095743599,
+                        "gpu_noise_us_cpp": 1.6780000000000002,
+                        "gpu_noise_us_python": 2.3619999999999997,
+                        "gpu_bwutil_cpp": 0.8931970105528277,
+                        "gpu_bwutil_python": 0.8916641882163276,
+                        "gpu_gap_stddev_us": 0.7228105702232397
+                    },
+                    "H100_PCIe_350W_1005MHz": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1034.74537562727,
+                        "gpu_time_us_python": 1037.8976381344498,
+                        "gpu_noise_us_cpp": 1.029,
+                        "gpu_noise_us_python": 1.587,
+                        "gpu_bwutil_cpp": 0.894568212958497,
+                        "gpu_bwutil_python": 0.8918520274031618,
+                        "gpu_gap_stddev_us": 0.7643677787959227
+                    }
+                },
+                "posterize_double3_basic[InOutDataType=double3][shape=4x2560x3840][layout=NHWC][inputKind=Tensor]": {
+                    "A100_PCIE_40GB_250W_1005MHz_CUDA12": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1359.4184869254,
+                        "gpu_time_us_python": 1363.20556991771,
+                        "gpu_noise_us_cpp": 1.797,
+                        "gpu_noise_us_python": 2.84,
+                        "gpu_bwutil_cpp": 0.8927568134851732,
+                        "gpu_bwutil_python": 0.8902776973430562,
+                        "gpu_gap_stddev_us": 1.034361967512475
+                    },
+                    "H100_PCIe_350W_1005MHz_CUDA12": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1035.1240740334201,
+                        "gpu_time_us_python": 1038.4443128103699,
+                        "gpu_noise_us_cpp": 1.204,
+                        "gpu_noise_us_python": 2.0420000000000003,
+                        "gpu_bwutil_cpp": 0.8942410206822264,
+                        "gpu_bwutil_python": 0.8913830245638963,
+                        "gpu_gap_stddev_us": 0.8308985461877728
+                    },
+                    "A100_PCIE_40GB_250W_1005MHz": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1358.8881989574,
+                        "gpu_time_us_python": 1361.3362012997502,
+                        "gpu_noise_us_cpp": 1.7279999999999998,
+                        "gpu_noise_us_python": 2.8159999999999994,
+                        "gpu_bwutil_cpp": 0.8931051088400185,
+                        "gpu_bwutil_python": 0.8915002407243996,
+                        "gpu_gap_stddev_us": 1.0754015768447607
+                    },
+                    "H100_PCIe_350W_1005MHz": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1034.9243375880299,
+                        "gpu_time_us_python": 1037.9606938871402,
+                        "gpu_noise_us_cpp": 1.095,
+                        "gpu_noise_us_python": 1.8490000000000002,
+                        "gpu_bwutil_cpp": 0.89441377797938,
+                        "gpu_bwutil_python": 0.8917987337200174,
+                        "gpu_gap_stddev_us": 0.8632103278464721
+                    }
+                },
+                "posterize_double3_basic[InOutDataType=double3][shape=2x1280x1920][layout=NCHW][inputKind=Tensor]": {
+                    "Jetson_Orin_R36_2_MAXN_CUDA12": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1231.4375859801999,
+                        "gpu_time_us_python": 1244.9955688860898,
+                        "gpu_noise_us_cpp": 4.993,
+                        "gpu_noise_us_python": 9.562,
+                        "gpu_bwutil_cpp": 2.302771040470362,
+                        "gpu_bwutil_python": 2.2776751074482027,
+                        "gpu_gap_stddev_us": 4.765353965354564
+                    }
+                },
+                "posterize_double3_basic[InOutDataType=double3][shape=2x1280x1920][layout=NHWC][inputKind=Tensor]": {
+                    "Jetson_Orin_R36_2_MAXN_CUDA12": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1232.2469275671099,
+                        "gpu_time_us_python": 1242.75059179122,
+                        "gpu_noise_us_cpp": 7.709000000000001,
+                        "gpu_noise_us_python": 4.5409999999999995,
+                        "gpu_bwutil_cpp": 2.301251257487338,
+                        "gpu_bwutil_python": 2.2817893033523817,
+                        "gpu_gap_stddev_us": 3.5615994912651687
+                    }
+                }
+            }
+        },
+        "posterize_half3_varshape_interleaved_advanced": {
+            "tier": "advanced",
+            "dtypes": [
+                "half3"
+            ],
+            "string_axes": {
+                "shape": [
+                    "12x2752x3840"
+                ],
+                "layout": [
+                    "NHWC"
+                ],
+                "inputKind": [
+                    "VarShape"
+                ]
+            },
+            "warmup_iterations": 200,
+            "metadata": {
+                "description": "Larger-resolution RGB16F VarShape workload; initial 1-1.5 ms target, pending CI calibration."
+            },
+            "baselines": {
+                "posterize_half3_varshape_interleaved_advanced[InOutDataType=half3][shape=12x2752x3840][layout=NHWC][inputKind=VarShape]": {
+                    "A100_PCIE_40GB_250W_1005MHz_CUDA12": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1236.91931225978,
+                        "gpu_time_us_python": 1240.8010980870101,
+                        "gpu_noise_us_cpp": 1.8510000000000002,
+                        "gpu_noise_us_python": 2.7069999999999994,
+                        "gpu_bwutil_cpp": 0.7910697575333148,
+                        "gpu_bwutil_python": 0.7885949865287543,
+                        "gpu_gap_stddev_us": 1.0973170596700759
+                    },
+                    "H100_PCIe_350W_1005MHz_CUDA12": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1050.2252769316099,
+                        "gpu_time_us_python": 1054.03624798022,
+                        "gpu_noise_us_cpp": 2.1710000000000003,
+                        "gpu_noise_us_python": 2.7819999999999996,
+                        "gpu_bwutil_cpp": 0.7106210978637166,
+                        "gpu_bwutil_python": 0.7080541610852826,
+                        "gpu_gap_stddev_us": 1.348831822297804
+                    },
+                    "A100_PCIE_40GB_250W_1005MHz": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1237.1240308811898,
+                        "gpu_time_us_python": 1239.8478852642697,
+                        "gpu_noise_us_cpp": 2.0869999999999997,
+                        "gpu_noise_us_python": 1.996,
+                        "gpu_bwutil_cpp": 0.790939600475743,
+                        "gpu_bwutil_python": 0.7892017629903135,
+                        "gpu_gap_stddev_us": 0.9974092443902475
+                    },
+                    "H100_PCIe_350W_1005MHz": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1048.6178372236297,
+                        "gpu_time_us_python": 1052.7361955670099,
+                        "gpu_noise_us_cpp": 1.7080000000000002,
+                        "gpu_noise_us_python": 2.777,
+                        "gpu_bwutil_cpp": 0.7117057811572005,
+                        "gpu_bwutil_python": 0.7089253095666095,
+                        "gpu_gap_stddev_us": 2.257404609597686
+                    }
+                }
+            }
+        },
+        "posterize_half3_varshape_planar_advanced": {
+            "tier": "advanced",
+            "dtypes": [
+                "half3"
+            ],
+            "string_axes": {
+                "shape": [
+                    "16x2536x3840"
+                ],
+                "layout": [
+                    "NCHW"
+                ],
+                "inputKind": [
+                    "VarShape"
+                ]
+            },
+            "warmup_iterations": 200,
+            "metadata": {
+                "description": "Larger-resolution planar RGB16F VarShape workload; initial 1-1.5 ms target, pending CI calibration."
+            },
+            "baselines": {
+                "posterize_half3_varshape_planar_advanced[InOutDataType=half3][shape=16x2536x3840][layout=NCHW][inputKind=VarShape]": {
+                    "A100_PCIE_40GB_250W_1005MHz_CUDA12": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1382.4224232288002,
+                        "gpu_time_us_python": 1386.4601983124899,
+                        "gpu_noise_us_cpp": 2.026,
+                        "gpu_noise_us_python": 3.0589999999999997,
+                        "gpu_bwutil_cpp": 0.86967109321561,
+                        "gpu_bwutil_python": 0.8671391884581775,
+                        "gpu_gap_stddev_us": 1.1755976877534415
+                    },
+                    "H100_PCIe_350W_1005MHz_CUDA12": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1048.8875117305597,
+                        "gpu_time_us_python": 1052.2010028927602,
+                        "gpu_noise_us_cpp": 1.6580000000000001,
+                        "gpu_noise_us_python": 2.5300000000000002,
+                        "gpu_bwutil_cpp": 0.8742344987412158,
+                        "gpu_bwutil_python": 0.8714814148138167,
+                        "gpu_gap_stddev_us": 0.9593751269176587
+                    },
+                    "A100_PCIE_40GB_250W_1005MHz": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1381.6226247066402,
+                        "gpu_time_us_python": 1385.07882508121,
+                        "gpu_noise_us_cpp": 1.918,
+                        "gpu_noise_us_python": 2.803,
+                        "gpu_bwutil_cpp": 0.8701743539955814,
+                        "gpu_bwutil_python": 0.8680032826215947,
+                        "gpu_gap_stddev_us": 0.5679984792724893
+                    },
+                    "H100_PCIe_350W_1005MHz": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1048.38955527065,
+                        "gpu_time_us_python": 1051.7587932142,
+                        "gpu_noise_us_cpp": 1.488,
+                        "gpu_noise_us_python": 2.34,
+                        "gpu_bwutil_cpp": 0.874648795666897,
+                        "gpu_bwutil_python": 0.8718484697585185,
+                        "gpu_gap_stddev_us": 1.0350782684171247
+                    }
+                }
+            }
+        },
+        "posterize_float3_varshape_interleaved_advanced": {
+            "tier": "advanced",
+            "dtypes": [
+                "float3"
+            ],
+            "string_axes": {
+                "shape": [
+                    "8x2560x3840"
+                ],
+                "layout": [
+                    "NHWC"
+                ],
+                "inputKind": [
+                    "VarShape"
+                ]
+            },
+            "warmup_iterations": 200,
+            "metadata": {
+                "description": "Larger NHWC float3 VarShape workload; height increased after CI measured 0.998286 ms at 2430 rows, targeting margin above the 1 ms floor; pending CI verification."
+            },
+            "baselines": {
+                "posterize_float3_varshape_interleaved_advanced[InOutDataType=float3][shape=8x2560x3840][layout=NHWC][inputKind=VarShape]": {
+                    "A100_PCIE_40GB_250W_1005MHz_CUDA12": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1359.13899970945,
+                        "gpu_time_us_python": 1363.4682518632098,
+                        "gpu_noise_us_cpp": 1.3060000000000003,
+                        "gpu_noise_us_python": 2.742,
+                        "gpu_bwutil_cpp": 0.892940663804713,
+                        "gpu_bwutil_python": 0.8901056369280577,
+                        "gpu_gap_stddev_us": 0.9436439571774077
+                    },
+                    "H100_PCIe_350W_1005MHz_CUDA12": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1047.2354135253397,
+                        "gpu_time_us_python": 1050.79848506179,
+                        "gpu_noise_us_cpp": 1.862,
+                        "gpu_noise_us_python": 2.388,
+                        "gpu_bwutil_cpp": 0.8838985407036668,
+                        "gpu_bwutil_python": 0.8809019481017778,
+                        "gpu_gap_stddev_us": 0.6867639745841507
+                    },
+                    "A100_PCIE_40GB_250W_1005MHz": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1358.94682638858,
+                        "gpu_time_us_python": 1361.87324860818,
+                        "gpu_noise_us_cpp": 1.558,
+                        "gpu_noise_us_python": 2.746,
+                        "gpu_bwutil_cpp": 0.8930667121597216,
+                        "gpu_bwutil_python": 0.8911487643319317,
+                        "gpu_gap_stddev_us": 1.0673162953566864
+                    },
+                    "H100_PCIe_350W_1005MHz": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1046.82550674695,
+                        "gpu_time_us_python": 1050.24383131623,
+                        "gpu_noise_us_cpp": 1.5650000000000002,
+                        "gpu_noise_us_python": 2.65,
+                        "gpu_bwutil_cpp": 0.8842447279946926,
+                        "gpu_bwutil_python": 0.881367783051164,
+                        "gpu_gap_stddev_us": 1.0171827474654933
+                    }
+                }
+            }
+        },
+        "posterize_float3_varshape_planar_advanced": {
+            "tier": "advanced",
+            "dtypes": [
+                "float3"
+            ],
+            "string_axes": {
+                "shape": [
+                    "8x2160x3840"
+                ],
+                "layout": [
+                    "NCHW"
+                ],
+                "inputKind": [
+                    "VarShape"
+                ]
+            },
+            "warmup_iterations": 200,
+            "metadata": {
+                "description": "Larger-resolution planar RGB32F VarShape workload; initial 1-1.5 ms target, pending CI calibration."
+            },
+            "baselines": {
+                "posterize_float3_varshape_planar_advanced[InOutDataType=float3][shape=8x2160x3840][layout=NCHW][inputKind=VarShape]": {
+                    "A100_PCIE_40GB_250W_1005MHz_CUDA12": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1333.05029805666,
+                        "gpu_time_us_python": 1336.66934166419,
+                        "gpu_noise_us_cpp": 1.176,
+                        "gpu_noise_us_python": 1.952,
+                        "gpu_bwutil_cpp": 0.7681637597395669,
+                        "gpu_bwutil_python": 0.7660834932427916,
+                        "gpu_gap_stddev_us": 0.7963376958289303
+                    },
+                    "H100_PCIe_350W_1005MHz_CUDA12": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1098.81790080769,
+                        "gpu_time_us_python": 1103.09896535461,
+                        "gpu_noise_us_cpp": 1.0419999999999998,
+                        "gpu_noise_us_python": 2.1710000000000003,
+                        "gpu_bwutil_cpp": 0.7107812865825651,
+                        "gpu_bwutil_python": 0.7080244563736187,
+                        "gpu_gap_stddev_us": 1.10550718802947
+                    },
+                    "A100_PCIE_40GB_250W_1005MHz": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1333.3961725234699,
+                        "gpu_time_us_python": 1336.5274066118202,
+                        "gpu_noise_us_cpp": 1.6320000000000001,
+                        "gpu_noise_us_python": 2.0989999999999998,
+                        "gpu_bwutil_cpp": 0.7679649419546778,
+                        "gpu_bwutil_python": 0.7661656399897654,
+                        "gpu_gap_stddev_us": 0.8243537977759384
+                    },
+                    "H100_PCIe_350W_1005MHz": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1099.406396554,
+                        "gpu_time_us_python": 1103.20029249658,
+                        "gpu_noise_us_cpp": 1.5850000000000002,
+                        "gpu_noise_us_python": 2.102,
+                        "gpu_bwutil_cpp": 0.7104013885760805,
+                        "gpu_bwutil_python": 0.7079593542435247,
+                        "gpu_gap_stddev_us": 0.8738817648820398
+                    }
+                }
+            }
+        },
+        "posterize_double3_varshape_advanced": {
+            "tier": "advanced",
+            "dtypes": [
+                "double3"
+            ],
+            "string_axes": {
+                "shape": [
+                    "4x2560x3840"
                 ],
                 "layout": [
                     "NHWC",
@@ -356,272 +690,104 @@
                 ]
             },
             "warmup_iterations": 200,
+            "metadata": {
+                "description": "Larger-resolution RGB64F VarShape workload; initial 1-1.5 ms target, pending CI calibration."
+            },
             "baselines": {
-                "posterize_float_varshape_advanced[InOutDataType=double3][shape=8x1080x1920][layout=NCHW][inputKind=VarShape]": {
+                "posterize_double3_varshape_advanced[InOutDataType=double3][shape=4x2560x3840][layout=NCHW][inputKind=VarShape]": {
                     "A100_PCIE_40GB_250W_1005MHz_CUDA12": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 599.96657877743,
-                        "gpu_time_us_python": 603.53382730977,
-                        "gpu_noise_us_cpp": 1.786,
-                        "gpu_noise_us_python": 2.086,
-                        "gpu_bwutil_cpp": 0.8533813366065202,
-                        "gpu_bwutil_python": 0.8483394595552143,
-                        "gpu_gap_stddev_us": 0.7559442178556053
+                        "gpu_time_us_cpp": 1400.29657080183,
+                        "gpu_time_us_python": 1403.6560457481596,
+                        "gpu_noise_us_cpp": 1.56,
+                        "gpu_noise_us_python": 2.584,
+                        "gpu_bwutil_cpp": 0.8666948196606592,
+                        "gpu_bwutil_python": 0.8646207794480484,
+                        "gpu_gap_stddev_us": 0.7775323209654585
                     },
                     "H100_PCIe_350W_1005MHz_CUDA12": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 461.4852983172,
-                        "gpu_time_us_python": 465.0312157536,
-                        "gpu_noise_us_cpp": 1.661,
-                        "gpu_noise_us_python": 2.3689999999999998,
-                        "gpu_bwutil_cpp": 0.8461997152936747,
-                        "gpu_bwutil_python": 0.8397513796482807,
-                        "gpu_gap_stddev_us": 1.0235115299498903
+                        "gpu_time_us_cpp": 1082.24850045213,
+                        "gpu_time_us_python": 1085.62070585988,
+                        "gpu_noise_us_cpp": 1.9449999999999998,
+                        "gpu_noise_us_python": 2.9179999999999997,
+                        "gpu_bwutil_cpp": 0.8553046911889247,
+                        "gpu_bwutil_python": 0.8526471085740142,
+                        "gpu_gap_stddev_us": 0.822274940691927
                     },
                     "A100_PCIE_40GB_250W_1005MHz": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 599.0723616713201,
-                        "gpu_time_us_python": 601.82560746746,
-                        "gpu_noise_us_cpp": 1.557,
-                        "gpu_noise_us_python": 1.702,
-                        "gpu_bwutil_cpp": 0.854656385967987,
-                        "gpu_bwutil_python": 0.8507506539008739,
-                        "gpu_gap_stddev_us": 0.8434526065206733
+                        "gpu_time_us_cpp": 1400.1506967250896,
+                        "gpu_time_us_python": 1401.80775120229,
+                        "gpu_noise_us_cpp": 1.6830000000000003,
+                        "gpu_noise_us_python": 2.9259999999999997,
+                        "gpu_bwutil_cpp": 0.8667850945741904,
+                        "gpu_bwutil_python": 0.8657617391296949,
+                        "gpu_gap_stddev_us": 1.5407394719817284
                     },
                     "H100_PCIe_350W_1005MHz": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 461.31365578079004,
-                        "gpu_time_us_python": 463.75612579388996,
-                        "gpu_noise_us_cpp": 1.766,
-                        "gpu_noise_us_python": 1.932,
-                        "gpu_bwutil_cpp": 0.8465159205323699,
-                        "gpu_bwutil_python": 0.8420633927890598,
-                        "gpu_gap_stddev_us": 1.0019393085100803
+                        "gpu_time_us_cpp": 1082.2590309501502,
+                        "gpu_time_us_python": 1085.35365495841,
+                        "gpu_noise_us_cpp": 1.8809999999999998,
+                        "gpu_noise_us_python": 1.9769999999999999,
+                        "gpu_bwutil_cpp": 0.8552961734263593,
+                        "gpu_bwutil_python": 0.8528566538710374,
+                        "gpu_gap_stddev_us": 1.3772600511843456
                     }
                 },
-                "posterize_float_varshape_advanced[InOutDataType=double3][shape=8x1080x1920][layout=NHWC][inputKind=VarShape]": {
+                "posterize_double3_varshape_advanced[InOutDataType=double3][shape=4x2560x3840][layout=NHWC][inputKind=VarShape]": {
                     "A100_PCIE_40GB_250W_1005MHz_CUDA12": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 583.0128386469399,
-                        "gpu_time_us_python": 586.8671550353101,
-                        "gpu_noise_us_cpp": 1.4609999999999999,
-                        "gpu_noise_us_python": 2.226,
-                        "gpu_bwutil_cpp": 0.8781973652231999,
-                        "gpu_bwutil_python": 0.8724317502611705,
-                        "gpu_gap_stddev_us": 0.6682373785401059
+                        "gpu_time_us_cpp": 1358.4687829962697,
+                        "gpu_time_us_python": 1362.2043820826498,
+                        "gpu_noise_us_cpp": 1.3860000000000001,
+                        "gpu_noise_us_python": 2.309,
+                        "gpu_bwutil_cpp": 0.8933806783567837,
+                        "gpu_bwutil_python": 0.8909311583527877,
+                        "gpu_gap_stddev_us": 0.7405461785312998
                     },
                     "H100_PCIe_350W_1005MHz_CUDA12": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 447.32980120069004,
-                        "gpu_time_us_python": 451.03954518495004,
-                        "gpu_noise_us_cpp": 1.3880000000000003,
-                        "gpu_noise_us_python": 1.8219999999999998,
-                        "gpu_bwutil_cpp": 0.872977183188479,
-                        "gpu_bwutil_python": 0.8657995298213604,
-                        "gpu_gap_stddev_us": 0.7716984325467557
+                        "gpu_time_us_cpp": 1042.98219914233,
+                        "gpu_time_us_python": 1046.9632832229602,
+                        "gpu_noise_us_cpp": 1.339,
+                        "gpu_noise_us_python": 3.4129999999999994,
+                        "gpu_bwutil_cpp": 0.8875034773462123,
+                        "gpu_bwutil_python": 0.8841300477999614,
+                        "gpu_gap_stddev_us": 1.005592554931309
                     },
                     "A100_PCIE_40GB_250W_1005MHz": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 582.0860540463801,
-                        "gpu_time_us_python": 585.1141474262901,
-                        "gpu_noise_us_cpp": 1.815,
-                        "gpu_noise_us_python": 2.4709999999999996,
-                        "gpu_bwutil_cpp": 0.8795965711382285,
-                        "gpu_bwutil_python": 0.87504671086832,
-                        "gpu_gap_stddev_us": 0.5995522713401357
+                        "gpu_time_us_cpp": 1358.2158284027198,
+                        "gpu_time_us_python": 1361.2414160584801,
+                        "gpu_noise_us_cpp": 1.4789999999999999,
+                        "gpu_noise_us_python": 2.634,
+                        "gpu_bwutil_cpp": 0.8935470622516866,
+                        "gpu_bwutil_python": 0.8915640664889264,
+                        "gpu_gap_stddev_us": 2.3489347521100923
                     },
                     "H100_PCIe_350W_1005MHz": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 446.79285372775,
-                        "gpu_time_us_python": 449.9080745489799,
-                        "gpu_noise_us_cpp": 1.7009999999999998,
-                        "gpu_noise_us_python": 1.719,
-                        "gpu_bwutil_cpp": 0.8740273569468602,
-                        "gpu_bwutil_python": 0.8679782100806277,
-                        "gpu_gap_stddev_us": 0.46189150704197246
-                    }
-                },
-                "posterize_float_varshape_advanced[InOutDataType=float3][shape=8x1080x1920][layout=NCHW][inputKind=VarShape]": {
-                    "A100_PCIE_40GB_250W_1005MHz_CUDA12": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 347.73235959011,
-                        "gpu_time_us_python": 351.57812082184006,
-                        "gpu_noise_us_cpp": 0.899,
-                        "gpu_noise_us_python": 1.6800000000000002,
-                        "gpu_bwutil_cpp": 0.7361998271534818,
-                        "gpu_bwutil_python": 0.7281496789273405,
-                        "gpu_gap_stddev_us": 0.6876950510227016
-                    },
-                    "H100_PCIe_350W_1005MHz_CUDA12": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 289.62055539517,
-                        "gpu_time_us_python": 293.16855657223994,
-                        "gpu_noise_us_cpp": 0.93,
-                        "gpu_noise_us_python": 1.749,
-                        "gpu_bwutil_cpp": 0.674180323657129,
-                        "gpu_bwutil_python": 0.6660243095695189,
-                        "gpu_gap_stddev_us": 0.4345306119690632
-                    },
-                    "A100_PCIE_40GB_250W_1005MHz": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 346.71759862553,
-                        "gpu_time_us_python": 349.41215287401,
-                        "gpu_noise_us_cpp": 0.9120000000000001,
-                        "gpu_noise_us_python": 1.408,
-                        "gpu_bwutil_cpp": 0.738363108522133,
-                        "gpu_bwutil_python": 0.7326786480149483,
-                        "gpu_gap_stddev_us": 1.0384366528699083
-                    },
-                    "H100_PCIe_350W_1005MHz": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 288.30953104411003,
-                        "gpu_time_us_python": 291.5217941273,
-                        "gpu_noise_us_cpp": 0.9239999999999998,
-                        "gpu_noise_us_python": 1.8589999999999995,
-                        "gpu_bwutil_cpp": 0.6772523492325736,
-                        "gpu_bwutil_python": 0.6697939619749148,
-                        "gpu_gap_stddev_us": 0.39800672983736346
-                    }
-                },
-                "posterize_float_varshape_advanced[InOutDataType=float3][shape=8x1080x1920][layout=NHWC][inputKind=VarShape]": {
-                    "A100_PCIE_40GB_250W_1005MHz_CUDA12": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 300.26160714608994,
-                        "gpu_time_us_python": 303.6445796066,
-                        "gpu_noise_us_cpp": 1.355,
-                        "gpu_noise_us_python": 1.861,
-                        "gpu_bwutil_cpp": 0.8525905192739935,
-                        "gpu_bwutil_python": 0.8430972056796875,
-                        "gpu_gap_stddev_us": 0.7134195243445512
-                    },
-                    "H100_PCIe_350W_1005MHz_CUDA12": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 233.47946831533,
-                        "gpu_time_us_python": 236.86925952853002,
-                        "gpu_noise_us_cpp": 1.67,
-                        "gpu_noise_us_python": 2.1010000000000004,
-                        "gpu_bwutil_cpp": 0.8362846021355143,
-                        "gpu_bwutil_python": 0.8243234057648655,
-                        "gpu_gap_stddev_us": 0.5731481438440738
-                    },
-                    "A100_PCIE_40GB_250W_1005MHz": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 299.41937935154,
-                        "gpu_time_us_python": 301.84306492572,
-                        "gpu_noise_us_cpp": 1.533,
-                        "gpu_noise_us_python": 2.01,
-                        "gpu_bwutil_cpp": 0.8549957681218384,
-                        "gpu_bwutil_python": 0.8481379971706883,
-                        "gpu_gap_stddev_us": 0.9846174718984987
-                    },
-                    "H100_PCIe_350W_1005MHz": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 232.70652860798,
-                        "gpu_time_us_python": 235.45020723755997,
-                        "gpu_noise_us_cpp": 1.6810000000000003,
-                        "gpu_noise_us_python": 1.626,
-                        "gpu_bwutil_cpp": 0.8390667551543588,
-                        "gpu_bwutil_python": 0.8293023400674887,
-                        "gpu_gap_stddev_us": 0.5408218389322307
-                    }
-                },
-                "posterize_float_varshape_advanced[InOutDataType=half3][shape=8x1080x1920][layout=NCHW][inputKind=VarShape]": {
-                    "A100_PCIE_40GB_250W_1005MHz_CUDA12": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 161.00246593017,
-                        "gpu_time_us_python": 164.32828711534,
-                        "gpu_noise_us_cpp": 1.296,
-                        "gpu_noise_us_python": 1.7710000000000001,
-                        "gpu_bwutil_cpp": 0.7950205359701839,
-                        "gpu_bwutil_python": 0.778951700314552,
-                        "gpu_gap_stddev_us": 0.7467490032384838
-                    },
-                    "H100_PCIe_350W_1005MHz_CUDA12": {
-                        "n_runs": 9,
-                        "gpu_time_us_cpp": 126.96730107806667,
-                        "gpu_time_us_python": 130.0794903451,
-                        "gpu_noise_us_cpp": 1.1477777777777778,
-                        "gpu_noise_us_python": 1.52,
-                        "gpu_bwutil_cpp": 0.7689161541385563,
-                        "gpu_bwutil_python": 0.7505215358894785,
-                        "gpu_gap_stddev_us": 0.3170573676102018
-                    },
-                    "A100_PCIE_40GB_250W_1005MHz": {
-                        "n_runs": 9,
-                        "gpu_time_us_cpp": 160.0341663085,
-                        "gpu_time_us_python": 162.75726895501109,
-                        "gpu_noise_us_cpp": 1.2244444444444444,
-                        "gpu_noise_us_python": 1.5822222222222222,
-                        "gpu_bwutil_cpp": 0.7998509230859342,
-                        "gpu_bwutil_python": 0.7864972477340157,
-                        "gpu_gap_stddev_us": 0.7145742254594382
-                    },
-                    "H100_PCIe_350W_1005MHz": {
-                        "n_runs": 8,
-                        "gpu_time_us_cpp": 126.17318653195,
-                        "gpu_time_us_python": 128.94183350705,
-                        "gpu_noise_us_cpp": 1.09,
-                        "gpu_noise_us_python": 1.14625,
-                        "gpu_bwutil_cpp": 0.7737884057654884,
-                        "gpu_bwutil_python": 0.7572041989160576,
-                        "gpu_gap_stddev_us": 0.39067107312287097
-                    }
-                },
-                "posterize_float_varshape_advanced[InOutDataType=half3][shape=8x1080x1920][layout=NHWC][inputKind=VarShape]": {
-                    "A100_PCIE_40GB_250W_1005MHz_CUDA12": {
-                        "n_runs": 9,
-                        "gpu_time_us_cpp": 178.6392009958778,
-                        "gpu_time_us_python": 182.5430796078,
-                        "gpu_noise_us_cpp": 1.6111111111111114,
-                        "gpu_noise_us_python": 1.7133333333333336,
-                        "gpu_bwutil_cpp": 0.7165304594939093,
-                        "gpu_bwutil_python": 0.7012065158034898,
-                        "gpu_gap_stddev_us": 0.5212473578389526
-                    },
-                    "H100_PCIe_350W_1005MHz_CUDA12": {
-                        "n_runs": 9,
-                        "gpu_time_us_cpp": 152.6575014375778,
-                        "gpu_time_us_python": 156.1044203079778,
-                        "gpu_noise_us_cpp": 1.758888888888889,
-                        "gpu_noise_us_python": 1.788888888888889,
-                        "gpu_bwutil_cpp": 0.6395239494040325,
-                        "gpu_bwutil_python": 0.6254034010944657,
-                        "gpu_gap_stddev_us": 0.5083602115504995
-                    },
-                    "A100_PCIE_40GB_250W_1005MHz": {
-                        "n_runs": 8,
-                        "gpu_time_us_cpp": 177.03346863012501,
-                        "gpu_time_us_python": 179.6427479103625,
-                        "gpu_noise_us_cpp": 1.5025,
-                        "gpu_noise_us_python": 2.03125,
-                        "gpu_bwutil_cpp": 0.7230457933424432,
-                        "gpu_bwutil_python": 0.7125573957201876,
-                        "gpu_gap_stddev_us": 0.4877763572702144
-                    },
-                    "H100_PCIe_350W_1005MHz": {
-                        "n_runs": 7,
-                        "gpu_time_us_cpp": 150.78797521154289,
-                        "gpu_time_us_python": 153.47255525521427,
-                        "gpu_noise_us_cpp": 1.737142857142857,
-                        "gpu_noise_us_python": 1.2385714285714289,
-                        "gpu_bwutil_cpp": 0.6474611143589042,
-                        "gpu_bwutil_python": 0.6361595431837966,
-                        "gpu_gap_stddev_us": 0.5216156529845655
+                        "gpu_time_us_cpp": 1042.7393603820997,
+                        "gpu_time_us_python": 1045.9315769683599,
+                        "gpu_noise_us_cpp": 1.399,
+                        "gpu_noise_us_python": 1.827,
+                        "gpu_bwutil_cpp": 0.8877097433350329,
+                        "gpu_bwutil_python": 0.8850007482034179,
+                        "gpu_gap_stddev_us": 0.49819371359805875
                     }
                 }
             }
         },
-        "posterize_float_channels_advanced": {
+        "posterize_float16_advanced": {
             "tier": "advanced",
             "dtypes": [
-                "float16",
-                "float64",
-                "half4",
-                "double4"
+                "float16"
             ],
             "string_axes": {
                 "shape": [
-                    "8x1080x1920"
+                    "64x1944x3840"
                 ],
                 "layout": [
                     "NHWC"
@@ -631,185 +797,257 @@
                 ]
             },
             "warmup_iterations": 200,
+            "metadata": {
+                "description": "Larger-resolution channel/dtype coverage; initial 1-1.5 ms target, pending CI calibration."
+            },
             "baselines": {
-                "posterize_float_channels_advanced[InOutDataType=double4][shape=8x1080x1920][layout=NHWC][inputKind=Tensor]": {
+                "posterize_float16_advanced[InOutDataType=float16][shape=64x1944x3840][layout=NHWC][inputKind=Tensor]": {
                     "A100_PCIE_40GB_250W_1005MHz_CUDA12": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 769.5458949432499,
-                        "gpu_time_us_python": 773.2508558759199,
-                        "gpu_noise_us_cpp": 1.302,
-                        "gpu_noise_us_python": 1.97,
-                        "gpu_bwutil_cpp": 0.8871034714945155,
-                        "gpu_bwutil_python": 0.8828539201090508,
-                        "gpu_gap_stddev_us": 0.6468231275239489
+                        "gpu_time_us_cpp": 1375.68828332551,
+                        "gpu_time_us_python": 1378.98265633645,
+                        "gpu_noise_us_cpp": 1.89,
+                        "gpu_noise_us_python": 2.6399999999999997,
+                        "gpu_bwutil_cpp": 0.8932260613041623,
+                        "gpu_bwutil_python": 0.8910928652568192,
+                        "gpu_gap_stddev_us": 1.09649381283095
                     },
                     "H100_PCIe_350W_1005MHz_CUDA12": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 588.0249816931399,
-                        "gpu_time_us_python": 590.17770183179,
-                        "gpu_noise_us_cpp": 1.029,
-                        "gpu_noise_us_python": 1.499,
-                        "gpu_bwutil_cpp": 0.8854693240197795,
-                        "gpu_bwutil_python": 0.8822399200254107,
-                        "gpu_gap_stddev_us": 0.3405064760616334
+                        "gpu_time_us_cpp": 1047.51502308549,
+                        "gpu_time_us_python": 1050.95455128531,
+                        "gpu_noise_us_cpp": 1.065,
+                        "gpu_noise_us_python": 2.2889999999999997,
+                        "gpu_bwutil_cpp": 0.8947088691067947,
+                        "gpu_bwutil_python": 0.891781789829491,
+                        "gpu_gap_stddev_us": 0.7619707115274577
                     },
                     "A100_PCIE_40GB_250W_1005MHz": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 769.0638886012999,
-                        "gpu_time_us_python": 771.7878747303499,
-                        "gpu_noise_us_cpp": 1.257,
-                        "gpu_noise_us_python": 1.564,
-                        "gpu_bwutil_cpp": 0.8876598167734476,
-                        "gpu_bwutil_python": 0.8845281934034762,
-                        "gpu_gap_stddev_us": 0.6319889852662679
+                        "gpu_time_us_cpp": 1375.09075815856,
+                        "gpu_time_us_python": 1377.55287728462,
+                        "gpu_noise_us_cpp": 1.5850000000000002,
+                        "gpu_noise_us_python": 2.425,
+                        "gpu_bwutil_cpp": 0.8936140395112477,
+                        "gpu_bwutil_python": 0.8920177201338408,
+                        "gpu_gap_stddev_us": 0.8958365125133751
                     },
                     "H100_PCIe_350W_1005MHz": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 587.81618849283,
-                        "gpu_time_us_python": 589.5611597606701,
-                        "gpu_noise_us_cpp": 1.28,
-                        "gpu_noise_us_python": 1.5530000000000002,
-                        "gpu_bwutil_cpp": 0.8857838654497238,
-                        "gpu_bwutil_python": 0.8831626447677718,
-                        "gpu_gap_stddev_us": 0.33211147955947096
-                    }
-                },
-                "posterize_float_channels_advanced[InOutDataType=float16][shape=8x1080x1920][layout=NHWC][inputKind=Tensor]": {
-                    "A100_PCIE_40GB_250W_1005MHz_CUDA12": {
-                        "n_runs": 9,
-                        "gpu_time_us_cpp": 59.24471310008177,
-                        "gpu_time_us_python": 62.03592545821482,
-                        "gpu_noise_us_cpp": 1.1711111111111112,
-                        "gpu_noise_us_python": 1.4233333333333336,
-                        "gpu_bwutil_cpp": 0.7201779127603507,
-                        "gpu_bwutil_python": 0.6877779472430289,
-                        "gpu_gap_stddev_us": 0.1913845460073895
-                    },
-                    "H100_PCIe_350W_1005MHz_CUDA12": {
-                        "n_runs": 9,
-                        "gpu_time_us_cpp": 46.96058748586841,
-                        "gpu_time_us_python": 49.92611625372128,
-                        "gpu_noise_us_cpp": 0.7977777777777777,
-                        "gpu_noise_us_python": 1.4766666666666668,
-                        "gpu_bwutil_cpp": 0.692977877284548,
-                        "gpu_bwutil_python": 0.6518249420267492,
-                        "gpu_gap_stddev_us": 0.16177335544880134
-                    },
-                    "A100_PCIE_40GB_250W_1005MHz": {
-                        "n_runs": 6,
-                        "gpu_time_us_cpp": 58.05493897440181,
-                        "gpu_time_us_python": 59.8625025561386,
-                        "gpu_noise_us_cpp": 1.9316666666666666,
-                        "gpu_noise_us_python": 1.885,
-                        "gpu_bwutil_cpp": 0.7349416230651266,
-                        "gpu_bwutil_python": 0.712746836585379,
-                        "gpu_gap_stddev_us": 0.14888419364137775
-                    },
-                    "H100_PCIe_350W_1005MHz": {
-                        "n_runs": 5,
-                        "gpu_time_us_cpp": 46.87372663443221,
-                        "gpu_time_us_python": 49.99778857527227,
-                        "gpu_noise_us_cpp": 0.8219999999999998,
-                        "gpu_noise_us_python": 1.254,
-                        "gpu_bwutil_cpp": 0.6942578600617966,
-                        "gpu_bwutil_python": 0.6508849424878964,
-                        "gpu_gap_stddev_us": 0.1366141908681265
-                    }
-                },
-                "posterize_float_channels_advanced[InOutDataType=float64][shape=8x1080x1920][layout=NHWC][inputKind=Tensor]": {
-                    "A100_PCIE_40GB_250W_1005MHz_CUDA12": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 201.30801538523002,
-                        "gpu_time_us_python": 204.13966543973999,
-                        "gpu_noise_us_cpp": 1.1949999999999998,
-                        "gpu_noise_us_python": 1.367,
-                        "gpu_bwutil_cpp": 0.8477906327939074,
-                        "gpu_bwutil_python": 0.8360402848927426,
-                        "gpu_gap_stddev_us": 0.4942833784693497
-                    },
-                    "H100_PCIe_350W_1005MHz_CUDA12": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 156.86994516821997,
-                        "gpu_time_us_python": 159.47327658682997,
-                        "gpu_noise_us_cpp": 1.0410000000000001,
-                        "gpu_noise_us_python": 1.316,
-                        "gpu_bwutil_cpp": 0.8297988080990446,
-                        "gpu_bwutil_python": 0.8162608350013725,
-                        "gpu_gap_stddev_us": 0.39194898485426616
-                    },
-                    "A100_PCIE_40GB_250W_1005MHz": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 200.61053926290998,
-                        "gpu_time_us_python": 203.00237218788,
-                        "gpu_noise_us_cpp": 1.298,
-                        "gpu_noise_us_python": 1.7439999999999998,
-                        "gpu_bwutil_cpp": 0.8507461490828234,
-                        "gpu_bwutil_python": 0.840747661757723,
-                        "gpu_gap_stddev_us": 0.745271448559178
-                    },
-                    "H100_PCIe_350W_1005MHz": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 156.33585104809,
-                        "gpu_time_us_python": 158.75553651303,
-                        "gpu_noise_us_cpp": 1.0550000000000002,
-                        "gpu_noise_us_python": 1.317,
-                        "gpu_bwutil_cpp": 0.832637900845927,
-                        "gpu_bwutil_python": 0.8199719935975762,
-                        "gpu_gap_stddev_us": 0.5343977571192888
-                    }
-                },
-                "posterize_float_channels_advanced[InOutDataType=half4][shape=8x1080x1920][layout=NHWC][inputKind=Tensor]": {
-                    "A100_PCIE_40GB_250W_1005MHz_CUDA12": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 201.38045259719001,
-                        "gpu_time_us_python": 204.47553226406998,
-                        "gpu_noise_us_cpp": 1.1510000000000002,
-                        "gpu_noise_us_python": 1.7060000000000002,
-                        "gpu_bwutil_cpp": 0.847486206086734,
-                        "gpu_bwutil_python": 0.8346675259336817,
-                        "gpu_gap_stddev_us": 0.5159061986165085
-                    },
-                    "H100_PCIe_350W_1005MHz_CUDA12": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 156.77592590725004,
-                        "gpu_time_us_python": 159.63403477283,
-                        "gpu_noise_us_cpp": 1.9659999999999997,
-                        "gpu_noise_us_python": 1.423,
-                        "gpu_bwutil_cpp": 0.8302966662597457,
-                        "gpu_bwutil_python": 0.815435783326661,
-                        "gpu_gap_stddev_us": 0.2613958710777679
-                    },
-                    "A100_PCIE_40GB_250W_1005MHz": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 200.72046385395998,
-                        "gpu_time_us_python": 203.21414392379,
-                        "gpu_noise_us_cpp": 1.214,
-                        "gpu_noise_us_python": 1.5319999999999998,
-                        "gpu_bwutil_cpp": 0.8502816664435846,
-                        "gpu_bwutil_python": 0.8398681215112654,
-                        "gpu_gap_stddev_us": 0.6223781867587266
-                    },
-                    "H100_PCIe_350W_1005MHz": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 156.24674311120003,
-                        "gpu_time_us_python": 158.98201542562998,
-                        "gpu_noise_us_cpp": 1.044,
-                        "gpu_noise_us_python": 1.504,
-                        "gpu_bwutil_cpp": 0.8331153500534253,
-                        "gpu_bwutil_python": 0.8188052217957777,
-                        "gpu_gap_stddev_us": 0.5064611832723989
+                        "gpu_time_us_cpp": 1047.4363849092301,
+                        "gpu_time_us_python": 1050.6044294339,
+                        "gpu_noise_us_cpp": 1.228,
+                        "gpu_noise_us_python": 2.9560000000000004,
+                        "gpu_bwutil_cpp": 0.8947760469629203,
+                        "gpu_bwutil_python": 0.8920794840068138,
+                        "gpu_gap_stddev_us": 0.9847613571777623
                     }
                 }
             }
         },
-        "posterize_double3_small_advanced": {
+        "posterize_float64_advanced": {
             "tier": "advanced",
             "dtypes": [
-                "double3"
+                "float64"
             ],
             "string_axes": {
                 "shape": [
-                    "128x224x224"
+                    "12x2520x3840"
+                ],
+                "layout": [
+                    "NHWC"
+                ],
+                "inputKind": [
+                    "Tensor"
+                ]
+            },
+            "warmup_iterations": 200,
+            "metadata": {
+                "description": "Larger-resolution channel/dtype coverage; initial 1-1.5 ms target, pending CI calibration."
+            },
+            "baselines": {
+                "posterize_float64_advanced[InOutDataType=float64][shape=12x2520x3840][layout=NHWC][inputKind=Tensor]": {
+                    "A100_PCIE_40GB_250W_1005MHz_CUDA12": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1338.412369445,
+                        "gpu_time_us_python": 1341.71213485334,
+                        "gpu_noise_us_cpp": 1.9100000000000001,
+                        "gpu_noise_us_python": 2.408,
+                        "gpu_bwutil_cpp": 0.8926001845014117,
+                        "gpu_bwutil_python": 0.8904060443868212,
+                        "gpu_gap_stddev_us": 0.9772052445486994
+                    },
+                    "H100_PCIe_350W_1005MHz_CUDA12": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1017.85287968507,
+                        "gpu_time_us_python": 1021.1624520940401,
+                        "gpu_noise_us_cpp": 1.302,
+                        "gpu_noise_us_python": 1.936,
+                        "gpu_bwutil_cpp": 0.8952051125161489,
+                        "gpu_bwutil_python": 0.8923051123629555,
+                        "gpu_gap_stddev_us": 0.798769044210833
+                    },
+                    "A100_PCIE_40GB_250W_1005MHz": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1337.9179016791,
+                        "gpu_time_us_python": 1340.2851144259698,
+                        "gpu_noise_us_cpp": 1.492,
+                        "gpu_noise_us_python": 2.008,
+                        "gpu_bwutil_cpp": 0.8929299615811008,
+                        "gpu_bwutil_python": 0.8913535822838037,
+                        "gpu_gap_stddev_us": 0.8687925340033376
+                    },
+                    "H100_PCIe_350W_1005MHz": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1017.49053597446,
+                        "gpu_time_us_python": 1020.5238307413899,
+                        "gpu_noise_us_cpp": 1.339,
+                        "gpu_noise_us_python": 1.971,
+                        "gpu_bwutil_cpp": 0.8955236254844868,
+                        "gpu_bwutil_python": 0.8928625849351993,
+                        "gpu_gap_stddev_us": 0.6853550535361133
+                    }
+                }
+            }
+        },
+        "posterize_half4_advanced": {
+            "tier": "advanced",
+            "dtypes": [
+                "half4"
+            ],
+            "string_axes": {
+                "shape": [
+                    "12x2520x3840"
+                ],
+                "layout": [
+                    "NHWC"
+                ],
+                "inputKind": [
+                    "Tensor"
+                ]
+            },
+            "warmup_iterations": 200,
+            "metadata": {
+                "description": "Larger-resolution channel/dtype coverage; initial 1-1.5 ms target, pending CI calibration."
+            },
+            "baselines": {
+                "posterize_half4_advanced[InOutDataType=half4][shape=12x2520x3840][layout=NHWC][inputKind=Tensor]": {
+                    "A100_PCIE_40GB_250W_1005MHz_CUDA12": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1337.92705728586,
+                        "gpu_time_us_python": 1341.37372517963,
+                        "gpu_noise_us_cpp": 1.7750000000000004,
+                        "gpu_noise_us_python": 2.442,
+                        "gpu_bwutil_cpp": 0.8929241528336427,
+                        "gpu_bwutil_python": 0.8906308580148838,
+                        "gpu_gap_stddev_us": 1.1836658600755892
+                    },
+                    "H100_PCIe_350W_1005MHz_CUDA12": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1018.0529436929,
+                        "gpu_time_us_python": 1021.3293947517401,
+                        "gpu_noise_us_cpp": 1.175,
+                        "gpu_noise_us_python": 1.86,
+                        "gpu_bwutil_cpp": 0.8950293535754499,
+                        "gpu_bwutil_python": 0.8921586987845436,
+                        "gpu_gap_stddev_us": 0.5122276197773905
+                    },
+                    "A100_PCIE_40GB_250W_1005MHz": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1337.4765575931801,
+                        "gpu_time_us_python": 1340.0146087860098,
+                        "gpu_noise_us_cpp": 1.7520000000000002,
+                        "gpu_noise_us_python": 2.2909999999999995,
+                        "gpu_bwutil_cpp": 0.8932249846100584,
+                        "gpu_bwutil_python": 0.8915337431937186,
+                        "gpu_gap_stddev_us": 0.6671705767041424
+                    },
+                    "H100_PCIe_350W_1005MHz": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1017.77138302961,
+                        "gpu_time_us_python": 1020.6499453385298,
+                        "gpu_noise_us_cpp": 1.1059999999999999,
+                        "gpu_noise_us_python": 1.561,
+                        "gpu_bwutil_cpp": 0.895276522760712,
+                        "gpu_bwutil_python": 0.8927522856291821,
+                        "gpu_gap_stddev_us": 0.5811649651661969
+                    }
+                }
+            }
+        },
+        "posterize_double4_advanced": {
+            "tier": "advanced",
+            "dtypes": [
+                "double4"
+            ],
+            "string_axes": {
+                "shape": [
+                    "4x2048x3840"
+                ],
+                "layout": [
+                    "NHWC"
+                ],
+                "inputKind": [
+                    "Tensor"
+                ]
+            },
+            "warmup_iterations": 200,
+            "metadata": {
+                "description": "Larger-resolution channel/dtype coverage; initial 1-1.5 ms target, pending CI calibration."
+            },
+            "baselines": {
+                "posterize_double4_advanced[InOutDataType=double4][shape=4x2048x3840][layout=NHWC][inputKind=Tensor]": {
+                    "A100_PCIE_40GB_250W_1005MHz_CUDA12": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1449.12158581558,
+                        "gpu_time_us_python": 1452.60355523839,
+                        "gpu_noise_us_cpp": 1.7329999999999999,
+                        "gpu_noise_us_python": 3.059,
+                        "gpu_bwutil_cpp": 0.893326556509994,
+                        "gpu_bwutil_python": 0.8911864030818648,
+                        "gpu_gap_stddev_us": 1.2746330064782516
+                    },
+                    "H100_PCIe_350W_1005MHz_CUDA12": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1105.0778210950398,
+                        "gpu_time_us_python": 1108.16953664588,
+                        "gpu_noise_us_cpp": 1.355,
+                        "gpu_noise_us_python": 2.175,
+                        "gpu_bwutil_cpp": 0.8934762320497738,
+                        "gpu_bwutil_python": 0.8909844230539699,
+                        "gpu_gap_stddev_us": 0.6306180856224297
+                    },
+                    "A100_PCIE_40GB_250W_1005MHz": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1448.60071495085,
+                        "gpu_time_us_python": 1451.0210027563899,
+                        "gpu_noise_us_cpp": 1.779,
+                        "gpu_noise_us_python": 2.407,
+                        "gpu_bwutil_cpp": 0.8936476991479807,
+                        "gpu_bwutil_python": 0.8921581005435737,
+                        "gpu_gap_stddev_us": 1.1336231137244053
+                    },
+                    "H100_PCIe_350W_1005MHz": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1104.9382751208002,
+                        "gpu_time_us_python": 1108.1619066756498,
+                        "gpu_noise_us_cpp": 1.242,
+                        "gpu_noise_us_python": 1.8560000000000003,
+                        "gpu_bwutil_cpp": 0.8935888984216387,
+                        "gpu_bwutil_python": 0.8909906947315269,
+                        "gpu_gap_stddev_us": 0.8420698768257711
+                    }
+                }
+            }
+        },
+        "posterize_uchar3_tensor_basic": {
+            "tier": "basic",
+            "dtypes": [
+                "uchar3"
+            ],
+            "string_axes": {
+                "shape": [
+                    "40x2048x3840"
                 ],
                 "layout": [
                     "NHWC",
@@ -819,323 +1057,204 @@
                     "Tensor"
                 ]
             },
+            "sku_shapes": {
+                "Jetson_Orin_R36_2_MAXN_CUDA12": [
+                    "20x1080x1920"
+                ]
+            },
             "warmup_iterations": 200,
+            "metadata": {
+                "description": "Larger-resolution RGB8 Tensor workload; initial 1-1.5 ms target, pending CI calibration."
+            },
             "baselines": {
-                "posterize_double3_small_advanced[InOutDataType=double3][shape=128x224x224][layout=NCHW][inputKind=Tensor]": {
+                "posterize_uchar3_tensor_basic[InOutDataType=uchar3][shape=40x2048x3840][layout=NCHW][inputKind=Tensor]": {
                     "A100_PCIE_40GB_250W_1005MHz_CUDA12": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 231.81680465463995,
-                        "gpu_time_us_python": 234.87382112860004,
-                        "gpu_noise_us_cpp": 1.071,
-                        "gpu_noise_us_python": 2.011,
-                        "gpu_bwutil_cpp": 0.8551001620868192,
-                        "gpu_bwutil_python": 0.8439772230795295,
-                        "gpu_gap_stddev_us": 0.4506218569041685
+                        "gpu_time_us_cpp": 1361.23547184723,
+                        "gpu_time_us_python": 1364.72801812311,
+                        "gpu_noise_us_cpp": 1.574,
+                        "gpu_noise_us_python": 2.2009999999999996,
+                        "gpu_bwutil_cpp": 0.8915650651203697,
+                        "gpu_bwutil_python": 0.8892845838608983,
+                        "gpu_gap_stddev_us": 1.1259521598734088
                     },
                     "H100_PCIe_350W_1005MHz_CUDA12": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 179.89325425473,
-                        "gpu_time_us_python": 182.56761268250997,
-                        "gpu_noise_us_cpp": 1.289,
-                        "gpu_noise_us_python": 1.486,
-                        "gpu_bwutil_cpp": 0.8404433816888721,
-                        "gpu_bwutil_python": 0.8281393531136925,
-                        "gpu_gap_stddev_us": 0.32666355180338197
+                        "gpu_time_us_cpp": 1036.25438750276,
+                        "gpu_time_us_python": 1039.8078889054098,
+                        "gpu_noise_us_cpp": 1.296,
+                        "gpu_noise_us_python": 2.2049999999999996,
+                        "gpu_bwutil_cpp": 0.893265514550057,
+                        "gpu_bwutil_python": 0.8902137956401598,
+                        "gpu_gap_stddev_us": 0.7723760378071359
                     },
                     "A100_PCIE_40GB_250W_1005MHz": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 231.14826959320004,
-                        "gpu_time_us_python": 233.48646377866004,
-                        "gpu_noise_us_cpp": 1.3439999999999999,
-                        "gpu_noise_us_python": 1.4599999999999997,
-                        "gpu_bwutil_cpp": 0.8575784554643656,
-                        "gpu_bwutil_python": 0.8490078031080193,
-                        "gpu_gap_stddev_us": 0.6960804618940104
+                        "gpu_time_us_cpp": 1360.74239002616,
+                        "gpu_time_us_python": 1363.60521942733,
+                        "gpu_noise_us_cpp": 1.537,
+                        "gpu_noise_us_python": 2.715,
+                        "gpu_bwutil_cpp": 0.8918880977021013,
+                        "gpu_bwutil_python": 0.8900164650673231,
+                        "gpu_gap_stddev_us": 1.113772442092007
                     },
                     "H100_PCIe_350W_1005MHz": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 179.47960793133,
-                        "gpu_time_us_python": 181.78455556348,
-                        "gpu_noise_us_cpp": 1.043,
-                        "gpu_noise_us_python": 1.6150000000000002,
-                        "gpu_bwutil_cpp": 0.8423871400815302,
-                        "gpu_bwutil_python": 0.8317305537295905,
-                        "gpu_gap_stddev_us": 0.5971207067929983
+                        "gpu_time_us_cpp": 1036.04813272297,
+                        "gpu_time_us_python": 1039.06537626715,
+                        "gpu_noise_us_cpp": 1.278,
+                        "gpu_noise_us_python": 1.718,
+                        "gpu_bwutil_cpp": 0.8934431562547559,
+                        "gpu_bwutil_python": 0.8908496742491252,
+                        "gpu_gap_stddev_us": 0.6503089994511438
                     }
                 },
-                "posterize_double3_small_advanced[InOutDataType=double3][shape=128x224x224][layout=NHWC][inputKind=Tensor]": {
+                "posterize_uchar3_tensor_basic[InOutDataType=uchar3][shape=40x2048x3840][layout=NHWC][inputKind=Tensor]": {
                     "A100_PCIE_40GB_250W_1005MHz_CUDA12": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 231.85384481138004,
-                        "gpu_time_us_python": 234.99781941175996,
-                        "gpu_noise_us_cpp": 1.2420000000000002,
-                        "gpu_noise_us_python": 1.8240000000000003,
-                        "gpu_bwutil_cpp": 0.8549635635325291,
-                        "gpu_bwutil_python": 0.843532940015379,
-                        "gpu_gap_stddev_us": 0.5160284985214789
+                        "gpu_time_us_cpp": 1361.23268921733,
+                        "gpu_time_us_python": 1364.57239862364,
+                        "gpu_noise_us_cpp": 1.5390000000000001,
+                        "gpu_noise_us_python": 2.66,
+                        "gpu_bwutil_cpp": 0.891566927541203,
+                        "gpu_bwutil_python": 0.8893856825514478,
+                        "gpu_gap_stddev_us": 0.8640323228205068
                     },
                     "H100_PCIe_350W_1005MHz_CUDA12": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 179.77356482549,
-                        "gpu_time_us_python": 182.64825252412,
-                        "gpu_noise_us_cpp": 1.32,
-                        "gpu_noise_us_python": 2.1540000000000004,
-                        "gpu_bwutil_cpp": 0.8410029668732306,
-                        "gpu_bwutil_python": 0.8277735388135123,
-                        "gpu_gap_stddev_us": 0.4083573984344499
+                        "gpu_time_us_cpp": 1036.34362974439,
+                        "gpu_time_us_python": 1039.6042484351601,
+                        "gpu_noise_us_cpp": 1.2719999999999998,
+                        "gpu_noise_us_python": 1.7719999999999998,
+                        "gpu_bwutil_cpp": 0.8931886382185678,
+                        "gpu_bwutil_python": 0.8903885310770102,
+                        "gpu_gap_stddev_us": 0.83770031152301
                     },
                     "A100_PCIE_40GB_250W_1005MHz": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 231.29449266636001,
-                        "gpu_time_us_python": 233.66766542843,
-                        "gpu_noise_us_cpp": 1.463,
-                        "gpu_noise_us_python": 1.6630000000000003,
-                        "gpu_bwutil_cpp": 0.8570377457947795,
-                        "gpu_bwutil_python": 0.8483509287356885,
-                        "gpu_gap_stddev_us": 0.6871824616066045
+                        "gpu_time_us_cpp": 1360.89432071081,
+                        "gpu_time_us_python": 1363.4192769941599,
+                        "gpu_noise_us_cpp": 2.68,
+                        "gpu_noise_us_python": 2.322,
+                        "gpu_bwutil_cpp": 0.8917885029717576,
+                        "gpu_bwutil_python": 0.8901379282856388,
+                        "gpu_gap_stddev_us": 1.0661926885590605
                     },
                     "H100_PCIe_350W_1005MHz": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 179.30824030537002,
-                        "gpu_time_us_python": 181.95303847553,
-                        "gpu_noise_us_cpp": 1.784,
-                        "gpu_noise_us_python": 2.353,
-                        "gpu_bwutil_cpp": 0.8431913014224701,
-                        "gpu_bwutil_python": 0.8309673430303093,
-                        "gpu_gap_stddev_us": 0.7507410710241684
+                        "gpu_time_us_cpp": 1036.0987775089,
+                        "gpu_time_us_python": 1038.98049380474,
+                        "gpu_noise_us_cpp": 1.106,
+                        "gpu_noise_us_python": 1.8559999999999994,
+                        "gpu_bwutil_cpp": 0.8933996045039369,
+                        "gpu_bwutil_python": 0.8909225751254768,
+                        "gpu_gap_stddev_us": 0.703664164772927
+                    }
+                },
+                "posterize_uchar3_tensor_basic[InOutDataType=uchar3][shape=20x1080x1920][layout=NCHW][inputKind=Tensor]": {
+                    "Jetson_Orin_R36_2_MAXN_CUDA12": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1297.92122785287,
+                        "gpu_time_us_python": 1310.6514423929102,
+                        "gpu_noise_us_cpp": 7.780999999999999,
+                        "gpu_noise_us_python": 4.634,
+                        "gpu_bwutil_cpp": 2.304278370997986,
+                        "gpu_bwutil_python": 2.2818966266794143,
+                        "gpu_gap_stddev_us": 0.7460361495008387
+                    }
+                },
+                "posterize_uchar3_tensor_basic[InOutDataType=uchar3][shape=20x1080x1920][layout=NHWC][inputKind=Tensor]": {
+                    "Jetson_Orin_R36_2_MAXN_CUDA12": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1297.6289959821002,
+                        "gpu_time_us_python": 1310.3219330541,
+                        "gpu_noise_us_cpp": 5.989,
+                        "gpu_noise_us_python": 5.1659999999999995,
+                        "gpu_bwutil_cpp": 2.3048047774754346,
+                        "gpu_bwutil_python": 2.282472523276298,
+                        "gpu_gap_stddev_us": 3.1493458456660406
                     }
                 }
             }
         },
-        "posterize_uchar3_basic": {
+        "posterize_uchar3_varshape_planar_basic": {
             "tier": "basic",
             "dtypes": [
                 "uchar3"
             ],
             "string_axes": {
                 "shape": [
-                    "64x1080x1920"
+                    "32x2424x3840"
                 ],
                 "layout": [
-                    "NHWC",
                     "NCHW"
                 ],
                 "inputKind": [
-                    "Tensor",
                     "VarShape"
+                ]
+            },
+            "sku_shapes": {
+                "Jetson_Orin_R36_2_MAXN_CUDA12": [
+                    "16x1280x1920"
                 ]
             },
             "warmup_iterations": 200,
             "metadata": {
-                "description": "Posterize RGB8 interleaved + planar, Tensor + VarShape (~1-2ms)."
+                "description": "Larger-resolution planar RGB8 VarShape workload; initial 1-1.5 ms target, pending CI calibration."
             },
             "baselines": {
-                "posterize_uchar3_basic[InOutDataType=uchar3][shape=64x1080x1920][layout=NCHW][inputKind=Tensor]": {
-                    "A100_PCIE_40GB_250W_1005MHz": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 581.7505705044399,
-                        "gpu_time_us_python": 584.8919264030301,
-                        "gpu_noise_us_cpp": 1.493,
-                        "gpu_noise_us_python": 2.0840000000000005,
-                        "gpu_bwutil_cpp": 0.8801029865692463,
-                        "gpu_bwutil_python": 0.8753782079578025,
-                        "gpu_gap_stddev_us": 0.6419591286171791
-                    },
-                    "H100_PCIe_350W_1005MHz": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 443.97361616272,
-                        "gpu_time_us_python": 447.0079568037801,
-                        "gpu_noise_us_cpp": 0.908,
-                        "gpu_noise_us_python": 1.411,
-                        "gpu_bwutil_cpp": 0.8795761613268486,
-                        "gpu_bwutil_python": 0.8736067463290388,
-                        "gpu_gap_stddev_us": 0.390942336837104
-                    },
+                "posterize_uchar3_varshape_planar_basic[InOutDataType=uchar3][shape=32x2424x3840][layout=NCHW][inputKind=VarShape]": {
                     "A100_PCIE_40GB_250W_1005MHz_CUDA12": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 581.93200543129,
-                        "gpu_time_us_python": 585.63563884378,
-                        "gpu_noise_us_cpp": 1.385,
-                        "gpu_noise_us_python": 1.9470000000000003,
-                        "gpu_bwutil_cpp": 0.879828329807472,
-                        "gpu_bwutil_python": 0.8742656965607225,
-                        "gpu_gap_stddev_us": 0.7473997170506923
+                        "gpu_time_us_cpp": 1311.44696442865,
+                        "gpu_time_us_python": 1315.3595152413898,
+                        "gpu_noise_us_cpp": 2.8150000000000004,
+                        "gpu_noise_us_python": 2.811000000000001,
+                        "gpu_bwutil_cpp": 0.8762512398622568,
+                        "gpu_bwutil_python": 0.8736458151824898,
+                        "gpu_gap_stddev_us": 0.7513600636613834
                     },
                     "H100_PCIe_350W_1005MHz_CUDA12": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 444.01362215907,
-                        "gpu_time_us_python": 447.40113213589996,
-                        "gpu_noise_us_cpp": 1.296,
-                        "gpu_noise_us_python": 1.6300000000000001,
-                        "gpu_bwutil_cpp": 0.8794972108789001,
-                        "gpu_bwutil_python": 0.8728405583515748,
-                        "gpu_gap_stddev_us": 0.5511758475394088
+                        "gpu_time_us_cpp": 1048.9971073831498,
+                        "gpu_time_us_python": 1052.72060072074,
+                        "gpu_noise_us_cpp": 2.9510000000000005,
+                        "gpu_noise_us_python": 3.6620000000000004,
+                        "gpu_bwutil_cpp": 0.8355378584840996,
+                        "gpu_bwutil_python": 0.8325845900909663,
+                        "gpu_gap_stddev_us": 1.0524769865911692
                     },
-                    "Jetson_Orin_R36_2_MAXN_CUDA12": {
+                    "A100_PCIE_40GB_250W_1005MHz": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 4157.83339948598,
-                        "gpu_time_us_python": 4169.621176758721,
-                        "gpu_noise_us_cpp": 17.921,
-                        "gpu_noise_us_python": 14.794999999999998,
-                        "gpu_bwutil_cpp": 2.301813833798289,
-                        "gpu_bwutil_python": 2.2953130158458914,
-                        "gpu_gap_stddev_us": 6.384905007764911
+                        "gpu_time_us_cpp": 1310.7247987342398,
+                        "gpu_time_us_python": 1314.16539172716,
+                        "gpu_noise_us_cpp": 2.332,
+                        "gpu_noise_us_python": 2.6770000000000005,
+                        "gpu_bwutil_cpp": 0.876734443310152,
+                        "gpu_bwutil_python": 0.8744394902102883,
+                        "gpu_gap_stddev_us": 0.817153448724331
+                    },
+                    "H100_PCIe_350W_1005MHz": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1048.12748962362,
+                        "gpu_time_us_python": 1051.82164639737,
+                        "gpu_noise_us_cpp": 3.4519999999999995,
+                        "gpu_noise_us_python": 3.656,
+                        "gpu_bwutil_cpp": 0.8362313539095115,
+                        "gpu_bwutil_python": 0.8332962838194934,
+                        "gpu_gap_stddev_us": 1.2763111873383608
                     }
                 },
-                "posterize_uchar3_basic[InOutDataType=uchar3][shape=64x1080x1920][layout=NCHW][inputKind=VarShape]": {
-                    "A100_PCIE_40GB_250W_1005MHz": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 612.57440184765,
-                        "gpu_time_us_python": 618.1571650226899,
-                        "gpu_noise_us_cpp": 2.476,
-                        "gpu_noise_us_python": 2.755,
-                        "gpu_bwutil_cpp": 0.8358259238300862,
-                        "gpu_bwutil_python": 0.8282839269254267,
-                        "gpu_gap_stddev_us": 1.2349921942441242
-                    },
-                    "H100_PCIe_350W_1005MHz": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 507.6842451020901,
-                        "gpu_time_us_python": 512.7046154189,
-                        "gpu_noise_us_cpp": 2.9239999999999995,
-                        "gpu_noise_us_python": 3.437,
-                        "gpu_bwutil_cpp": 0.769211905410517,
-                        "gpu_bwutil_python": 0.7616890992269923,
-                        "gpu_gap_stddev_us": 0.9469852235580678
-                    },
-                    "A100_PCIE_40GB_250W_1005MHz_CUDA12": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 614.13079011351,
-                        "gpu_time_us_python": 620.4984505607301,
-                        "gpu_noise_us_cpp": 2.5040000000000004,
-                        "gpu_noise_us_python": 3.3590000000000004,
-                        "gpu_bwutil_cpp": 0.8337050168811375,
-                        "gpu_bwutil_python": 0.8251563411854678,
-                        "gpu_gap_stddev_us": 1.166215823561052
-                    },
-                    "H100_PCIe_350W_1005MHz_CUDA12": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 509.89754149745994,
-                        "gpu_time_us_python": 514.73834518871,
-                        "gpu_noise_us_cpp": 3.1379999999999995,
-                        "gpu_noise_us_python": 3.077,
-                        "gpu_bwutil_cpp": 0.7658827124675417,
-                        "gpu_bwutil_python": 0.7586856086405215,
-                        "gpu_gap_stddev_us": 0.6808396134771788
-                    },
+                "posterize_uchar3_varshape_planar_basic[InOutDataType=uchar3][shape=16x1280x1920][layout=NCHW][inputKind=VarShape]": {
                     "Jetson_Orin_R36_2_MAXN_CUDA12": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 4265.42984012063,
-                        "gpu_time_us_python": 4281.759708182,
-                        "gpu_noise_us_cpp": 13.505,
-                        "gpu_noise_us_python": 16.388,
-                        "gpu_bwutil_cpp": 2.2437386092373743,
-                        "gpu_bwutil_python": 2.235178867197034,
-                        "gpu_gap_stddev_us": 4.566195057310768
-                    }
-                },
-                "posterize_uchar3_basic[InOutDataType=uchar3][shape=64x1080x1920][layout=NHWC][inputKind=Tensor]": {
-                    "A100_PCIE_40GB_250W_1005MHz": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 581.61596883062,
-                        "gpu_time_us_python": 584.97181066883,
-                        "gpu_noise_us_cpp": 1.279,
-                        "gpu_noise_us_python": 2.179,
-                        "gpu_bwutil_cpp": 0.8803069103705612,
-                        "gpu_bwutil_python": 0.8752587558681233,
-                        "gpu_gap_stddev_us": 0.5839065558266273
-                    },
-                    "H100_PCIe_350W_1005MHz": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 444.20767994233995,
-                        "gpu_time_us_python": 447.3640279995,
-                        "gpu_noise_us_cpp": 0.9480000000000001,
-                        "gpu_noise_us_python": 1.919,
-                        "gpu_bwutil_cpp": 0.8791127430050777,
-                        "gpu_bwutil_python": 0.8729115013690494,
-                        "gpu_gap_stddev_us": 0.42313891779323953
-                    },
-                    "A100_PCIE_40GB_250W_1005MHz_CUDA12": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 581.8108823800101,
-                        "gpu_time_us_python": 585.46668112843,
-                        "gpu_noise_us_cpp": 1.3559999999999999,
-                        "gpu_noise_us_python": 2.059,
-                        "gpu_bwutil_cpp": 0.8800117698034405,
-                        "gpu_bwutil_python": 0.8745177852477479,
-                        "gpu_gap_stddev_us": 0.5403241503194666
-                    },
-                    "H100_PCIe_350W_1005MHz_CUDA12": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 444.1438080823,
-                        "gpu_time_us_python": 447.4766338864,
-                        "gpu_noise_us_cpp": 0.9870000000000001,
-                        "gpu_noise_us_python": 1.3339999999999999,
-                        "gpu_bwutil_cpp": 0.8792393282621302,
-                        "gpu_bwutil_python": 0.8726923402860652,
-                        "gpu_gap_stddev_us": 0.43052072017062426
-                    },
-                    "Jetson_Orin_R36_2_MAXN_CUDA12": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 4158.71618476718,
-                        "gpu_time_us_python": 4169.29126957071,
-                        "gpu_noise_us_cpp": 20.051,
-                        "gpu_noise_us_python": 13.51,
-                        "gpu_bwutil_cpp": 2.3013290030178446,
-                        "gpu_bwutil_python": 2.2954953980283284,
-                        "gpu_gap_stddev_us": 5.09476196708033
-                    }
-                },
-                "posterize_uchar3_basic[InOutDataType=uchar3][shape=64x1080x1920][layout=NHWC][inputKind=VarShape]": {
-                    "A100_PCIE_40GB_250W_1005MHz": {
-                        "n_runs": 7,
-                        "gpu_time_us_cpp": 1139.9008275698573,
-                        "gpu_time_us_python": 1146.7697110552713,
-                        "gpu_noise_us_cpp": 2.1,
-                        "gpu_noise_us_python": 3.241428571428572,
-                        "gpu_bwutil_cpp": 0.4491822600867899,
-                        "gpu_bwutil_python": 0.446492734229439,
-                        "gpu_gap_stddev_us": 1.3940136098010862
-                    },
-                    "H100_PCIe_350W_1005MHz": {
-                        "n_runs": 7,
-                        "gpu_time_us_cpp": 1099.2658746637428,
-                        "gpu_time_us_python": 1104.6125177648855,
-                        "gpu_noise_us_cpp": 3.1857142857142855,
-                        "gpu_noise_us_python": 3.0185714285714282,
-                        "gpu_bwutil_cpp": 0.35526164077403816,
-                        "gpu_bwutil_python": 0.3535470221699775,
-                        "gpu_gap_stddev_us": 1.5056431299803974
-                    },
-                    "A100_PCIE_40GB_250W_1005MHz_CUDA12": {
-                        "n_runs": 9,
-                        "gpu_time_us_cpp": 1144.7779995860221,
-                        "gpu_time_us_python": 1151.1000068661335,
-                        "gpu_noise_us_cpp": 2.6555555555555554,
-                        "gpu_noise_us_python": 2.3600000000000003,
-                        "gpu_bwutil_cpp": 0.4472646580513813,
-                        "gpu_bwutil_python": 0.4448076460381919,
-                        "gpu_gap_stddev_us": 0.8770541872853795
-                    },
-                    "H100_PCIe_350W_1005MHz_CUDA12": {
-                        "n_runs": 9,
-                        "gpu_time_us_cpp": 1100.7125787212333,
-                        "gpu_time_us_python": 1106.0947811586,
-                        "gpu_noise_us_cpp": 1.3077777777777777,
-                        "gpu_noise_us_python": 2.9411111111111112,
-                        "gpu_bwutil_cpp": 0.35479215816276377,
-                        "gpu_bwutil_python": 0.35306527927740716,
-                        "gpu_gap_stddev_us": 0.969270562992471
-                    },
-                    "Jetson_Orin_R36_2_MAXN_CUDA12": {
-                        "n_runs": 8,
-                        "gpu_time_us_cpp": 7995.674241334163,
-                        "gpu_time_us_python": 7945.567244663788,
-                        "gpu_noise_us_cpp": 14.672499999999998,
-                        "gpu_noise_us_python": 10.603750000000002,
-                        "gpu_bwutil_cpp": 1.1969655295601846,
-                        "gpu_bwutil_python": 1.20450465970376,
-                        "gpu_gap_stddev_us": 20.105879521019922
+                        "gpu_time_us_cpp": 1250.6662709392199,
+                        "gpu_time_us_python": 1264.16591442502,
+                        "gpu_noise_us_cpp": 6.162,
+                        "gpu_noise_us_python": 4.992,
+                        "gpu_bwutil_cpp": 2.267351498989865,
+                        "gpu_bwutil_python": 2.243134821268325,
+                        "gpu_gap_stddev_us": 2.801221027162526
                     }
                 }
             }
@@ -1147,7 +1266,7 @@
             ],
             "string_axes": {
                 "shape": [
-                    "64x1080x1920"
+                    "40x2048x3840"
                 ],
                 "layout": [
                     "NCHW"
@@ -1158,157 +1277,49 @@
             },
             "warmup_iterations": 200,
             "metadata": {
-                "description": "Posterize RGB8 native-planar Tensor comparison (advanced)."
+                "description": "Native-planar Tensor comparison at the RGB8 Tensor calibration size."
             },
             "baselines": {
-                "posterize_planar_uchar3_advanced[InOutDataType=uchar3][shape=64x1080x1920][layout=NCHW][inputKind=Tensor]": {
+                "posterize_planar_uchar3_advanced[InOutDataType=uchar3][shape=40x2048x3840][layout=NCHW][inputKind=Tensor]": {
                     "A100_PCIE_40GB_250W_1005MHz_CUDA12": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 581.8878974161199,
-                        "gpu_time_us_python": 585.37678725999,
-                        "gpu_noise_us_cpp": 1.48,
-                        "gpu_noise_us_python": 1.7550000000000001,
-                        "gpu_bwutil_cpp": 0.879894813778155,
-                        "gpu_bwutil_python": 0.8746517526401545,
-                        "gpu_gap_stddev_us": 0.5932438330741854
+                        "gpu_time_us_cpp": 1361.4886908427002,
+                        "gpu_time_us_python": 1364.7852521698,
+                        "gpu_noise_us_cpp": 1.7710000000000001,
+                        "gpu_noise_us_python": 3.0170000000000003,
+                        "gpu_bwutil_cpp": 0.8913992474713239,
+                        "gpu_bwutil_python": 0.8892469748886386,
+                        "gpu_gap_stddev_us": 0.9447461900340652
                     },
                     "H100_PCIe_350W_1005MHz_CUDA12": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 444.26978012854,
-                        "gpu_time_us_python": 447.62886663443,
-                        "gpu_noise_us_cpp": 1.4850000000000003,
-                        "gpu_noise_us_python": 1.9739999999999998,
-                        "gpu_bwutil_cpp": 0.8789902782893015,
-                        "gpu_bwutil_python": 0.8723963865655321,
-                        "gpu_gap_stddev_us": 0.5018880987069858
+                        "gpu_time_us_cpp": 1036.2953655482802,
+                        "gpu_time_us_python": 1039.68025208505,
+                        "gpu_noise_us_cpp": 1.247,
+                        "gpu_noise_us_python": 2.1879999999999997,
+                        "gpu_bwutil_cpp": 0.8932303047834607,
+                        "gpu_bwutil_python": 0.8903231922572828,
+                        "gpu_gap_stddev_us": 0.6526547774067093
                     },
                     "A100_PCIE_40GB_250W_1005MHz": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 581.65478226407,
-                        "gpu_time_us_python": 585.1532710343101,
-                        "gpu_noise_us_cpp": 1.4640000000000002,
-                        "gpu_noise_us_python": 2.067,
-                        "gpu_bwutil_cpp": 0.880248248262153,
-                        "gpu_bwutil_python": 0.8749877374694244,
-                        "gpu_gap_stddev_us": 0.6402588993684784
+                        "gpu_time_us_cpp": 1360.80472100036,
+                        "gpu_time_us_python": 1363.4454338446399,
+                        "gpu_noise_us_cpp": 1.4600000000000002,
+                        "gpu_noise_us_python": 2.1979999999999995,
+                        "gpu_bwutil_cpp": 0.8918472780583727,
+                        "gpu_bwutil_python": 0.8901209198171538,
+                        "gpu_gap_stddev_us": 0.9582143398235445
                     },
                     "H100_PCIe_350W_1005MHz": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 444.30672420932007,
-                        "gpu_time_us_python": 447.54760686079,
-                        "gpu_noise_us_cpp": 1.391,
-                        "gpu_noise_us_python": 1.9940000000000002,
-                        "gpu_bwutil_cpp": 0.8789167667766493,
-                        "gpu_bwutil_python": 0.8725562142767543,
-                        "gpu_gap_stddev_us": 0.7990814755207246
-                    }
-                }
-            }
-        },
-        "posterize_uint16_advanced": {
-            "tier": "advanced",
-            "dtypes": [
-                "uint16"
-            ],
-            "string_axes": {
-                "shape": [
-                    "96x1080x1920"
-                ],
-                "layout": [
-                    "NHWC"
-                ],
-                "inputKind": [
-                    "Tensor",
-                    "VarShape"
-                ]
-            },
-            "warmup_iterations": 200,
-            "metadata": {
-                "description": "Posterize U16 1-channel interleaved, Tensor + VarShape (~1-2ms; single-channel lives in advanced per RGB guideline R3; planar 1-channel is degenerate)."
-            },
-            "baselines": {
-                "posterize_uint16_advanced[InOutDataType=uint16][shape=96x1080x1920][layout=NHWC][inputKind=Tensor]": {
-                    "A100_PCIE_40GB_250W_1005MHz": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 581.66547291748,
-                        "gpu_time_us_python": 584.97001145804,
-                        "gpu_noise_us_cpp": 1.35,
-                        "gpu_noise_us_python": 1.816,
-                        "gpu_bwutil_cpp": 0.88023207264002,
-                        "gpu_bwutil_python": 0.8752609105712142,
-                        "gpu_gap_stddev_us": 0.6091008005327304
-                    },
-                    "H100_PCIe_350W_1005MHz": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 444.33991149510996,
-                        "gpu_time_us_python": 447.39725631459,
-                        "gpu_noise_us_cpp": 1.287,
-                        "gpu_noise_us_python": 1.6,
-                        "gpu_bwutil_cpp": 0.8788510770371504,
-                        "gpu_bwutil_python": 0.8728470990912232,
-                        "gpu_gap_stddev_us": 0.47226653310826233
-                    },
-                    "A100_PCIE_40GB_250W_1005MHz_CUDA12": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 581.93721576656,
-                        "gpu_time_us_python": 585.4094002107101,
-                        "gpu_noise_us_cpp": 1.5470000000000002,
-                        "gpu_noise_us_python": 1.9320000000000004,
-                        "gpu_bwutil_cpp": 0.8798203985603681,
-                        "gpu_bwutil_python": 0.8746037571552983,
-                        "gpu_gap_stddev_us": 0.620306029020999
-                    },
-                    "H100_PCIe_350W_1005MHz_CUDA12": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 444.21071478490995,
-                        "gpu_time_us_python": 447.69158489682,
-                        "gpu_noise_us_cpp": 1.135,
-                        "gpu_noise_us_python": 1.779,
-                        "gpu_bwutil_cpp": 0.879106966558011,
-                        "gpu_bwutil_python": 0.8722742353930967,
-                        "gpu_gap_stddev_us": 0.6580197630731547
-                    }
-                },
-                "posterize_uint16_advanced[InOutDataType=uint16][shape=96x1080x1920][layout=NHWC][inputKind=VarShape]": {
-                    "A100_PCIE_40GB_250W_1005MHz": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 609.9938272356101,
-                        "gpu_time_us_python": 616.08377946013,
-                        "gpu_noise_us_cpp": 2.8390000000000004,
-                        "gpu_noise_us_python": 2.44,
-                        "gpu_bwutil_cpp": 0.8393663671342791,
-                        "gpu_bwutil_python": 0.8310773906262694,
-                        "gpu_gap_stddev_us": 1.2742427521582673
-                    },
-                    "H100_PCIe_350W_1005MHz": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 472.81630836811,
-                        "gpu_time_us_python": 479.31468132165,
-                        "gpu_noise_us_cpp": 2.479,
-                        "gpu_noise_us_python": 2.853,
-                        "gpu_bwutil_cpp": 0.82593869614777,
-                        "gpu_bwutil_python": 0.8147684635660004,
-                        "gpu_gap_stddev_us": 1.4666913393168797
-                    },
-                    "A100_PCIE_40GB_250W_1005MHz_CUDA12": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 613.3888598330399,
-                        "gpu_time_us_python": 619.58037069738,
-                        "gpu_noise_us_cpp": 2.333,
-                        "gpu_noise_us_python": 2.906,
-                        "gpu_bwutil_cpp": 0.8347193731745935,
-                        "gpu_bwutil_python": 0.8263750082637081,
-                        "gpu_gap_stddev_us": 0.7972596144588375
-                    },
-                    "H100_PCIe_350W_1005MHz_CUDA12": {
-                        "n_runs": 8,
-                        "gpu_time_us_cpp": 473.67640502989997,
-                        "gpu_time_us_python": 479.71530253419996,
-                        "gpu_noise_us_cpp": 2.165,
-                        "gpu_noise_us_python": 2.3949999999999996,
-                        "gpu_bwutil_cpp": 0.8244611615017584,
-                        "gpu_bwutil_python": 0.8141019355724071,
-                        "gpu_gap_stddev_us": 0.9413346189587921
+                        "gpu_time_us_cpp": 1035.97172971595,
+                        "gpu_time_us_python": 1039.5842118721598,
+                        "gpu_noise_us_cpp": 1.293,
+                        "gpu_noise_us_python": 3.105,
+                        "gpu_bwutil_cpp": 0.8935091298373719,
+                        "gpu_bwutil_python": 0.8904060017887216,
+                        "gpu_gap_stddev_us": 1.1300264074581974
                     }
                 }
             }
@@ -1320,7 +1331,7 @@
             ],
             "string_axes": {
                 "shape": [
-                    "64x1080x1920"
+                    "40x2048x3840"
                 ],
                 "layout": [
                     "NCHW_FAKE"
@@ -1331,49 +1342,157 @@
             },
             "warmup_iterations": 200,
             "metadata": {
-                "description": "Posterize RGB8 fake-planar comparison (tensor-only, ~1-2ms)."
+                "description": "Exact-size RGB8 comparison including two reformats; expected to exceed the native 1-1.5 ms target."
             },
             "baselines": {
-                "posterize_fake_planar_uchar3_advanced[InOutDataType=uchar3][shape=64x1080x1920][layout=NCHW_FAKE][inputKind=Tensor]": {
-                    "A100_PCIE_40GB_250W_1005MHz": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 1970.2724172733099,
-                        "gpu_time_us_python": 1973.8841762692402,
-                        "gpu_noise_us_cpp": 2.182,
-                        "gpu_noise_us_python": 2.4450000000000003,
-                        "gpu_bwutil_cpp": 0.7795881769185569,
-                        "gpu_bwutil_python": 0.7781621204743541,
-                        "gpu_gap_stddev_us": 0.7103534361553908
-                    },
-                    "H100_PCIe_350W_1005MHz": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 1548.02959112469,
-                        "gpu_time_us_python": 1552.0657643841,
-                        "gpu_noise_us_cpp": 1.396,
-                        "gpu_noise_us_python": 2.241,
-                        "gpu_bwutil_cpp": 0.7567850945746522,
-                        "gpu_bwutil_python": 0.7548172980062646,
-                        "gpu_gap_stddev_us": 0.6034224266016893
-                    },
+                "posterize_fake_planar_uchar3_advanced[InOutDataType=uchar3][shape=40x2048x3840][layout=NCHW_FAKE][inputKind=Tensor]": {
                     "A100_PCIE_40GB_250W_1005MHz_CUDA12": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 1971.50808577678,
-                        "gpu_time_us_python": 1975.6822351395099,
-                        "gpu_noise_us_cpp": 2.06,
-                        "gpu_noise_us_python": 2.737,
-                        "gpu_bwutil_cpp": 0.7790994704374561,
-                        "gpu_bwutil_python": 0.7774537127448862,
-                        "gpu_gap_stddev_us": 0.6766372006225487
+                        "gpu_time_us_cpp": 4107.85314841344,
+                        "gpu_time_us_python": 4112.45782727096,
+                        "gpu_noise_us_cpp": 3.720999999999999,
+                        "gpu_noise_us_python": 4.253,
+                        "gpu_bwutil_cpp": 0.8863241451588053,
+                        "gpu_bwutil_python": 0.8853317240403316,
+                        "gpu_gap_stddev_us": 1.2609004764988305
                     },
                     "H100_PCIe_350W_1005MHz_CUDA12": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 1553.04108010038,
-                        "gpu_time_us_python": 1557.7965506114701,
-                        "gpu_noise_us_cpp": 2.287,
-                        "gpu_noise_us_python": 3.2300000000000004,
-                        "gpu_bwutil_cpp": 0.7543431099237875,
-                        "gpu_bwutil_python": 0.7520405332146602,
-                        "gpu_gap_stddev_us": 1.029136927425432
+                        "gpu_time_us_cpp": 3134.5927229523204,
+                        "gpu_time_us_python": 3139.1750004887303,
+                        "gpu_noise_us_cpp": 2.806,
+                        "gpu_noise_us_python": 2.859,
+                        "gpu_bwutil_cpp": 0.8859050198900184,
+                        "gpu_bwutil_python": 0.8846120098473881,
+                        "gpu_gap_stddev_us": 4.780751848025728
+                    },
+                    "A100_PCIE_40GB_250W_1005MHz": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 4106.92482463645,
+                        "gpu_time_us_python": 4111.5143971364505,
+                        "gpu_noise_us_cpp": 2.6510000000000002,
+                        "gpu_noise_us_python": 3.347,
+                        "gpu_bwutil_cpp": 0.8865244583974251,
+                        "gpu_bwutil_python": 0.8855348237961568,
+                        "gpu_gap_stddev_us": 1.2020515223858257
+                    },
+                    "H100_PCIe_350W_1005MHz": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 3136.3954401015794,
+                        "gpu_time_us_python": 3136.01091802114,
+                        "gpu_noise_us_cpp": 2.035,
+                        "gpu_noise_us_python": 3.342999999999999,
+                        "gpu_bwutil_cpp": 0.8853952571804108,
+                        "gpu_bwutil_python": 0.8855037372332483,
+                        "gpu_gap_stddev_us": 1.1430650179481383
+                    }
+                }
+            }
+        },
+        "posterize_uint16_advanced": {
+            "tier": "advanced",
+            "dtypes": [
+                "uint16"
+            ],
+            "string_axes": {
+                "shape": [
+                    "60x2048x3840"
+                ],
+                "layout": [
+                    "NHWC"
+                ],
+                "inputKind": [
+                    "Tensor",
+                    "VarShape"
+                ]
+            },
+            "warmup_iterations": 200,
+            "metadata": {
+                "description": "Larger-resolution U16 single-channel workload; initial 1-1.5 ms target, pending CI calibration."
+            },
+            "baselines": {
+                "posterize_uint16_advanced[InOutDataType=uint16][shape=60x2048x3840][layout=NHWC][inputKind=Tensor]": {
+                    "A100_PCIE_40GB_250W_1005MHz_CUDA12": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1361.32173356799,
+                        "gpu_time_us_python": 1364.5696164472697,
+                        "gpu_noise_us_cpp": 1.5390000000000001,
+                        "gpu_noise_us_python": 2.004,
+                        "gpu_bwutil_cpp": 0.8915086501590401,
+                        "gpu_bwutil_python": 0.8893870825167202,
+                        "gpu_gap_stddev_us": 0.6679696972691603
+                    },
+                    "H100_PCIe_350W_1005MHz_CUDA12": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1036.40378225929,
+                        "gpu_time_us_python": 1039.6623406667,
+                        "gpu_noise_us_cpp": 1.9080000000000001,
+                        "gpu_noise_us_python": 2.2319999999999998,
+                        "gpu_bwutil_cpp": 0.8931369439287355,
+                        "gpu_bwutil_python": 0.890338533490536,
+                        "gpu_gap_stddev_us": 0.6674872564957869
+                    },
+                    "A100_PCIE_40GB_250W_1005MHz": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1360.6878504156798,
+                        "gpu_time_us_python": 1363.21648541548,
+                        "gpu_noise_us_cpp": 1.4380000000000002,
+                        "gpu_noise_us_python": 2.102,
+                        "gpu_bwutil_cpp": 0.891923904925641,
+                        "gpu_bwutil_python": 0.8902708482867835,
+                        "gpu_gap_stddev_us": 1.3479665742089233
+                    },
+                    "H100_PCIe_350W_1005MHz": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1036.08486593256,
+                        "gpu_time_us_python": 1039.3151585564801,
+                        "gpu_noise_us_cpp": 1.5799999999999998,
+                        "gpu_noise_us_python": 2.172,
+                        "gpu_bwutil_cpp": 0.893411423956983,
+                        "gpu_bwutil_python": 0.8906361231398799,
+                        "gpu_gap_stddev_us": 0.9878315339093614
+                    }
+                },
+                "posterize_uint16_advanced[InOutDataType=uint16][shape=60x2048x3840][layout=NHWC][inputKind=VarShape]": {
+                    "A100_PCIE_40GB_250W_1005MHz_CUDA12": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1397.2914637684898,
+                        "gpu_time_us_python": 1401.43433624936,
+                        "gpu_noise_us_cpp": 2.6409999999999996,
+                        "gpu_noise_us_python": 3.5940000000000003,
+                        "gpu_bwutil_cpp": 0.8685608203653834,
+                        "gpu_bwutil_python": 0.8659940663959975,
+                        "gpu_gap_stddev_us": 1.6754716926656328
+                    },
+                    "H100_PCIe_350W_1005MHz_CUDA12": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1058.74422535243,
+                        "gpu_time_us_python": 1061.8150456156502,
+                        "gpu_noise_us_cpp": 2.4850000000000003,
+                        "gpu_noise_us_python": 3.0,
+                        "gpu_bwutil_cpp": 0.8742932460087982,
+                        "gpu_bwutil_python": 0.8717661326210482,
+                        "gpu_gap_stddev_us": 1.1073938871129245
+                    },
+                    "A100_PCIE_40GB_250W_1005MHz": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1395.86614097256,
+                        "gpu_time_us_python": 1399.2473859360302,
+                        "gpu_noise_us_cpp": 2.5500000000000003,
+                        "gpu_noise_us_python": 3.408,
+                        "gpu_bwutil_cpp": 0.8694476286510042,
+                        "gpu_bwutil_python": 0.8673478573419281,
+                        "gpu_gap_stddev_us": 0.8816412443369654
+                    },
+                    "H100_PCIe_350W_1005MHz": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1058.71773240391,
+                        "gpu_time_us_python": 1061.8100825493202,
+                        "gpu_noise_us_cpp": 2.783,
+                        "gpu_noise_us_python": 4.385,
+                        "gpu_bwutil_cpp": 0.8743158314826885,
+                        "gpu_bwutil_python": 0.8717705753977489,
+                        "gpu_gap_stddev_us": 1.290126800347475
                     }
                 }
             }
@@ -1385,7 +1504,7 @@
             ],
             "string_axes": {
                 "shape": [
-                    "52x1080x1920"
+                    "28x2240x3840"
                 ],
                 "layout": [
                     "NHWC",
@@ -1397,91 +1516,91 @@
             },
             "warmup_iterations": 200,
             "metadata": {
-                "description": "Posterize RGBA8 interleaved + planar, Tensor (uchar4 planar var-shape unsupported)."
+                "description": "Larger-resolution RGBA8 Tensor workload; initial 1-1.5 ms target, pending CI calibration."
             },
             "baselines": {
-                "posterize_uchar4_advanced[InOutDataType=uchar4][shape=52x1080x1920][layout=NCHW][inputKind=Tensor]": {
-                    "A100_PCIE_40GB_250W_1005MHz": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 629.22987492633,
-                        "gpu_time_us_python": 632.46823424851,
-                        "gpu_noise_us_cpp": 1.371,
-                        "gpu_noise_us_python": 1.734,
-                        "gpu_bwutil_cpp": 0.8815018499079439,
-                        "gpu_bwutil_python": 0.8769899238479842,
-                        "gpu_gap_stddev_us": 0.6136839179216386
-                    },
-                    "H100_PCIe_350W_1005MHz": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 480.03277000508996,
-                        "gpu_time_us_python": 482.92177554897,
-                        "gpu_noise_us_cpp": 0.9810000000000001,
-                        "gpu_noise_us_python": 1.4649999999999999,
-                        "gpu_bwutil_cpp": 0.8812964229868868,
-                        "gpu_bwutil_python": 0.8760259676014517,
-                        "gpu_gap_stddev_us": 0.591825428740571
-                    },
+                "posterize_uchar4_advanced[InOutDataType=uchar4][shape=28x2240x3840][layout=NCHW][inputKind=Tensor]": {
                     "A100_PCIE_40GB_250W_1005MHz_CUDA12": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 629.3479069109601,
-                        "gpu_time_us_python": 632.99255387802,
-                        "gpu_noise_us_cpp": 1.323,
-                        "gpu_noise_us_python": 1.8040000000000003,
-                        "gpu_bwutil_cpp": 0.8813359174682887,
-                        "gpu_bwutil_python": 0.8762621065396408,
-                        "gpu_gap_stddev_us": 0.47594869536547985
+                        "gpu_time_us_cpp": 1389.61396095533,
+                        "gpu_time_us_python": 1392.8465014695798,
+                        "gpu_noise_us_cpp": 2.458,
+                        "gpu_noise_us_python": 2.474,
+                        "gpu_bwutil_cpp": 0.8915526958699566,
+                        "gpu_bwutil_python": 0.8894842001495611,
+                        "gpu_gap_stddev_us": 0.8495211632289676
                     },
                     "H100_PCIe_350W_1005MHz_CUDA12": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 479.97309273763005,
-                        "gpu_time_us_python": 483.21281575026006,
-                        "gpu_noise_us_cpp": 1.1119999999999999,
-                        "gpu_noise_us_python": 1.543,
-                        "gpu_bwutil_cpp": 0.8814058512428836,
-                        "gpu_bwutil_python": 0.8754990631402302,
-                        "gpu_gap_stddev_us": 0.6359131166434226
+                        "gpu_time_us_cpp": 1057.75752791871,
+                        "gpu_time_us_python": 1061.6596874543502,
+                        "gpu_noise_us_cpp": 1.16,
+                        "gpu_noise_us_python": 2.0999999999999996,
+                        "gpu_bwutil_cpp": 0.8933376528253986,
+                        "gpu_bwutil_python": 0.8900541942537906,
+                        "gpu_gap_stddev_us": 0.806877788526818
+                    },
+                    "A100_PCIE_40GB_250W_1005MHz": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1388.9670177973599,
+                        "gpu_time_us_python": 1391.2831837600597,
+                        "gpu_noise_us_cpp": 1.4069999999999998,
+                        "gpu_noise_us_python": 1.8940000000000001,
+                        "gpu_bwutil_cpp": 0.891967894479564,
+                        "gpu_bwutil_python": 0.8904836651063276,
+                        "gpu_gap_stddev_us": 0.8136851079082812
+                    },
+                    "H100_PCIe_350W_1005MHz": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1057.43732568075,
+                        "gpu_time_us_python": 1060.52836056132,
+                        "gpu_noise_us_cpp": 1.588,
+                        "gpu_noise_us_python": 1.751,
+                        "gpu_bwutil_cpp": 0.8936079897867542,
+                        "gpu_bwutil_python": 0.8910035239780034,
+                        "gpu_gap_stddev_us": 0.5311208225278163
                     }
                 },
-                "posterize_uchar4_advanced[InOutDataType=uchar4][shape=52x1080x1920][layout=NHWC][inputKind=Tensor]": {
-                    "A100_PCIE_40GB_250W_1005MHz": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 629.1852552446001,
-                        "gpu_time_us_python": 632.6366375780001,
-                        "gpu_noise_us_cpp": 1.3530000000000002,
-                        "gpu_noise_us_python": 2.357,
-                        "gpu_bwutil_cpp": 0.8815640460656757,
-                        "gpu_bwutil_python": 0.8767567110815561,
-                        "gpu_gap_stddev_us": 0.6542199048871941
-                    },
-                    "H100_PCIe_350W_1005MHz": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 480.24567281167003,
-                        "gpu_time_us_python": 483.24019850327005,
-                        "gpu_noise_us_cpp": 1.7189999999999999,
-                        "gpu_noise_us_python": 1.583,
-                        "gpu_bwutil_cpp": 0.8809059743699261,
-                        "gpu_bwutil_python": 0.875448026314363,
-                        "gpu_gap_stddev_us": 0.5161977392161976
-                    },
+                "posterize_uchar4_advanced[InOutDataType=uchar4][shape=28x2240x3840][layout=NHWC][inputKind=Tensor]": {
                     "A100_PCIE_40GB_250W_1005MHz_CUDA12": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 629.3469070150801,
-                        "gpu_time_us_python": 633.10296280676,
-                        "gpu_noise_us_cpp": 1.42,
-                        "gpu_noise_us_python": 1.991,
-                        "gpu_bwutil_cpp": 0.8813373667609479,
-                        "gpu_bwutil_python": 0.8761095314198377,
-                        "gpu_gap_stddev_us": 0.46139564513384146
+                        "gpu_time_us_cpp": 1389.6652308254202,
+                        "gpu_time_us_python": 1392.78562982871,
+                        "gpu_noise_us_cpp": 1.61,
+                        "gpu_noise_us_python": 2.3660000000000005,
+                        "gpu_bwutil_cpp": 0.8915198841519567,
+                        "gpu_bwutil_python": 0.8895230553922842,
+                        "gpu_gap_stddev_us": 0.9122946936139794
                     },
                     "H100_PCIe_350W_1005MHz_CUDA12": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 480.06454239592006,
-                        "gpu_time_us_python": 483.29426839477003,
-                        "gpu_noise_us_cpp": 1.0190000000000001,
-                        "gpu_noise_us_python": 1.395,
-                        "gpu_bwutil_cpp": 0.8812380941236292,
-                        "gpu_bwutil_python": 0.8753509606830725,
-                        "gpu_gap_stddev_us": 0.5434460521549258
+                        "gpu_time_us_cpp": 1057.6351042034798,
+                        "gpu_time_us_python": 1061.1277177650998,
+                        "gpu_noise_us_cpp": 1.209,
+                        "gpu_noise_us_python": 2.066,
+                        "gpu_bwutil_cpp": 0.8934410668722761,
+                        "gpu_bwutil_python": 0.8905011298898436,
+                        "gpu_gap_stddev_us": 0.7492351231351053
+                    },
+                    "A100_PCIE_40GB_250W_1005MHz": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1388.9328722912298,
+                        "gpu_time_us_python": 1391.16940498347,
+                        "gpu_noise_us_cpp": 1.4609999999999999,
+                        "gpu_noise_us_python": 1.9309999999999998,
+                        "gpu_bwutil_cpp": 0.8919897888370734,
+                        "gpu_bwutil_python": 0.8905564573476743,
+                        "gpu_gap_stddev_us": 0.8277949380918694
+                    },
+                    "H100_PCIe_350W_1005MHz": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1057.3454851339097,
+                        "gpu_time_us_python": 1060.31450081798,
+                        "gpu_noise_us_cpp": 1.114,
+                        "gpu_noise_us_python": 2.4030000000000005,
+                        "gpu_bwutil_cpp": 0.8936855681315563,
+                        "gpu_bwutil_python": 0.8911837327742749,
+                        "gpu_gap_stddev_us": 0.5540448779301959
                     }
                 }
             }
@@ -1493,7 +1612,7 @@
             ],
             "string_axes": {
                 "shape": [
-                    "52x1080x1920"
+                    "28x2240x3840"
                 ],
                 "layout": [
                     "NCHW_FAKE"
@@ -1504,49 +1623,213 @@
             },
             "warmup_iterations": 200,
             "metadata": {
-                "description": "Posterize RGBA8 fake-planar comparison (tensor-only, ~1-2ms)."
+                "description": "Exact-size RGBA8 comparison including two reformats; expected to exceed the native 1-1.5 ms target."
             },
             "baselines": {
-                "posterize_fake_planar_uchar4_advanced[InOutDataType=uchar4][shape=52x1080x1920][layout=NCHW_FAKE][inputKind=Tensor]": {
-                    "A100_PCIE_40GB_250W_1005MHz": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 3245.9683842075797,
-                        "gpu_time_us_python": 3251.71065632989,
-                        "gpu_noise_us_cpp": 2.9210000000000003,
-                        "gpu_noise_us_python": 3.3899999999999997,
-                        "gpu_bwutil_cpp": 0.5126393220405479,
-                        "gpu_bwutil_python": 0.5117342261644852,
-                        "gpu_gap_stddev_us": 1.3519397746972195
-                    },
-                    "H100_PCIe_350W_1005MHz": {
-                        "n_runs": 10,
-                        "gpu_time_us_cpp": 2555.10361024307,
-                        "gpu_time_us_python": 2560.09312478859,
-                        "gpu_noise_us_cpp": 1.7009999999999998,
-                        "gpu_noise_us_python": 3.373,
-                        "gpu_bwutil_cpp": 0.4967130882910024,
-                        "gpu_bwutil_python": 0.4957449832625008,
-                        "gpu_gap_stddev_us": 0.9353258375229975
-                    },
+                "posterize_fake_planar_uchar4_advanced[InOutDataType=uchar4][shape=28x2240x3840][layout=NCHW_FAKE][inputKind=Tensor]": {
                     "A100_PCIE_40GB_250W_1005MHz_CUDA12": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 3251.6886787615604,
-                        "gpu_time_us_python": 3257.3745075996103,
-                        "gpu_noise_us_cpp": 1.9029999999999998,
-                        "gpu_noise_us_python": 2.6430000000000002,
-                        "gpu_bwutil_cpp": 0.5117367710387397,
-                        "gpu_bwutil_python": 0.510844040123355,
-                        "gpu_gap_stddev_us": 1.0746840603731183
+                        "gpu_time_us_cpp": 7426.788920514659,
+                        "gpu_time_us_python": 7427.6984144659,
+                        "gpu_noise_us_cpp": 3.0170000000000003,
+                        "gpu_noise_us_python": 5.398000000000001,
+                        "gpu_bwutil_cpp": 0.5004528157212198,
+                        "gpu_bwutil_python": 0.5003905794112999,
+                        "gpu_gap_stddev_us": 14.342706207616578
                     },
                     "H100_PCIe_350W_1005MHz_CUDA12": {
                         "n_runs": 10,
-                        "gpu_time_us_cpp": 2568.30563009998,
-                        "gpu_time_us_python": 2572.9585954120694,
-                        "gpu_noise_us_cpp": 1.435,
-                        "gpu_noise_us_python": 2.009,
-                        "gpu_bwutil_cpp": 0.49415977592469396,
-                        "gpu_bwutil_python": 0.49326614147824677,
-                        "gpu_gap_stddev_us": 1.174753802134478
+                        "gpu_time_us_cpp": 5679.34247683992,
+                        "gpu_time_us_python": 5685.156916849492,
+                        "gpu_noise_us_cpp": 1.589,
+                        "gpu_noise_us_python": 4.401,
+                        "gpu_bwutil_cpp": 0.49914408138272937,
+                        "gpu_bwutil_python": 0.49863346682131376,
+                        "gpu_gap_stddev_us": 1.6909811247701827
+                    },
+                    "A100_PCIE_40GB_250W_1005MHz": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 7435.11642848741,
+                        "gpu_time_us_python": 7438.30585058993,
+                        "gpu_noise_us_cpp": 4.471000000000001,
+                        "gpu_noise_us_python": 4.523000000000001,
+                        "gpu_bwutil_cpp": 0.49989330238466334,
+                        "gpu_bwutil_python": 0.4996789837118161,
+                        "gpu_gap_stddev_us": 3.8872271985216846
+                    },
+                    "H100_PCIe_350W_1005MHz": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 5652.79111226393,
+                        "gpu_time_us_python": 5657.16245439313,
+                        "gpu_noise_us_cpp": 1.2979999999999996,
+                        "gpu_noise_us_python": 2.867,
+                        "gpu_bwutil_cpp": 0.5014885321252482,
+                        "gpu_bwutil_python": 0.5011009989292644,
+                        "gpu_gap_stddev_us": 1.6145245052486397
+                    }
+                }
+            }
+        },
+        "posterize_uchar3_varshape_batch152_basic": {
+            "tier": "basic",
+            "dtypes": [
+                "uchar3"
+            ],
+            "string_axes": {
+                "shape": [
+                    "152x1080x1920"
+                ],
+                "layout": [
+                    "NHWC"
+                ],
+                "inputKind": [
+                    "VarShape"
+                ]
+            },
+            "sku_shapes": {
+                "Jetson_Orin_R36_2_MAXN_CUDA12": [
+                    "20x1080x1920"
+                ]
+            },
+            "warmup_iterations": 200,
+            "metadata": {
+                "description": "Larger-batch packed RGB8 NHWC VarShape calibration workload; target native candidate invocation means 1\u20131.5 ms on both reference GPUs. Genuine same-shape shipping-before and candidate CI measurements required; no inferred timing values."
+            },
+            "baselines": {
+                "posterize_uchar3_varshape_batch152_basic[InOutDataType=uchar3][shape=152x1080x1920][layout=NHWC][inputKind=VarShape]": {
+                    "A100_PCIE_40GB_250W_1005MHz_CUDA12": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1404.97135893894,
+                        "gpu_time_us_python": 1410.52480986143,
+                        "gpu_noise_us_cpp": 5.020000000000001,
+                        "gpu_noise_us_python": 5.478,
+                        "gpu_bwutil_cpp": 0.8655062093890529,
+                        "gpu_bwutil_python": 0.862100740845546,
+                        "gpu_gap_stddev_us": 2.5089663522663694
+                    },
+                    "H100_PCIe_350W_1005MHz_CUDA12": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1080.1118341349297,
+                        "gpu_time_us_python": 1084.75877038674,
+                        "gpu_noise_us_cpp": 4.14,
+                        "gpu_noise_us_python": 4.833,
+                        "gpu_bwutil_cpp": 0.8586807185118494,
+                        "gpu_bwutil_python": 0.8550025724641548,
+                        "gpu_gap_stddev_us": 1.1551005208193916
+                    },
+                    "A100_PCIE_40GB_250W_1005MHz": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1402.1795166963102,
+                        "gpu_time_us_python": 1406.23795162732,
+                        "gpu_noise_us_cpp": 4.089,
+                        "gpu_noise_us_python": 4.021000000000001,
+                        "gpu_bwutil_cpp": 0.8672310299572452,
+                        "gpu_bwutil_python": 0.8647308269172269,
+                        "gpu_gap_stddev_us": 1.2002326492740498
+                    },
+                    "H100_PCIe_350W_1005MHz": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1080.8960621576,
+                        "gpu_time_us_python": 1083.5663280644399,
+                        "gpu_noise_us_cpp": 5.2559999999999985,
+                        "gpu_noise_us_python": 4.6899999999999995,
+                        "gpu_bwutil_cpp": 0.8580636433454517,
+                        "gpu_bwutil_python": 0.8559473126256292,
+                        "gpu_gap_stddev_us": 1.7249731892494806
+                    }
+                },
+                "posterize_uchar3_varshape_batch152_basic[InOutDataType=uchar3][shape=20x1080x1920][layout=NHWC][inputKind=VarShape]": {
+                    "Jetson_Orin_R36_2_MAXN_CUDA12": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1308.05487082695,
+                        "gpu_time_us_python": 1323.6722183688498,
+                        "gpu_noise_us_cpp": 4.513,
+                        "gpu_noise_us_python": 6.923,
+                        "gpu_bwutil_cpp": 2.2864271148466684,
+                        "gpu_bwutil_python": 2.259449405448971,
+                        "gpu_gap_stddev_us": 1.3177740983296267
+                    }
+                }
+            }
+        },
+        "posterize_uchar3_varshape_large_batch32_basic": {
+            "tier": "basic",
+            "dtypes": [
+                "uchar3"
+            ],
+            "string_axes": {
+                "shape": [
+                    "32x2560x3840"
+                ],
+                "layout": [
+                    "NHWC"
+                ],
+                "inputKind": [
+                    "VarShape"
+                ]
+            },
+            "sku_shapes": {
+                "Jetson_Orin_R36_2_MAXN_CUDA12": [
+                    "4x2560x3840"
+                ]
+            },
+            "warmup_iterations": 200,
+            "metadata": {
+                "description": "Larger-resolution RGB8 NHWC VarShape calibration workload with a round batch count; target native candidate invocation means1\u20131.5ms on A100/H100. The pixel count is99.805% of the unmeasuredN38UHD hypothesis; genuine same-shape CI before/candidate measurements remain required."
+            },
+            "baselines": {
+                "posterize_uchar3_varshape_large_batch32_basic[InOutDataType=uchar3][shape=32x2560x3840][layout=NHWC][inputKind=VarShape]": {
+                    "A100_PCIE_40GB_250W_1005MHz_CUDA12": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1367.04068068373,
+                        "gpu_time_us_python": 1371.54110175007,
+                        "gpu_noise_us_cpp": 2.253,
+                        "gpu_noise_us_python": 3.268,
+                        "gpu_bwutil_cpp": 0.8877796957631772,
+                        "gpu_bwutil_python": 0.884866547992271,
+                        "gpu_gap_stddev_us": 0.43191400060011736
+                    },
+                    "H100_PCIe_350W_1005MHz_CUDA12": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1049.47295441643,
+                        "gpu_time_us_python": 1053.9199131488301,
+                        "gpu_noise_us_cpp": 1.8159999999999996,
+                        "gpu_noise_us_python": 3.3329999999999997,
+                        "gpu_bwutil_cpp": 0.882015150076471,
+                        "gpu_bwutil_python": 0.878295744427372,
+                        "gpu_gap_stddev_us": 1.1631977160955786
+                    },
+                    "A100_PCIE_40GB_250W_1005MHz": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1365.93263511608,
+                        "gpu_time_us_python": 1369.5641954739299,
+                        "gpu_noise_us_cpp": 1.4769999999999999,
+                        "gpu_noise_us_python": 2.5539999999999994,
+                        "gpu_bwutil_cpp": 0.8884999673459291,
+                        "gpu_bwutil_python": 0.8861451385542255,
+                        "gpu_gap_stddev_us": 0.8591218463048518
+                    },
+                    "H100_PCIe_350W_1005MHz": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1049.41542548193,
+                        "gpu_time_us_python": 1053.1964421766402,
+                        "gpu_noise_us_cpp": 2.45,
+                        "gpu_noise_us_python": 2.9080000000000004,
+                        "gpu_bwutil_cpp": 0.8820631648054285,
+                        "gpu_bwutil_python": 0.8788978688492047,
+                        "gpu_gap_stddev_us": 0.9441070433528121
+                    }
+                },
+                "posterize_uchar3_varshape_large_batch32_basic[InOutDataType=uchar3][shape=4x2560x3840][layout=NHWC][inputKind=VarShape]": {
+                    "Jetson_Orin_R36_2_MAXN_CUDA12": {
+                        "n_runs": 10,
+                        "gpu_time_us_cpp": 1235.4366115160797,
+                        "gpu_time_us_python": 1249.3908755488299,
+                        "gpu_noise_us_cpp": 3.407,
+                        "gpu_noise_us_python": 7.891999999999998,
+                        "gpu_bwutil_cpp": 2.2952968601960597,
+                        "gpu_bwutil_python": 2.269661689411244,
+                        "gpu_gap_stddev_us": 1.524429553971974
                     }
                 }
             }

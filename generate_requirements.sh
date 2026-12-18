@@ -98,6 +98,13 @@ for tpl_rel in "${TEMPLATES[@]}"; do
         continue
     fi
 
+    # TV requirements are ignored runtime outputs, absent in clean checkouts.
+    if (( check_mode )) && [[ ! -f "$out" && "$tpl_rel" == bench/tv/requirements.bench.tv.*.template ]]; then
+        printf '  skip %s (runtime output not present)\n' "${out#"$REPO_ROOT/"}"
+        skipped=$((skipped + 1))
+        continue
+    fi
+
     if (( check_mode )); then
         tmp=$(mktemp)
         _render "$tpl" > "$tmp"

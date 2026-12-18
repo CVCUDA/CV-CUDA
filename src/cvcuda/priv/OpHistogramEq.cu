@@ -22,6 +22,7 @@
 #include "TensorAccessValidation.hpp"
 
 #include "ElementStreamCommon.cuh"
+#include "LookupTableCommon.cuh"
 
 #include <cuda_fp16.h>
 #include <cvcuda/cuda_tools/ImageBatchVarShapeWrap.hpp>
@@ -63,46 +64,6 @@ constexpr int kPixelsPerThread = 8;
 // Coarsen lookup to amortize each block's shared CDF load and synchronization.
 constexpr int kLookupPixelsPerThreadX = 8;
 
-// A 256-bin histogram has no reading of a continuous value other than binning it, so a
-// floating-point image is quantized to 8 bits, equalized, and scaled back. The factors are the
-// reference's: torchvision reaches equalize through to_dtype(uint8, scale=True), which multiplies
-// by `255 + 1 - 1e-3` and truncates, and returns through to_dtype(float, scale=True), which
-// divides by 255. An 8-bit image is already its own bin.
-//
-// half bins through float: `255.999` is not representable in half -- it rounds to 256 -- so
-// binning in half would map 1.0 outside the table. float and double bin in their own precision,
-// which is what makes them bit-exact against the reference.
-template<typename T>
-inline __device__ uchar ToBin(T v)
-{
-    if constexpr (std::is_same_v<std::remove_cv_t<T>, uchar>)
-    {
-        return v;
-    }
-    else
-    {
-        using AT            = std::conditional_t<std::is_same_v<std::remove_cv_t<T>, double>, double, float>;
-        constexpr AT kScale = AT{255} + AT{1} - AT{1e-3};
-
-        AT scaled = static_cast<AT>(v) * kScale;
-        scaled    = scaled < AT{0} ? AT{0} : (scaled > AT{255} ? AT{255} : scaled);
-        return static_cast<uchar>(scaled);
-    }
-}
-
-template<typename T>
-inline __device__ T FromBin(uchar v)
-{
-    if constexpr (std::is_same_v<std::remove_cv_t<T>, uchar>)
-    {
-        return v;
-    }
-    else
-    {
-        return cuda::SaturateCast<T>(static_cast<float>(v) * (1.0f / 255.0f));
-    }
-}
-
 // Double-buffered inclusive prefix sum over kHistogramBins elements. buf must be
 // kHistogramBins * 2 elements of shared memory, with the initial histogram in buf[0..255].
 // Returns the output half index (0 or 1): buf[pout * kHistogramBins + tid] is each thread's
@@ -123,72 +84,6 @@ __device__ inline int InclusiveScan256(int *buf, int tid)
     }
     return pout;
 }
-
-// The Tensor and var-shape paths differ only in how a (sample, row, column, channel) coordinate
-// becomes an address and where the per-sample extent comes from; the three kernels below are
-// written once against this accessor pair. Each keeps the exact coordinate convention its wrapper
-// expects -- the four spellings are not interchangeable.
-template<typename T, bool IsPlanar, class Wrapper>
-struct TensorImageAccessor
-{
-    using value_type = T;
-
-    Wrapper wrap;
-    int     imgWidth;
-    int     imgHeight;
-
-    inline __device__ int width(int) const
-    {
-        return imgWidth;
-    }
-
-    inline __device__ int height(int) const
-    {
-        return imgHeight;
-    }
-
-    inline __device__ T &at(int batch, int y, int x, int ch) const
-    {
-        if constexpr (IsPlanar)
-        {
-            return wrap[int4{x, y, ch, batch}];
-        }
-        else
-        {
-            return wrap[int4{ch, x, y, batch}];
-        }
-    }
-};
-
-template<typename T, bool IsPlanar, class Wrapper>
-struct VarShapeImageAccessor
-{
-    using value_type = T;
-
-    Wrapper wrap;
-
-    inline __device__ int width(int batch) const
-    {
-        return wrap.width(batch);
-    }
-
-    inline __device__ int height(int batch) const
-    {
-        return wrap.height(batch);
-    }
-
-    inline __device__ T &at(int batch, int y, int x, int ch) const
-    {
-        if constexpr (IsPlanar)
-        {
-            return wrap[int4{x, y, ch, batch}];
-        }
-        else
-        {
-            return wrap[int4{batch, y, x, ch}];
-        }
-    }
-};
 
 template<int PixelsPerThreadX, typename T, class SrcAccessor, class HistWrapper>
 __global__ void HistogramEqHistKernel(const SrcAccessor src, HistWrapper histogram, int channels)
@@ -348,40 +243,6 @@ __global__ void HistogramEqPillowLutKernel(CdfWrapper histogram, const DstAccess
     }
 
     histogram[coordHisto] = lut;
-}
-
-template<int PixelsPerThreadX, typename T, class SrcAccessor, class DstAccessor, class CdfWrapper>
-__global__ void HistogramEqLookupKernel(const SrcAccessor src, DstAccessor dst, CdfWrapper cdf, int channels)
-{
-    const int             src_x0    = blockIdx.x * blockDim.x * PixelsPerThreadX + threadIdx.x;
-    const int             src_y     = blockIdx.y * blockDim.y + threadIdx.y;
-    const int             batch_idx = blockIdx.z;
-    const int             local_id  = threadIdx.y * blockDim.x + threadIdx.x;
-    extern __shared__ int temp[];
-
-    //copy the cdf to the block shared memory
-    if (local_id < kHistogramBins * channels)
-    {
-        int2 coordHisto{local_id, batch_idx};
-        temp[local_id] = cdf[coordHisto];
-    }
-    __syncthreads();
-
-#pragma unroll
-    for (int i = 0; i < PixelsPerThreadX; ++i)
-    {
-        const int src_x = src_x0 + i * blockDim.x;
-
-        if (src_x < dst.width(batch_idx) && src_y < dst.height(batch_idx))
-        {
-            for (int ch = 0; ch < channels; ch++)
-            {
-                const int offset = kHistogramBins * ch;
-                dst.at(batch_idx, src_y, src_x, ch)
-                    = FromBin<T>(cuda::SaturateCast<uchar>(temp[ToBin(src.at(batch_idx, src_y, src_x, ch)) + offset]));
-            }
-        }
-    }
 }
 
 // Integer histogram counts are order-independent; matching Plan and carrier width preserves channel mapping.

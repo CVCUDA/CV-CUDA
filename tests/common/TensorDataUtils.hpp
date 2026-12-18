@@ -438,7 +438,7 @@ static void SetTensorToRandomValueFloat(const TensorData &tensorData, DT minVal,
 
     auto                       inElements = static_cast<int>(tDataAc->sampleStride() / sizeof(DT));
     std::vector<DT>            srcVec(inElements);
-    std::default_random_engine randEng(0);
+    std::default_random_engine randEng(0); // NOSONAR: test data only.
 
     int totalSamples;
     if (sample < 0)
@@ -490,7 +490,7 @@ static void SetTensorToRandomValue(const TensorData &tensorData, DT minVal, DT m
 
     auto                       inElements = static_cast<int>(tDataAc->sampleStride() / sizeof(DT));
     std::vector<DT>            srcVec(inElements);
-    std::default_random_engine randEng(0);
+    std::default_random_engine randEng(0); // NOSONAR: test data only.
 
     int totalSamples;
     if (sample < 0)

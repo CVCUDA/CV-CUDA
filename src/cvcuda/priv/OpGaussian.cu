@@ -37,6 +37,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <iterator>
 #include <type_traits>
 
@@ -167,6 +168,212 @@ void LaunchDynamicLadder(bool enableX4, const size_t (&sharedBytes)[3], dim3 blo
                                            { filter::Filter2D<<<gridFor(1), block, 0, stream>>>(src, dst, coefs); });
 }
 
+template<int KernelSize, class SrcWrapper, class Dst, class Coefs>
+__global__ void GaussianRGB8Tiled(SrcWrapper src, Dst dst, Coefs coefs)
+{
+    static_assert(std::is_same_v<typename Dst::ValueType, uchar3>);
+    static_assert(std::is_trivially_copyable_v<float4> && std::is_standard_layout_v<float4>);
+    static_assert(sizeof(float4) == 4 * sizeof(float));
+    constexpr int kOutputs  = 4;
+    constexpr int kTileW    = (kBlockWidth + util::DivUp(KernelSize - 1, kOutputs)) * kOutputs;
+    constexpr int kTileH    = kBlockHeight + KernelSize - 1;
+    constexpr int kTileArea = kTileW * kTileH;
+    static_assert((3 * kTileArea + KernelSize * KernelSize) * sizeof(float) <= filter::kMaxSharedBytes);
+
+    alignas(KernelSize == 5 ? 16 : alignof(float)) __shared__ float tileR[kTileArea];
+    alignas(KernelSize == 5 ? 16 : alignof(float)) __shared__ float tileG[kTileArea];
+    alignas(KernelSize == 5 ? 16 : alignof(float)) __shared__ float tileB[kTileArea];
+    __shared__ float                                                kernelTile[KernelSize * KernelSize];
+
+    const int  batch    = blockIdx.z;
+    const int  outBaseX = blockIdx.x * kBlockWidth * kOutputs;
+    const int  outBaseY = blockIdx.y * kBlockHeight;
+    const int2 anchor   = coefs.Anchor(batch, int2{KernelSize, KernelSize});
+    const int  thread   = threadIdx.y * kBlockWidth + threadIdx.x;
+
+    if constexpr (KernelSize == 5)
+    {
+        for (int index = thread * kOutputs; index < kTileArea; index += kBlockWidth * kBlockHeight * kOutputs)
+        {
+            const int sourceX = outBaseX - anchor.x + index % kTileW;
+            const int sourceY = outBaseY - anchor.y + index / kTileW;
+            if (sourceX >= 1 && sourceX + 6 <= src.tensorShape()[1] && sourceY >= 0 && sourceY < src.tensorShape()[0])
+            {
+                const uintptr_t    address = reinterpret_cast<uintptr_t>(src.tensorWrap().ptr(batch, sourceY, sourceX));
+                const unsigned int shift   = (address & 3) * 8;
+                const auto        *packedSrc = reinterpret_cast<const unsigned int *>(address & ~uintptr_t{3});
+                const uint3        words     = *reinterpret_cast<const uint3 *>(packedSrc);
+                const unsigned int tail      = packedSrc[3];
+                const uint3 pixels{__funnelshift_r(words.x, words.y, shift), __funnelshift_r(words.y, words.z, shift),
+                                   __funnelshift_r(words.z, tail, shift)};
+                {
+                    const float4 plane{static_cast<float>(pixels.x & 255), static_cast<float>(pixels.x >> 24),
+                                       static_cast<float>((pixels.y >> 16) & 255),
+                                       static_cast<float>((pixels.z >> 8) & 255)};
+                    memcpy(tileR + index, &plane, sizeof(plane));
+                }
+                {
+                    const float4 plane{static_cast<float>((pixels.x >> 8) & 255), static_cast<float>(pixels.y & 255),
+                                       static_cast<float>(pixels.y >> 24), static_cast<float>((pixels.z >> 16) & 255)};
+                    memcpy(tileG + index, &plane, sizeof(plane));
+                }
+                {
+                    const float4 plane{static_cast<float>((pixels.x >> 16) & 255),
+                                       static_cast<float>((pixels.y >> 8) & 255), static_cast<float>(pixels.z & 255),
+                                       static_cast<float>(pixels.z >> 24)};
+                    memcpy(tileB + index, &plane, sizeof(plane));
+                }
+            }
+            else
+            {
+#pragma unroll
+                for (int output = 0; output < kOutputs; ++output)
+                {
+                    const uchar3 pixel    = src[int3{sourceX + output, sourceY, batch}];
+                    tileR[index + output] = pixel.x;
+                    tileG[index + output] = pixel.y;
+                    tileB[index + output] = pixel.z;
+                }
+            }
+        }
+    }
+    else
+    {
+        for (int index = thread; index < kTileArea; index += kBlockWidth * kBlockHeight)
+        {
+            const int3   coord{outBaseX - anchor.x + index % kTileW, outBaseY - anchor.y + index / kTileW, batch};
+            const uchar3 pixel = [&]()
+            {
+                if constexpr (SrcWrapper::kBorderType == NVCV_BORDER_CONSTANT)
+                {
+                    return src.value(coord);
+                }
+                else
+                {
+                    return src[coord];
+                }
+            }();
+            tileR[index] = pixel.x;
+            tileG[index] = pixel.y;
+            tileB[index] = pixel.z;
+        }
+    }
+    if constexpr (KernelSize == 7)
+    {
+        if (thread < KernelSize * KernelSize)
+        {
+            kernelTile[thread] = coefs.Linear(batch, thread, int2{KernelSize, KernelSize});
+        }
+    }
+    __syncthreads();
+
+    const int x0 = outBaseX + threadIdx.x * kOutputs;
+    const int y  = outBaseY + threadIdx.y;
+    if (x0 >= dst.Width(batch, 0) || y >= dst.Height(batch, 0))
+        return;
+
+    float4 coefficientGroup{0.f, 0.f, 0.f, 0.f};
+    float3 res[kOutputs];
+#pragma unroll
+    for (int output = 0; output < kOutputs; ++output)
+    {
+        res[output] = cuda::SetAll<float3>(0.f);
+    }
+#pragma unroll
+    for (int row = 0; row < KernelSize; ++row)
+    {
+        const int index = (threadIdx.y + row) * kTileW + threadIdx.x * kOutputs;
+        float3    pixel0{tileR[index], tileG[index], tileB[index]};
+        float3    pixel1{tileR[index + 1], tileG[index + 1], tileB[index + 1]};
+        float3    pixel2{tileR[index + 2], tileG[index + 2], tileB[index + 2]};
+        float4    tailR;
+        float4    tailG;
+        float4    tailB;
+        if constexpr (KernelSize == 5)
+        {
+            memcpy(&tailR, tileR + index + 4, sizeof(tailR));
+            memcpy(&tailG, tileG + index + 4, sizeof(tailG));
+            memcpy(&tailB, tileB + index + 4, sizeof(tailB));
+        }
+#pragma unroll
+        for (int column = 0; column < KernelSize; ++column)
+        {
+            const int offset = index + column + 3;
+            float3    pixel3;
+            if constexpr (KernelSize == 5)
+            {
+                pixel3 = column == 0 ? float3{tileR[offset], tileG[offset], tileB[offset]}
+                       : column == 1 ? float3{tailR.x, tailG.x, tailB.x}
+                       : column == 2 ? float3{tailR.y, tailG.y, tailB.y}
+                       : column == 3 ? float3{tailR.z, tailG.z, tailB.z}
+                                     : float3{tailR.w, tailG.w, tailB.w};
+            }
+            else
+            {
+                pixel3 = float3{tileR[offset], tileG[offset], tileB[offset]};
+            }
+            float coef;
+            if constexpr (KernelSize == 5)
+            {
+                const int tap = row * KernelSize + column;
+                if (tap < 24)
+                {
+                    if ((tap & 3) == 0)
+                    {
+                        coefficientGroup = __ldg(reinterpret_cast<const float4 *>(coefs.kernel + tap));
+                    }
+                    coef = (tap & 3) == 0 ? coefficientGroup.x
+                         : (tap & 3) == 1 ? coefficientGroup.y
+                         : (tap & 3) == 2 ? coefficientGroup.z
+                                          : coefficientGroup.w;
+                }
+                else
+                {
+                    coef = __ldg(coefs.kernel + tap);
+                }
+            }
+            else
+            {
+                coef = kernelTile[row * KernelSize + column];
+            }
+            res[0] = res[0] + pixel0 * coef;
+            res[1] = res[1] + pixel1 * coef;
+            res[2] = res[2] + pixel2 * coef;
+            res[3] = res[3] + pixel3 * coef;
+            pixel0 = pixel1;
+            pixel1 = pixel2;
+            pixel2 = pixel3;
+        }
+    }
+    uchar3 *dstPtr = dst.Ptr(batch, 0, y, x0);
+    if (x0 + kOutputs <= dst.Width(batch, 0) && (reinterpret_cast<uintptr_t>(dstPtr) & (alignof(uint3) - 1)) == 0)
+    {
+        const uchar3 pixel0 = cuda::SaturateCast<uchar3>(res[0]);
+        const uchar3 pixel1 = cuda::SaturateCast<uchar3>(res[1]);
+        const uchar3 pixel2 = cuda::SaturateCast<uchar3>(res[2]);
+        const uchar3 pixel3 = cuda::SaturateCast<uchar3>(res[3]);
+        const uint3  packed{
+            static_cast<unsigned int>(pixel0.x) | (static_cast<unsigned int>(pixel0.y) << 8)
+                | (static_cast<unsigned int>(pixel0.z) << 16) | (static_cast<unsigned int>(pixel1.x) << 24),
+            static_cast<unsigned int>(pixel1.y) | (static_cast<unsigned int>(pixel1.z) << 8)
+                | (static_cast<unsigned int>(pixel2.x) << 16) | (static_cast<unsigned int>(pixel2.y) << 24),
+            static_cast<unsigned int>(pixel2.z) | (static_cast<unsigned int>(pixel3.x) << 8)
+                | (static_cast<unsigned int>(pixel3.y) << 16) | (static_cast<unsigned int>(pixel3.z) << 24)};
+        *reinterpret_cast<uint3 *>(dstPtr) = packed;
+    }
+    else
+    {
+#pragma unroll
+        for (int output = 0; output < kOutputs; ++output)
+        {
+            if (x0 + output < dst.Width(batch, 0))
+            {
+                dstPtr[output] = cuda::SaturateCast<uchar3>(res[output]);
+            }
+        }
+    }
+}
+
 template<typename T, NVCVBorderType B>
 void GaussianTensor(const nvcv::TensorDataStridedCuda &inData, const nvcv::TensorDataStridedCuda &outData,
                     const float *kernel, int2 kernelSize, int2 kernelAnchor, float borderValue, bool enableX4,
@@ -192,10 +399,41 @@ void GaussianTensor(const nvcv::TensorDataStridedCuda &inData, const nvcv::Tenso
                     outAccess->numSamples());
     };
 
+    auto coefs = filter::MakeUniformCoefs(kernel, kernelSize, kernelAnchor);
+
+    if constexpr (alignof(T) > alignof(cuda::BaseType<T>))
+    {
+        auto vectorAligned
+            = [](const nvcv::TensorDataStridedCuda &data, const nvcv::TensorDataAccessStridedImagePlanar &access)
+        {
+            return reinterpret_cast<uintptr_t>(data.basePtr()) % alignof(T) == 0 && access.rowStride() % alignof(T) == 0
+                && (access.numSamples() <= 1 || access.sampleStride() % alignof(T) == 0);
+        };
+        if (!vectorAligned(inData, *inAccess) || !vectorAligned(outData, *outAccess))
+        {
+            using BaseT   = cuda::BaseType<T>;
+            using SrcWrap = cuda::TensorWrapT<const BaseT, int32_t, -1, -1, -1>;
+            using DstWrap = cuda::TensorWrapT<BaseT, int32_t, -1, -1, -1>;
+            for (int channel = 0; channel < cuda::NumElements<T>; ++channel)
+            {
+                SrcWrap src(inData.basePtr() + channel * inAccess->chStride(),
+                            static_cast<int32_t>(inAccess->sampleStride()), static_cast<int32_t>(inAccess->rowStride()),
+                            static_cast<int32_t>(inAccess->colStride()));
+                DstWrap dst(outData.basePtr() + channel * outAccess->chStride(),
+                            static_cast<int32_t>(outAccess->sampleStride()),
+                            static_cast<int32_t>(outAccess->rowStride()), static_cast<int32_t>(outAccess->colStride()));
+                auto    borderSrc = cuda::BorderWrap<SrcWrap, B, false, true, true>(
+                    src, cuda::SetAll<BaseT>(borderValue), inAccess->numRows(), inAccess->numCols());
+                filter::Filter2D<<<gridFor(1), block, 0, stream>>>(borderSrc, filter::MakeUniformDst(dst, dstSize),
+                                                                   coefs);
+            }
+            NVCV_CHECK_THROW(cudaGetLastError());
+            return;
+        }
+    }
+
     auto src = cuda::CreateBorderWrapNHW<const T, B, int32_t>(inData, cuda::SetAll<T>(borderValue));
     auto dst = filter::MakeUniformDst(cuda::CreateTensorWrapNHW<T, int32_t>(outData), dstSize);
-
-    auto coefs = filter::MakeUniformCoefs(kernel, kernelSize, kernelAnchor);
 
     const size_t sharedBytes[] = {filter::TiledSharedBytes(1, block, kernelSize, sizeof(T)),
                                   filter::TiledSharedBytes(2, block, kernelSize, sizeof(T)),
@@ -213,7 +451,11 @@ void GaussianTensor(const nvcv::TensorDataStridedCuda &inData, const nvcv::Tenso
             constexpr size_t kWideBytes      = filter::FixedSharedBytes<4, kSize, T, kBlockWidth, kBlockHeight>();
             constexpr size_t kNarrowBytes    = filter::FixedSharedBytes<2, kSize, SharedT, kBlockWidth, kBlockHeight>();
 
-            if constexpr (Policy::kX4Always)
+            if constexpr (std::is_same_v<T, uchar3> && (kSize == 5 || kSize == 7))
+            {
+                GaussianRGB8Tiled<kSize><<<gridFor(4), block, 0, stream>>>(src, dst, coefs);
+            }
+            else if constexpr (Policy::kX4Always)
             {
                 static_assert(kWideBytes <= filter::kMaxSharedBytes);
                 filter::Filter2DTiledFixed<4, kSize, kSize, true>

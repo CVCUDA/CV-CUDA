@@ -52,9 +52,15 @@ max_batch_size = 10
 os.environ["CUDA_LAUNCH_BLOCKING"] = "1"
 
 
+UNKNOWN_BACKEND = "Unknown backend: %s"
+
+
+CUDA_DEVICE = "cuda:0"
+
+
 def preprocess(input, out_size):
     frame_nhwc = cvcuda.as_tensor(
-        torch.as_tensor(input).to(device="cuda:0", non_blocking=True),
+        torch.as_tensor(input).to(device=CUDA_DEVICE, non_blocking=True),
         "NHWC",
     )
     resized = cvcuda.resize(
@@ -76,47 +82,46 @@ def preprocess(input, out_size):
 
 def preprocess_into(input, out_size):
     torch.cuda.synchronize()
-    cvcuda_RGBtensor = cvcuda.as_tensor(input.cuda(), "NHWC")
+    cvcuda_rgb_tensor = cvcuda.as_tensor(input.cuda(), "NHWC")
     torch.cuda.synchronize()
-    torch_RGBtensor_resized = torch.empty(
+    torch_rgb_tensor_resized = torch.empty(
         (
-            cvcuda_RGBtensor.shape[0],
+            cvcuda_rgb_tensor.shape[0],
             out_size[1],
             out_size[0],
-            cvcuda_RGBtensor.shape[3],
+            cvcuda_rgb_tensor.shape[3],
         ),
         dtype=torch.uint8,
-        device="cuda:0",
+        device=CUDA_DEVICE,
     )
-    cvcuda_RGBtensor_resized = cvcuda.as_tensor(
-        torch_RGBtensor_resized.cuda(),
+    cvcuda_rgb_tensor_resized = cvcuda.as_tensor(
+        torch_rgb_tensor_resized.cuda(),
         "NHWC",
     )
     cvcuda.resize_into(
-        cvcuda_RGBtensor_resized,
-        cvcuda_RGBtensor,
+        cvcuda_rgb_tensor_resized,
+        cvcuda_rgb_tensor,
         cvcuda.Interp.LINEAR,
     )
 
     torch_nchw = torch.empty(
         (input.shape[0], 3, out_size[1], out_size[0]),
         dtype=torch.uint8,
-        device="cuda:0",
+        device=CUDA_DEVICE,
     )
     cvcuda_nchw = cvcuda.as_tensor(torch_nchw.cuda(0), "NCHW")
-    # normalized = cvcuda.convertto(cvcuda_nchw, np.float32, scale=1 / 255)
-    cvcuda.reformat_into(cvcuda_nchw, cvcuda_RGBtensor_resized)
+    cvcuda.reformat_into(cvcuda_nchw, cvcuda_rgb_tensor_resized)
     return torch_nchw
 
 
-def generate_images(N, width=None, height=None, random_size=False):
+def generate_images(num_images, width=None, height=None, random_size=False):
     if random_size:
-        w = random.randint(100, 500)
-        h = random.randint(100, 500)
+        w = random.randint(100, 500)  # NOSONAR(S2245) test data only.
+        h = random.randint(100, 500)  # NOSONAR(S2245) test data only.
     else:
         w = width
         h = height
-    return torch.as_tensor(torch.rand(N, h, w, 3), dtype=torch.uint8)
+    return torch.as_tensor(torch.rand(num_images, h, w, 3), dtype=torch.uint8)
 
 
 class ObjectDetectionTensorflow:
@@ -255,7 +260,7 @@ class ObjectDetectionTensorRT:
                 etlt_model_path,
             ]
             if subprocess.run(conversion_cmd, check=False).returncode != 0:
-                raise Exception("Conversion failed.")
+                raise RuntimeError("Conversion failed.")
             else:
                 self.logger.info(
                     "Conversion complete. Saved to: %s" % trt_engine_file_path
@@ -335,16 +340,16 @@ def test_random_image_size():
             device_id,
         )
     else:
-        raise ValueError("Unknown backend: %s" % backend)
+        raise ValueError(UNKNOWN_BACKEND % backend)
 
     duration = time_of_test_in_min * 60  # 5 minutes
     start_time = time.time()
 
     while time.time() - start_time < duration:
-        gradient_img_batch = generate_images(N=batch_size, random_size=True)
+        gradient_img_batch = generate_images(num_images=batch_size, random_size=True)
         image_size = (target_img_width, target_img_height)
         result = preprocess(gradient_img_batch, image_size)
-        bboxes, probabilities = inference(result)
+        _bboxes, _probabilities = inference(result)
     print("Random Image Size Test Complete")
 
 
@@ -372,15 +377,15 @@ def test_increasing_batch_size():
             device_id,
         )
     else:
-        raise ValueError("Unknown backend: %s" % backend)
+        raise ValueError(UNKNOWN_BACKEND % backend)
     duration = time_of_test_in_min * 60  # 5 minutes
     start_time = time.time()
 
     while time.time() - start_time < duration and batch_size < max_batch_size:
-        gradient_img_batch = generate_images(N=batch_size, random_size=True)
+        gradient_img_batch = generate_images(num_images=batch_size, random_size=True)
         image_size = (target_img_width, target_img_height)
         result = preprocess(gradient_img_batch, image_size)
-        bboxes, probabilities = inference(result)
+        _bboxes, _probabilities = inference(result)
         batch_size += 1
     print("Random Image Size Test Complete")
 
@@ -409,17 +414,19 @@ def test_random_batch_size():
             device_id,
         )
     else:
-        raise ValueError("Unknown backend: %s" % backend)
+        raise ValueError(UNKNOWN_BACKEND % backend)
 
     duration = time_of_test_in_min * 60  # 5 minutes
     start_time = time.time()
 
     while time.time() - start_time < duration:
-        gradient_img_batch = generate_images(width=1080, height=1920, N=batch_size)
+        gradient_img_batch = generate_images(
+            width=1080, height=1920, num_images=batch_size
+        )
         image_size = (target_img_width, target_img_height)
         result = preprocess(gradient_img_batch, image_size)
-        bboxes, probabilities = inference(result)
-        batch_size = random.randint(1, 80)
+        _bboxes, _probabilities = inference(result)
+        batch_size = random.randint(1, 80)  # NOSONAR(S2245) test data only.
     print("Random Batch Size Test Complete")
 
 
@@ -447,18 +454,17 @@ def test_random_image_size_into():
             device_id,
         )
     else:
-        raise ValueError("Unknown backend: %s" % backend)
+        raise ValueError(UNKNOWN_BACKEND % backend)
     duration = time_of_test_in_min * 60  # 5 minutes
     start_time = time.time()
 
     while time.time() - start_time < duration:
         # while True:
-        gradient_img_batch = generate_images(N=batch_size, random_size=True)
+        gradient_img_batch = generate_images(num_images=batch_size, random_size=True)
         # print(gradient_img_batch.size())
         image_size = (target_img_width, target_img_height)
         result = preprocess_into(gradient_img_batch, image_size)
-        bboxes, probabilities = inference(result)
-        # print(f"bboxes :{bboxes}")
+        _bboxes, _probabilities = inference(result)
         # print(f"probabilities :{probabilities}")
     print("Into operator Random Image Size Test Complete")
 
@@ -487,15 +493,15 @@ def test_increasing_batch_size_into():
             device_id,
         )
     else:
-        raise ValueError("Unknown backend: %s" % backend)
+        raise ValueError(UNKNOWN_BACKEND % backend)
     duration = time_of_test_in_min * 60  # 5 minutes
     start_time = time.time()
 
     while time.time() - start_time < duration and batch_size < max_batch_size:
-        gradient_img_batch = generate_images(N=batch_size, random_size=True)
+        gradient_img_batch = generate_images(num_images=batch_size, random_size=True)
         image_size = (target_img_width, target_img_height)
         result = preprocess_into(gradient_img_batch, image_size)
-        bboxes, probabilities = inference(result)
+        _bboxes, _probabilities = inference(result)
         batch_size += 1
     print("Into operator Random Image Size Test Complete")
 
@@ -524,16 +530,16 @@ def test_random_batch_size_into():
             device_id,
         )
     else:
-        raise ValueError("Unknown backend: %s" % backend)
+        raise ValueError(UNKNOWN_BACKEND % backend)
     duration = time_of_test_in_min * 60  # 5 minutes
     start_time = time.time()
 
     while time.time() - start_time < duration:
-        gradient_img_batch = generate_images(N=batch_size, random_size=True)
+        gradient_img_batch = generate_images(num_images=batch_size, random_size=True)
         image_size = (target_img_width, target_img_height)
         result = preprocess_into(gradient_img_batch, image_size)
-        bboxes, probabilities = inference(result)
-        batch_size = random.randint(1, 80)
+        _bboxes, _probabilities = inference(result)
+        batch_size = random.randint(1, 80)  # NOSONAR(S2245) test data only.
     print("Into Operator Random Batch Size Test Complete")
 
 
@@ -544,7 +550,6 @@ def main():
     test_random_image_size_into()
     test_random_batch_size_into()
 
-    # test_increasing_batch_size()
     # test_increasing_batch_size_into()
 
 

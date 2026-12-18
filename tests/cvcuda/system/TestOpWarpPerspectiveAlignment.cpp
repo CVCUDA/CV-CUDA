@@ -142,11 +142,30 @@ struct AlignmentStorage
         if (!params.planar)
             buffer.strides[dimension++] = params.channels * elementSize;
         buffer.strides[dimension] = elementSize;
-        const auto shape = params.planar
-                             ? (params.unbatched ? nvcv::TensorShape{{params.channels, height, width}, "CHW"}
-                                                 : nvcv::TensorShape{{params.batches, params.channels, height, width}, "NCHW"})
-                             : (params.unbatched ? nvcv::TensorShape{{height, width, params.channels}, "HWC"}
-                                                 : nvcv::TensorShape{{params.batches, height, width, params.channels}, "NHWC"});
+        const auto shape          = [this]
+        {
+            if (params.planar)
+            {
+                if (params.unbatched)
+                    return nvcv::TensorShape{
+                        {params.channels, height, width},
+                        nvcv::TENSOR_CHW
+                    };
+                return nvcv::TensorShape{
+                    {params.batches, params.channels, height, width},
+                    nvcv::TENSOR_NCHW
+                };
+            }
+            if (params.unbatched)
+                return nvcv::TensorShape{
+                    {height, width, params.channels},
+                    nvcv::TENSOR_HWC
+                };
+            return nvcv::TensorShape{
+                {params.batches, height, width, params.channels},
+                nvcv::TENSOR_NHWC
+            };
+        }();
         return nvcv::TensorWrapData(nvcv::TensorDataStridedCuda{shape, params.dataType, buffer},
                                     nvcv::TensorDataCleanupCallback{[allocation](const nvcv::TensorData &)
                                                                     {
@@ -159,10 +178,16 @@ struct AlignmentStorage
         nvcv::ImageDataStridedCuda::Buffer buffer{};
         buffer.numPlanes = 1;
         buffer.planes[0] = {width, height, static_cast<int32_t>(rowStride), allocation + offset + batch * sampleStride};
-        const auto format = params.dataType == nvcv::TYPE_F32 ? nvcv::FMT_RGBAf32
-                          : params.dataType == nvcv::TYPE_F16 ? nvcv::FMT_RGBAf16
-                          : params.channels == 3              ? nvcv::FMT_RGB8
-                                                              : nvcv::FMT_RGBA8;
+        const auto format = [this]
+        {
+            if (params.dataType == nvcv::TYPE_F32)
+                return nvcv::FMT_RGBAf32;
+            if (params.dataType == nvcv::TYPE_F16)
+                return nvcv::FMT_RGBAf16;
+            if (params.channels == 3)
+                return nvcv::FMT_RGB8;
+            return nvcv::FMT_RGBA8;
+        }();
         return nvcv::ImageWrapData(nvcv::ImageDataStridedCuda{format, buffer});
     }
 };

@@ -165,6 +165,37 @@ def test_growth_at_one_site_is_not_netted_against_a_decrease_elsewhere():
     assert ev.memory_totals(memory)["increase"] == 10_000_000
 
 
+@pytest.mark.parametrize(
+    "change",
+    [{"count": 0}, {"count": True}, {"bytes": -1}, {"mem_kind": "5"}, {"count": 2}],
+)
+def test_memory_unattributed_events_validate_counts_and_totals(change):
+    memory = _memory([])
+    memory["before_unattributed_bytes"] = 64
+    memory["before_unattributed_events"] = [
+        {"mem_kind": 5, "bytes": 64, "count": 1} | change
+    ]
+    with pytest.raises(ev.EvidenceError):
+        ev.validate({"schema": 1, "memory": memory})
+
+
+def test_memory_multiset_order_is_irrelevant_and_legacy_records_stay_conservative():
+    memory = _memory([])
+    memory.update(before_unattributed_bytes=96, after_unattributed_bytes=96)
+    assert ev.memory_gate(memory).status == ev.MANUAL
+    events = [
+        {"mem_kind": 5, "bytes": 32, "count": 1},
+        {"mem_kind": 2, "bytes": 64, "count": 1},
+    ]
+    memory.update(
+        before_unattributed_events=events, after_unattributed_events=events[::-1]
+    )
+    ev.validate({"schema": 1, "memory": memory})
+    assert ev.memory_gate(memory).status == ev.PASS
+    memory["after_unattributed_events"][0] = {"mem_kind": 5, "bytes": 64, "count": 1}
+    assert ev.memory_gate(memory).status == ev.MANUAL
+
+
 def test_memory_at_zero_and_exactly_the_limit_passes():
     for after in (0, ev.MEMORY_LIMIT_BYTES):
         assert ev.memory_gate(_memory([_site("a", 0, after)])).status == ev.PASS
@@ -186,6 +217,26 @@ def test_a_new_allocation_site_needs_human_review():
     result = ev.memory_gate(memory)
     assert result.status == ev.MANUAL and "new allocation sites: new" in result.detail
     assert "New runtime CUDA allocations/frees: yes" in ev.render_memory(memory)
+
+
+@pytest.mark.parametrize(
+    "site", ["<CUDA device static memory>", "<CUDA managed static memory>"]
+)
+def test_new_static_storage_counts_growth_without_a_runtime_allocation(site):
+    memory = _memory([_site("existing", 0, 7_017_984), _site(site, None, 272)])
+    ev.validate({"schema": 1, "memory": memory})
+    assert ev.memory_totals(memory)["increase"] == 7_018_256
+    assert ev.memory_gate(memory).status == ev.PASS
+    assert "New runtime CUDA allocations/frees: no" in ev.render_memory(memory)
+
+
+@pytest.mark.parametrize(
+    "site", ["<CUDA device static memory>", "<CUDA managed static memory>"]
+)
+def test_new_static_storage_over_the_limit_needs_human_review(site):
+    memory = _memory([_site(site, None, ev.MEMORY_LIMIT_BYTES + 1)])
+    result = ev.memory_gate(memory)
+    assert result.status == ev.MANUAL and "exceeds" in result.detail
 
 
 def test_unattributed_allocations_need_human_review():

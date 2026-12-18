@@ -78,7 +78,7 @@ Joint Bilateral Filter
 .. literalinclude:: ../../../../samples/operators/joint_bilateral_filter.py
    :language: python
    :start-after: docs_tag: begin_joint_bilateral_filter
-   :end-before: docs_tag: end_joint_bilateral_filter
+   :end-before: End of the joint bilateral filter setup sample.
    :dedent:
 
 Key points:

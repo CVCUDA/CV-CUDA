@@ -65,7 +65,7 @@ from _internal.quality import (
     exceeds_limit,
 )
 
-_OP_FILE_RE = re.compile(r"^src/cvcuda/priv/Op([A-Za-z0-9_]+)\.(?:cu|cpp|hpp|h)$")
+_OP_FILE_RE = re.compile("^src/cvcuda/priv/Op((?a:\\w)+)\\.(?:cu|cpp|hpp|h)$")
 _MAX_CONSOLE_ROWS = 80
 
 
@@ -358,6 +358,21 @@ def _print_summary(diffs: List[dict], operators: Optional[Set[str]]) -> None:
         print(f"  ... {len(diffs_sorted) - _MAX_CONSOLE_ROWS} more row(s) omitted.")
 
 
+def _baseline_update_markdown_row(item):
+    axes_str = format_axes(item["axes"])
+    label = f"`{item['config_key']}` [{item['language']}] ({axes_str})"
+    if item["prev_us"] is None:
+        delta = "**NEW**"
+        before = "-"
+    else:
+        delta = f"{item['pct']:+.2f}%" if item["pct"] is not None else "N/A"
+        before = f"{item['prev_us']:.2f}"
+    return (
+        f"| {item['sku']} | {delta} | {before} | {item['new_us']:.2f} | "
+        f"{item['n_runs']} | {label} |"
+    )
+
+
 def _format_markdown_summary(
     diffs: List[dict],
     operators: Optional[Set[str]],
@@ -376,18 +391,7 @@ def _format_markdown_summary(
     lines.append("|---|---:|---:|---:|---:|---|")
     diffs_sorted = sorted(diffs, key=_diff_sort_key)
     for item in diffs_sorted[:_MAX_CONSOLE_ROWS]:
-        axes_str = format_axes(item["axes"])
-        label = f"`{item['config_key']}` [{item['language']}] ({axes_str})"
-        if item["prev_us"] is None:
-            delta = "**NEW**"
-            before = "-"
-        else:
-            delta = f"{item['pct']:+.2f}%" if item["pct"] is not None else "N/A"
-            before = f"{item['prev_us']:.2f}"
-        lines.append(
-            f"| {item['sku']} | {delta} | {before} | {item['new_us']:.2f} | "
-            f"{item['n_runs']} | {label} |"
-        )
+        lines.append(_baseline_update_markdown_row(item))
     lines.append("")
     if len(diffs_sorted) > _MAX_CONSOLE_ROWS:
         lines.append(
@@ -422,10 +426,7 @@ def _format_markdown_summary(
     return "\n".join(lines)
 
 
-def cmd_update(args: argparse.Namespace) -> int:
-    config_dir = args.config_dir
-    operators_dir = config_dir / "operators"
-    sku_map_path = args.sku_map or (config_dir / "sku_map.json")
+def _validate_update_options(args):
     if args.max_regression_pct is None:
         args.max_regression_pct = (
             MIN_BASELINE_BIAS_PCT
@@ -443,14 +444,8 @@ def cmd_update(args: argparse.Namespace) -> int:
             "baseline withholding requires --write-summary unless --dry-run is used"
         )
 
-    jsons = collect_artifact_jsons(args.from_paths)
-    index = load_config_index(operators_dir)
-    artifacts = load_artifacts(jsons)
-    all_updates = baseline_updates_from_artifacts(
-        artifacts, index=index, sku_map_path=sku_map_path
-    )
-    policies = load_sku_policies(sku_map_path, strict=True)
 
+def _update_operator_scope(args, index, all_updates):
     bench_names = {update.benchmark for update in all_updates.values()}
     if args.from_diff is not None:
         ref = _resolve_diff_ref(args.from_diff)
@@ -472,9 +467,12 @@ def cmd_update(args: argparse.Namespace) -> int:
                     "stable-only artifacts do not cover every configured operator: "
                     f"{missing}. Pass --operator for a scoped wave."
                 )
+    return operators
 
-    updates = _updates_for_operators(all_updates, operators)
-    withheld_diffs: List[dict] = []
+
+def _stable_wave_updates(
+    args, updates, artifacts, index, sku_map_path, withheld_diffs, operators
+):
     coverage_issues: List[str] = []
     coverage_issue_keys: List[baseline_stability.RowKey] = []
     wave_revision: Optional[str] = None
@@ -535,8 +533,10 @@ def cmd_update(args: argparse.Namespace) -> int:
             f"--stable-only: withholding {stable_input_count - len(updates)} "
             f"of {stable_input_count} entries"
         )
+    return updates, coverage_issues, coverage_issue_keys, wave_revision
 
-    diffs = _diff_summary(index, list(updates.values()))
+
+def _withhold_regressive_updates(args, updates, diffs, withheld_diffs):
     if args.withhold_regressions:
         withheld, regressions = _regression_findings(diffs, args.max_regression_pct)
         regression_input_count = len(updates)
@@ -567,38 +567,10 @@ def cmd_update(args: argparse.Namespace) -> int:
             for item in diffs
             if (item["config_key"], item["case_key"], item["sku"]) not in withheld
         ]
+    return updates, diffs
 
-    all_withheld = not updates and bool(withheld_diffs)
-    if all_withheld:
-        print("WARN: all matching rows were withheld.")
-    elif not updates:
-        print("WARN: no input row matched the selected operators.")
-        return 1
 
-    quality_errors = validate_baseline_updates_quality(
-        updates.values(), policies=policies
-    )
-    if quality_errors:
-        raise BaselineError(
-            "refusing to import quality-violating JSON baselines:\n  "
-            + "\n  ".join(quality_errors)
-        )
-
-    updates_by_path: Dict[Path, List[BaselineUpdate]] = {}
-    for update in updates.values():
-        path = index.require(update.config_key).path
-        updates_by_path.setdefault(path, []).append(update)
-
-    partial_paths = {index.require(item["config_key"]).path for item in withheld_diffs}
-    partial_paths.update(index.require(key[0]).path for key in coverage_issue_keys)
-
-    if not args.withhold_regressions and not args.allow_regressions:
-        _, regressions = _regression_findings(diffs, args.max_regression_pct)
-        if regressions:
-            raise BaselineError(
-                _format_regression_error(regressions, args.max_regression_pct)
-            )
-
+def _updated_baseline_payloads(args, index, updates_by_path, partial_paths):
     new_payloads: Dict[Path, dict] = {}
     for path in updates_by_path.keys() | partial_paths:
         doc = index.docs_by_path[path]
@@ -610,8 +582,12 @@ def cmd_update(args: argparse.Namespace) -> int:
             else:
                 payload.pop(BASELINE_REFRESH_INCOMPLETE_FIELD, None)
         new_payloads[path] = payload
+    return new_payloads
 
-    stems = set(policies)
+
+def _validate_updated_baseline_payloads(
+    new_payloads, updates_by_path, index, stems, policies
+):
     validation_errors: List[str] = []
     for path, payload in sorted(new_payloads.items()):
         # Validating marker-only documents would surface pre-existing baseline
@@ -634,11 +610,10 @@ def cmd_update(args: argparse.Namespace) -> int:
             + "\n  ".join(validation_errors)
         )
 
-    if args.dry_run:
-        _print_plan(updates_by_path, operators, partial_paths)
-        _print_withheld(withheld_diffs)
-        return 1 if all_withheld else 0
 
+def _write_update_summary(
+    args, diffs, operators, withheld_diffs, coverage_issues, wave_revision
+):
     summary_temp: Optional[Path] = None
     if args.write_summary:
         if args.write_summary.exists() and not args.write_summary.is_file():
@@ -672,7 +647,10 @@ def cmd_update(args: argparse.Namespace) -> int:
             raise BaselineError(
                 f"could not write markdown summary to {args.write_summary}: {exc}"
             ) from exc
+    return summary_temp
 
+
+def _write_updated_baselines(new_payloads, summary_temp):
     try:
         for path, payload in sorted(new_payloads.items()):
             current_text = path.read_text() if path.exists() else ""
@@ -687,6 +665,8 @@ def cmd_update(args: argparse.Namespace) -> int:
             summary_temp.unlink(missing_ok=True)
         raise
 
+
+def _publish_update_summary(args, summary_temp):
     if summary_temp is not None:
         try:
             summary_temp.replace(args.write_summary)
@@ -695,6 +675,85 @@ def cmd_update(args: argparse.Namespace) -> int:
             raise BaselineError(
                 f"could not publish markdown summary to {args.write_summary}: {exc}"
             ) from exc
+
+
+def cmd_update(args: argparse.Namespace) -> int:
+    config_dir = args.config_dir
+    operators_dir = config_dir / "operators"
+    sku_map_path = args.sku_map or (config_dir / "sku_map.json")
+    _validate_update_options(args)
+
+    jsons = collect_artifact_jsons(args.from_paths)
+    index = load_config_index(operators_dir, sku_map_path=sku_map_path)
+    artifacts = load_artifacts(jsons)
+    all_updates = baseline_updates_from_artifacts(
+        artifacts, index=index, sku_map_path=sku_map_path
+    )
+    policies = load_sku_policies(sku_map_path, strict=True)
+
+    operators = _update_operator_scope(args, index, all_updates)
+
+    updates = _updates_for_operators(all_updates, operators)
+    withheld_diffs: List[dict] = []
+    updates, coverage_issues, coverage_issue_keys, wave_revision = _stable_wave_updates(
+        args, updates, artifacts, index, sku_map_path, withheld_diffs, operators
+    )
+
+    diffs = _diff_summary(index, list(updates.values()))
+    updates, diffs = _withhold_regressive_updates(args, updates, diffs, withheld_diffs)
+
+    all_withheld = not updates and bool(withheld_diffs)
+    if all_withheld:
+        print("WARN: all matching rows were withheld.")
+    elif not updates:
+        print("WARN: no input row matched the selected operators.")
+        return 1
+
+    quality_errors = validate_baseline_updates_quality(
+        updates.values(), policies=policies
+    )
+    if quality_errors:
+        raise BaselineError(
+            "refusing to import quality-violating JSON baselines:\n  "
+            + "\n  ".join(quality_errors)
+        )
+
+    updates_by_path: Dict[Path, List[BaselineUpdate]] = {}
+    for update in updates.values():
+        path = index.require(update.config_key).path
+        updates_by_path.setdefault(path, []).append(update)
+
+    partial_paths = {index.require(item["config_key"]).path for item in withheld_diffs}
+    partial_paths.update(index.require(key[0]).path for key in coverage_issue_keys)
+
+    if not args.withhold_regressions and not args.allow_regressions:
+        _, regressions = _regression_findings(diffs, args.max_regression_pct)
+        if regressions:
+            raise BaselineError(
+                _format_regression_error(regressions, args.max_regression_pct)
+            )
+
+    new_payloads = _updated_baseline_payloads(
+        args, index, updates_by_path, partial_paths
+    )
+
+    stems = set(policies)
+    _validate_updated_baseline_payloads(
+        new_payloads, updates_by_path, index, stems, policies
+    )
+
+    if args.dry_run:
+        _print_plan(updates_by_path, operators, partial_paths)
+        _print_withheld(withheld_diffs)
+        return 1 if all_withheld else 0
+
+    summary_temp = _write_update_summary(
+        args, diffs, operators, withheld_diffs, coverage_issues, wave_revision
+    )
+
+    _write_updated_baselines(new_payloads, summary_temp)
+
+    _publish_update_summary(args, summary_temp)
 
     _print_summary(diffs, operators)
     _print_withheld(withheld_diffs)

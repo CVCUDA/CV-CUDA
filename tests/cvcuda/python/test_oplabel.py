@@ -24,23 +24,23 @@ DEF_OUT_DTYPE = np.int32
 DEF_MAX_CAPACITY = 10000
 
 
-def defaultNumStats(layout):
+def default_num_stats(layout):
     return 9 if "D" in layout else 7
 
 
 @pytest.mark.parametrize(
     "src_args",
     [
-        (((2, 11, 26, 32, 1), np.uint8, "NDHWC")),
-        (((3, 12, 29, 31), np.uint8, "NDHW")),
-        (((10, 22, 33, 1), np.uint8, "DHWC")),
-        (((14, 23, 34), np.uint8, "DHW")),
-        (((2, 15, 25, 1), np.uint8, "NHWC")),
-        (((2, 1, 15, 25), np.uint8, "NCHW")),
-        (((3, 17, 24), np.uint8, "NHW")),
-        (((28, 37, 1), np.uint8, "HWC")),
-        (((1, 28, 37), np.uint8, "CHW")),
-        (((18, 16), np.uint8, "HW")),
+        ((2, 11, 26, 32, 1), np.uint8, "NDHWC"),
+        ((3, 12, 29, 31), np.uint8, "NDHW"),
+        ((10, 22, 33, 1), np.uint8, "DHWC"),
+        ((14, 23, 34), np.uint8, "DHW"),
+        ((2, 15, 25, 1), np.uint8, "NHWC"),
+        ((2, 1, 15, 25), np.uint8, "NCHW"),
+        ((3, 17, 24), np.uint8, "NHW"),
+        ((28, 37, 1), np.uint8, "HWC"),
+        ((1, 28, 37), np.uint8, "CHW"),
+        ((18, 16), np.uint8, "HW"),
     ],
 )
 def test_op_label_api(src_args):
@@ -108,7 +108,7 @@ def test_op_label_api(src_args):
     assert out.dtype == DEF_OUT_DTYPE
 
     mask_layout = "".join([lc for lc in src_args[2] if lc != "N"])
-    mask_shape = tuple([sv for sv, lc in zip(src_args[0], src_args[2]) if lc != "N"])
+    mask_shape = tuple(sv for sv, lc in zip(src_args[0], src_args[2]) if lc != "N")
     mask = cvcuda.Tensor(mask_shape, np.int8, mask_layout)
 
     out, count, stats = cvcuda.label(
@@ -152,13 +152,17 @@ def test_op_label_api(src_args):
     assert count.shape[0] == num_samples
     assert count.dtype == DEF_OUT_DTYPE
     assert stats.layout == "NMA"
-    assert stats.shape == (num_samples, DEF_MAX_CAPACITY, defaultNumStats(src_args[2]))
+    assert stats.shape == (
+        num_samples,
+        DEF_MAX_CAPACITY,
+        default_num_stats(src_args[2]),
+    )
     assert stats.dtype == DEF_OUT_DTYPE
 
     out, count, stats = cvcuda.label(
         src, connectivity, count=True, stats=True, max_labels=12345
     )
-    assert stats.shape == (num_samples, 12345, defaultNumStats(src_args[2]))
+    assert stats.shape == (num_samples, 12345, default_num_stats(src_args[2]))
 
     stream = cvcuda.Stream()
     out, _, _ = cvcuda.label(src=src, connectivity=connectivity, stream=stream)

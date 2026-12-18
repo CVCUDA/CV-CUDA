@@ -41,8 +41,6 @@ constexpr float kR2Y = 0.2989f;
 constexpr float kG2Y = 0.587f;
 constexpr float kB2Y = 0.114f;
 
-// Default device contraction can differ from the independent CPU evaluation by one output level.
-constexpr double kU8MaxDiff  = 1;
 constexpr double kF32MaxDiff = 1e-6;
 
 // Clamp + store mirroring the kernel's StoreSaturation: integers truncate toward zero into the dtype
@@ -81,15 +79,17 @@ std::vector<DT> AdjustSaturationGold(const std::vector<DT> &in, int channels, do
         const auto g = static_cast<float>(in[p + 1]);
         const auto b = static_cast<float>(in[p + 2]);
 
-        float gray = (kR2Y * r + kG2Y * g) + kB2Y * b;
+        // Explicit fma reproduces torchvision on CUDA, where `x.add_(y, alpha=a)` is fma(a, y, x):
+        // gray = r.mul(kR).add_(g, alpha=kG).add_(b, alpha=kB); out = img.mul(ratio).add_(gray, alpha=1-ratio).
+        float gray = std::fma(kB2Y, b, std::fma(kG2Y, g, kR2Y * r));
         if constexpr (!std::is_floating_point_v<DT>)
         {
             gray = floorf(gray);
         }
 
-        out[p]     = StoreGold<DT>(ratio * r + oneMinus * gray);
-        out[p + 1] = StoreGold<DT>(ratio * g + oneMinus * gray);
-        out[p + 2] = StoreGold<DT>(ratio * b + oneMinus * gray);
+        out[p]     = StoreGold<DT>(std::fma(oneMinus, gray, ratio * r));
+        out[p + 1] = StoreGold<DT>(std::fma(oneMinus, gray, ratio * g));
+        out[p + 2] = StoreGold<DT>(std::fma(oneMinus, gray, ratio * b));
     }
     return out;
 }
@@ -142,7 +142,7 @@ TEST_P(OpAdjustSaturation, correct_output)
         ew::RunTensorCorrectBuffer<uint8_t>(
             w, h, b, fmt,
             [sat](const std::vector<uint8_t> &in, int channels) { return AdjustSaturationGold(in, channels, sat); },
-            invokeSat(sat), fmt.numChannels() == 3 ? kU8MaxDiff : 0);
+            invokeSat(sat), 0);
     }
 }
 
@@ -151,7 +151,7 @@ TEST(OpAdjustSaturation, varshape_correct_output)
     ew::RunVarShapeCorrectBufferTyped<uint8_t>(
         nvcv::FMT_RGB8,
         [](const std::vector<uint8_t> &in, int channels) { return AdjustSaturationGold(in, channels, 0.5); },
-        invokeSat(0.5), kU8MaxDiff);
+        invokeSat(0.5));
 }
 
 TEST(OpAdjustSaturation, varshape_grayscale_output)
@@ -159,7 +159,7 @@ TEST(OpAdjustSaturation, varshape_grayscale_output)
     ew::RunVarShapeCorrectBufferTyped<uint8_t>(
         nvcv::FMT_RGB8,
         [](const std::vector<uint8_t> &in, int channels) { return AdjustSaturationGold(in, channels, 0.0); },
-        invokeSat(0.0), kU8MaxDiff);
+        invokeSat(0.0));
 }
 
 TEST(OpAdjustSaturation, varshape_rgbf32_float3_over_saturation_matches_gold)
@@ -221,6 +221,87 @@ TEST(OpAdjustSaturation, tensor_hwc_rgbf32_float3_clamps_matches_gold)
     nvcv::util::GetImageVectorFromTensor<float>(*dstData, 0, got);
     ew::ExpectBuffer(AdjustSaturationGold(input, 3, saturation), got, kF32MaxDiff);
 
+    ASSERT_EQ(cudaSuccess, cudaStreamDestroy(stream));
+}
+
+// Regression: mid-range u8 at factor 1.3 hit the torchvision fma rounding mismatch on ~2% of
+// values when the kernel evaluated `ratio * x + oneMinus * gray` as two separate products.
+TEST(OpAdjustSaturation, tensor_hwc_u8_midrange_matches_torchvision_fma_order)
+{
+    constexpr int    width      = 64;
+    constexpr int    height     = 48;
+    constexpr double saturation = 1.3;
+
+    nvcv::Tensor src(
+        nvcv::TensorShape{
+            {height, width, 3},
+            "HWC"
+    },
+        nvcv::TYPE_U8);
+    nvcv::Tensor dst(
+        nvcv::TensorShape{
+            {height, width, 3},
+            "HWC"
+    },
+        nvcv::TYPE_U8);
+
+    std::vector<uint8_t> input(static_cast<size_t>(width) * height * 3);
+    ew::FillDeterministicValues(input);
+    for (uint8_t &v : input)
+    {
+        v = static_cast<uint8_t>(64 + v % 128);
+    }
+
+    auto srcData = src.exportData<nvcv::TensorDataStridedCuda>();
+    auto dstData = dst.exportData<nvcv::TensorDataStridedCuda>();
+    ASSERT_NE(srcData, nullptr);
+    ASSERT_NE(dstData, nullptr);
+    nvcv::util::SetImageTensorFromVector<uint8_t>(*srcData, input, 0);
+
+    cudaStream_t stream;
+    ASSERT_EQ(cudaSuccess, cudaStreamCreate(&stream));
+    cvcuda::AdjustSaturation op;
+    ASSERT_NO_THROW(op(stream, src, dst, saturation));
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream));
+
+    std::vector<uint8_t> got;
+    nvcv::util::GetImageVectorFromTensor<uint8_t>(*dstData, 0, got);
+    EXPECT_EQ(AdjustSaturationGold(input, 3, saturation), got);
+
+    ASSERT_EQ(cudaSuccess, cudaStreamDestroy(stream));
+}
+
+TEST(OpAdjustSaturation, tensor_u8_out_of_range_blends_saturate)
+{
+    std::vector<uint8_t> input{255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 128, 128, 128};
+    nvcv::Tensor         src(1, {5, 1}, nvcv::FMT_RGB8);
+    nvcv::Tensor         dst(1, {5, 1}, nvcv::FMT_RGB8);
+    auto                 srcData = src.exportData<nvcv::TensorDataStridedCuda>();
+    auto                 dstData = dst.exportData<nvcv::TensorDataStridedCuda>();
+    ASSERT_NE(srcData, nullptr);
+    ASSERT_NE(dstData, nullptr);
+    nvcv::util::SetImageTensorFromVector<uint8_t>(*srcData, input, 0);
+
+    cudaStream_t stream;
+    ASSERT_EQ(cudaSuccess, cudaStreamCreate(&stream));
+    cvcuda::AdjustSaturation op;
+    // Exercise negative, overflowing, and NaN blends outside the unsigned conversion intrinsic's contract.
+    for (double saturation :
+         {2.0, 1e8, static_cast<double>(std::numeric_limits<float>::max()), std::numeric_limits<double>::infinity()})
+    {
+        SCOPED_TRACE(saturation);
+        ASSERT_NO_THROW(op(stream, src, dst, saturation));
+        ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream));
+        std::vector<uint8_t> got;
+        nvcv::util::GetImageVectorFromTensor<uint8_t>(*dstData, 0, got);
+        std::vector<uint8_t> expected(input.size(), 0);
+        if (std::isfinite(saturation))
+        {
+            expected     = input;
+            expected[12] = expected[13] = expected[14] = saturation == 2.0 ? 129 : 255;
+        }
+        EXPECT_EQ(expected, got);
+    }
     ASSERT_EQ(cudaSuccess, cudaStreamDestroy(stream));
 }
 

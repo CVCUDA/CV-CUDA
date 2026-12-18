@@ -24,7 +24,8 @@ RNG = np.random.default_rng(0)
 
 
 def pillow_reference(host):
-    from PIL import Image, ImageOps
+    Image = pytest.importorskip("PIL.Image")
+    ImageOps = pytest.importorskip("PIL.ImageOps")
 
     return np.stack(
         [
@@ -264,44 +265,44 @@ def test_op_histogrameq_opencv_cdf_reuse_stress():
 @pytest.mark.parametrize(
     "input",
     [
-        (((1, 460, 640, 1), cvcuda.Type.U8, "NHWC")),
-        (((2, 640, 460, 3), cvcuda.Type.U8, "NHWC")),
-        (((1, 1920, 1080, 3), cvcuda.Type.U8, "NHWC")),
-        (((3, 1000, 1000, 1), cvcuda.Type.U8, "NHWC")),
-        (((2, 100, 100, 1), cvcuda.Type.U8, "NHWC")),
-        (((2, 460, 640, 1), cvcuda.Type.U8, "NHWC")),
-        (((100, 100, 3), cvcuda.Type.U8, "HWC")),
-        (((460, 640, 1), cvcuda.Type.U8, "HWC")),
+        ((1, 460, 640, 1), cvcuda.Type.U8, "NHWC"),
+        ((2, 640, 460, 3), cvcuda.Type.U8, "NHWC"),
+        ((1, 1920, 1080, 3), cvcuda.Type.U8, "NHWC"),
+        ((3, 1000, 1000, 1), cvcuda.Type.U8, "NHWC"),
+        ((2, 100, 100, 1), cvcuda.Type.U8, "NHWC"),
+        ((2, 460, 640, 1), cvcuda.Type.U8, "NHWC"),
+        ((100, 100, 3), cvcuda.Type.U8, "HWC"),
+        ((460, 640, 1), cvcuda.Type.U8, "HWC"),
     ],
 )
 def test_op_histogrameq(input):
 
-    inputTensor = cvcuda.Tensor(*input)
+    input_tensor = cvcuda.Tensor(*input)
 
-    out = cvcuda.histogrameq(inputTensor, inputTensor.dtype)
-    assert out.layout == inputTensor.layout
-    assert out.shape == inputTensor.shape
-    assert out.dtype == inputTensor.dtype
+    out = cvcuda.histogrameq(input_tensor, input_tensor.dtype)
+    assert out.layout == input_tensor.layout
+    assert out.shape == input_tensor.shape
+    assert out.dtype == input_tensor.dtype
 
-    out = cvcuda.Tensor(inputTensor.shape, inputTensor.dtype, inputTensor.layout)
-    tmp = cvcuda.histogrameq_into(out, inputTensor)
+    out = cvcuda.Tensor(input_tensor.shape, input_tensor.dtype, input_tensor.layout)
+    tmp = cvcuda.histogrameq_into(out, input_tensor)
 
     assert tmp is out
-    assert out.layout == inputTensor.layout
-    assert out.shape == inputTensor.shape
-    assert out.dtype == inputTensor.dtype
+    assert out.layout == input_tensor.layout
+    assert out.shape == input_tensor.shape
+    assert out.dtype == input_tensor.dtype
 
     stream = cvcuda.Stream()
-    out = cvcuda.histogrameq(src=inputTensor, dtype=inputTensor.dtype, stream=stream)
-    assert out.layout == inputTensor.layout
-    assert out.shape == inputTensor.shape
-    assert out.dtype == inputTensor.dtype
+    out = cvcuda.histogrameq(src=input_tensor, dtype=input_tensor.dtype, stream=stream)
+    assert out.layout == input_tensor.layout
+    assert out.shape == input_tensor.shape
+    assert out.dtype == input_tensor.dtype
 
-    tmp = cvcuda.histogrameq_into(dst=out, src=inputTensor, stream=stream)
+    tmp = cvcuda.histogrameq_into(dst=out, src=input_tensor, stream=stream)
     assert tmp is out
-    assert out.layout == inputTensor.layout
-    assert out.shape == inputTensor.shape
-    assert out.dtype == inputTensor.dtype
+    assert out.layout == input_tensor.layout
+    assert out.shape == input_tensor.shape
+    assert out.dtype == input_tensor.dtype
 
 
 @pytest.mark.parametrize(

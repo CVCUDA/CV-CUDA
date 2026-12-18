@@ -108,6 +108,20 @@ def test_op_adjustsaturation_negative_saturation():
         cvcuda.adjust_saturation(src, -1.0)
 
 
+@pytest.mark.parametrize("saturation", [0.3, 1.3, 1.7])
+def test_op_adjustsaturation_u8_matches_torchvision(saturation):
+    torch = pytest.importorskip("torch")
+    F = pytest.importorskip("torchvision.transforms.v2.functional")
+    gen = torch.Generator().manual_seed(0)
+    nhwc = torch.randint(64, 192, (2, 64, 48, 3), dtype=torch.uint8, generator=gen)
+    nhwc = nhwc.cuda()
+
+    out = cvcuda.adjust_saturation(cvcuda.as_tensor(nhwc, "NHWC"), saturation)
+    got = torch.as_tensor(out.cuda(), device="cuda")
+    ref = F.adjust_saturation(nhwc.permute(0, 3, 1, 2), saturation).permute(0, 2, 3, 1)
+    assert torch.equal(got, ref)
+
+
 def _adjust_saturation_params(dtype, layout, channels):
     return {"saturation": 0.5}
 

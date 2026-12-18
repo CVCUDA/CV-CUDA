@@ -133,6 +133,11 @@ void ExportOpAdjustSharpness(py::module_ &m);
 void ExportOpAdjustContrast(py::module_ &m);
 void ExportOpJpegCompressionDistortion(py::module_ &m);
 void ExportOpTvResize(py::module_ &m);
+void ExportOpAlphaComposite(py::module_ &m);
+void ExportOpElastic(py::module_ &m);
+void ExportOpLUT(py::module_ &m);
+void ExportOpPaste(py::module_ &m);
+void ExportOpDebayer(py::module_ &m);
 
 class OperatorResource : public nvcvpy::priv::Resource
 {
@@ -378,7 +383,10 @@ std::shared_ptr<PyOP> CreateOperatorEx(CTOR_ARGS &&...args)
         // Each nested Key type belongs to exactly one operator State, which
         // makes its matching cache-item type unique. Keep this invariant: it
         // is what makes the release-path static cast safe and avoids RTTI.
-        NVCV_ASSERT(typeid(*cached) == typeid(Item));
+        // Dereference a raw pointer: shared_ptr::operator* is a call, which clang counts as a side
+        // effect inside typeid (-Wpotentially-evaluated-expression).
+        [[maybe_unused]] const auto *cachedPtr = cached.get();
+        NVCV_ASSERT(typeid(*cachedPtr) == typeid(Item));
         auto item = std::static_pointer_cast<Item>(std::move(cached));
         if constexpr (OperatorCacheUsesCompletionLease<PyOP>::value)
         {

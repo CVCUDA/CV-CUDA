@@ -22,7 +22,7 @@
 /cvcuda-installer*/
 /.cache/
 
-# Local secrets (direnv-style; nsight-profile reads CP_API_KEY from here)
+# Local secrets (direnv-style; nsight-profile reads NSIGHT_PROFILE_KEY from here)
 /.envrc
 
 # CMake user presets (personal overrides)

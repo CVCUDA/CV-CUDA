@@ -15,8 +15,12 @@
  * limitations under the License.
  */
 
+#include "CudaDeviceUtils.hpp"
 #include "Nvtx.hpp"
 #include "OpTvResize.hpp"
+
+#include "TvResizeIndex.cuh"
+#include "TvResizeKernels.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -183,6 +187,39 @@ struct ViewPair
     View dst;
 };
 
+template<class T>
+static bool UseScalarCubic(const View &src, const View &dst)
+{
+    if constexpr (!std::is_same_v<T, float>)
+    {
+        return false;
+    }
+    if (src.c != 3 || src.h <= dst.h || src.w <= dst.w || src.sc != sizeof(T) || dst.sc != sizeof(T)
+        || src.sx != 3 * sizeof(T) || dst.sx != 3 * sizeof(T))
+    {
+        return false;
+    }
+    int sm;
+    NVCV_CHECK_THROW(GetCurrentDeviceSM(sm));
+    return sm == 75;
+}
+
+template<class T, bool Planar>
+static bool UseUnpairedLinearAA(const View &src, bool cubic)
+{
+    if constexpr (!Planar || !std::is_same_v<T, __half>)
+    {
+        return false;
+    }
+    if (cubic || src.c != 3)
+    {
+        return false;
+    }
+    int sm;
+    NVCV_CHECK_THROW(GetCurrentDeviceSM(sm));
+    return sm == 100;
+}
+
 constexpr int kBatchPacketCapacity = 32;
 
 struct BatchPacket
@@ -306,7 +343,8 @@ static View ImageView(const nvcv::Image &image, nvcv::ImageFormat format, int by
     return view;
 }
 
-static __device__ int NearestIndex(int d, int source, int destination, bool exact)
+// Device-only helper: its host-side stub is never referenced, so CUDA 12 host passes see it as unused.
+[[maybe_unused]] static __device__ int NearestIndex(int d, int source, int destination, bool exact)
 {
     float   scale    = __fdiv_rn(static_cast<float>(source), static_cast<float>(destination));
     float   position = __fmul_rn(__fadd_rn(static_cast<float>(d), exact ? 0.5f : 0.0f), scale);
@@ -369,7 +407,8 @@ static dim3 GatherGrid(int h, int w, int z)
     return dim3(static_cast<unsigned>(x), static_cast<unsigned>(std::min<uint64_t>(y, 65535)), z);
 }
 
-static __device__ float FilterWeight(float distance, bool cubic, float a)
+// Device-only helper: its host-side stub is never referenced, so CUDA 12 host passes see it as unused.
+[[maybe_unused]] static __device__ float FilterWeight(float distance, bool cubic, float a)
 {
     float t = fabsf(distance);
     if (!cubic)
@@ -431,7 +470,9 @@ struct Taps
     }
 };
 
-static __device__ Taps MakeTaps(int destinationIndex, int sourceSize, int destinationSize, bool cubic, bool aa)
+// Device-only helper: its host-side stub is never referenced, so CUDA 12 host passes see it as unused.
+[[maybe_unused]] static __device__ Taps MakeTaps(int destinationIndex, int sourceSize, int destinationSize, bool cubic,
+                                                 bool aa)
 {
     float scale    = __fdiv_rn(static_cast<float>(sourceSize), static_cast<float>(destinationSize));
     float center   = __fadd_rn(__fmul_rn(__fadd_rn(static_cast<float>(destinationIndex), 0.5f), scale), -0.5f);
@@ -459,7 +500,8 @@ static __device__ Taps MakeTaps(int destinationIndex, int sourceSize, int destin
     return {first, first + (cubic ? 4 : 2), anchor, fraction, 1.0f, cubic, aa};
 }
 
-static __device__ int ClampIndex(int64_t i, int size)
+// Device-only helper: its host-side stub is never referenced, so CUDA 12 host passes see it as unused.
+[[maybe_unused]] static __device__ int ClampIndex(int64_t i, int size)
 {
     return static_cast<int>(i < 0 ? 0 : (i >= size ? size - 1 : i));
 }
@@ -709,6 +751,125 @@ __device__ __forceinline__ void CubicInterleavedValues(const View &src, const Vi
 }
 
 template<int Channels, bool Vector>
+__global__ __launch_bounds__(256) void CubicInterleavedRowPairU8(View src, View dst)
+{
+    uint64_t scalar = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (scalar >= static_cast<uint64_t>(dst.w))
+        return;
+    int      column     = static_cast<int>(scalar);
+    Taps     horizontal = MakeTaps(column, src.w, dst.w, true, false);
+    float    weights[4];
+    uint32_t offsets[4];
+#pragma unroll
+    for (int tap = 0; tap < 4; ++tap)
+    {
+        weights[tap] = horizontal.exactWeight(horizontal.first + tap);
+        offsets[tap] = static_cast<uint32_t>(ClampIndex(horizontal.first + tap, src.w)) * Channels;
+    }
+    const uint8_t *source      = src.data + blockIdx.z * src.sn;
+    uint8_t       *destination = dst.data + blockIdx.z * dst.sn + static_cast<uint32_t>(column) * Channels;
+    for (int64_t row = int64_t{blockIdx.y} * 2; row < dst.h; row += int64_t{gridDim.y} * 2)
+    {
+        Taps  first  = MakeTaps(row, src.h, dst.h, true, false);
+        Taps  second = MakeTaps(min(row + 1, int64_t{dst.h - 1}), src.h, dst.h, true, false);
+        float value[2][Channels]{};
+        for (int64_t iy = first.first; iy < second.end; ++iy)
+        {
+            if (iy >= first.end && iy < second.first)
+                continue;
+            const uint8_t *line = source + ClampIndex(iy, src.h) * src.sy;
+            float          h[Channels]{};
+#pragma unroll
+            for (int tap = 0; tap < 4; ++tap)
+            {
+                float pixels[Channels];
+                LoadPixel<Channels, Vector>(line + offsets[tap], pixels);
+#pragma unroll
+                for (int c = 0; c < Channels; ++c) h[c] = __fmaf_rn(weights[tap], pixels[c], h[c]);
+            }
+            if (iy < first.end)
+            {
+                float weight = first.exactWeight(iy);
+#pragma unroll
+                for (int c = 0; c < Channels; ++c) value[0][c] = __fmaf_rn(weight, h[c], value[0][c]);
+            }
+            if (iy >= second.first)
+            {
+                float weight = second.exactWeight(iy);
+#pragma unroll
+                for (int c = 0; c < Channels; ++c) value[1][c] = __fmaf_rn(weight, h[c], value[1][c]);
+            }
+        }
+        StorePixel<Channels, Vector>(destination + row * dst.sy, value[0]);
+        if (row + 1 < dst.h)
+            StorePixel<Channels, Vector>(destination + (row + 1) * dst.sy, value[1]);
+    }
+}
+
+template<int Channels, bool Vector>
+__device__ __forceinline__ void CubicInterleavedRowPairValuesU8(View src, View dst)
+{
+    uint64_t scalar = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (scalar >= static_cast<uint64_t>(dst.w))
+        return;
+    int      column     = static_cast<int>(scalar);
+    Taps     horizontal = MakeTaps(column, src.w, dst.w, true, false);
+    float    weights[4];
+    uint32_t offsets[4];
+#pragma unroll
+    for (int tap = 0; tap < 4; ++tap)
+    {
+        weights[tap] = horizontal.exactWeight(horizontal.first + tap);
+        offsets[tap] = static_cast<uint32_t>(ClampIndex(horizontal.first + tap, src.w)) * Channels;
+    }
+    const uint8_t *source      = src.data;
+    uint8_t       *destination = dst.data + static_cast<uint32_t>(column) * Channels;
+    for (int64_t row = int64_t{blockIdx.y} * 2; row < dst.h; row += int64_t{gridDim.y} * 2)
+    {
+        Taps  first  = MakeTaps(row, src.h, dst.h, true, false);
+        Taps  second = MakeTaps(min(row + 1, int64_t{dst.h - 1}), src.h, dst.h, true, false);
+        float value[2][Channels]{};
+        for (int64_t iy = first.first; iy < second.end; ++iy)
+        {
+            if (iy >= first.end && iy < second.first)
+                continue;
+            const uint8_t *line = source + ClampIndex(iy, src.h) * src.sy;
+            float          h[Channels]{};
+#pragma unroll
+            for (int tap = 0; tap < 4; ++tap)
+            {
+                float pixels[Channels];
+                LoadPixel<Channels, Vector>(line + offsets[tap], pixels);
+#pragma unroll
+                for (int c = 0; c < Channels; ++c) h[c] = __fmaf_rn(weights[tap], pixels[c], h[c]);
+            }
+            if (iy < first.end)
+            {
+                float weight = first.exactWeight(iy);
+#pragma unroll
+                for (int c = 0; c < Channels; ++c) value[0][c] = __fmaf_rn(weight, h[c], value[0][c]);
+            }
+            if (iy >= second.first)
+            {
+                float weight = second.exactWeight(iy);
+#pragma unroll
+                for (int c = 0; c < Channels; ++c) value[1][c] = __fmaf_rn(weight, h[c], value[1][c]);
+            }
+        }
+        StorePixel<Channels, Vector>(destination + row * dst.sy, value[0]);
+        if (row + 1 < dst.h)
+            StorePixel<Channels, Vector>(destination + (row + 1) * dst.sy, value[1]);
+    }
+}
+
+template<int Channels, bool Vector>
+__global__ __launch_bounds__(256) void CubicInterleavedRowPairBatchU8(const __grid_constant__ BatchPacket packet)
+{
+    const auto &image = packet.images[blockIdx.z];
+    CubicInterleavedRowPairValuesU8<Channels, Vector>(image.src, image.dst);
+}
+
+template<int Channels, bool Vector>
 __global__ __launch_bounds__(256) void CubicInterleavedU8(View src, View dst)
 {
     CubicInterleavedValues<Channels, Vector>(src, dst, src.data + blockIdx.z * src.sn, dst.data + blockIdx.z * dst.sn);
@@ -719,56 +880,6 @@ __global__ __launch_bounds__(256) void CubicInterleavedBatch(const __grid_consta
 {
     const auto &image = packet.images[blockIdx.z];
     CubicInterleavedValues<Channels, Vector>(image.src, image.dst, image.src.data, image.dst.data);
-}
-
-template<class T, int Channels, bool Precompute = false>
-__global__ void CubicInterleavedT(View src, View dst)
-{
-    int x = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (x >= dst.w)
-    {
-        return;
-    }
-
-    Taps  tapsX = MakeTaps(x, src.w, dst.w, true, false);
-    float weightsX[4];
-    if constexpr (Precompute)
-    {
-#pragma unroll
-        for (int tap = 0; tap < 4; ++tap) weightsX[tap] = tapsX.weight(tapsX.first + tap);
-    }
-    for (int64_t y64 = blockIdx.y; y64 < dst.h; y64 += gridDim.y)
-    {
-        int   y     = static_cast<int>(y64);
-        Taps  tapsY = MakeTaps(y, src.h, dst.h, true, false);
-        float value[Channels]{};
-        for (int64_t iy = tapsY.first; iy < tapsY.end; ++iy)
-        {
-            float row[Channels]{};
-            for (int64_t ix = tapsX.first; ix < tapsX.end; ++ix)
-            {
-                float weight = Precompute ? weightsX[ix - tapsX.first] : tapsX.weight(ix);
-#pragma unroll
-                for (int c = 0; c < Channels; ++c)
-                {
-                    row[c] += weight
-                            * ToFloat(*reinterpret_cast<const T *>(
-                                src.ptr(blockIdx.z, ClampIndex(iy, src.h), ClampIndex(ix, src.w), c)));
-                }
-            }
-            float weight = tapsY.weight(iy);
-#pragma unroll
-            for (int c = 0; c < Channels; ++c)
-            {
-                value[c] += weight * row[c];
-            }
-        }
-#pragma unroll
-        for (int c = 0; c < Channels; ++c)
-        {
-            *reinterpret_cast<T *>(dst.ptr(blockIdx.z, y, x, c)) = StoreValue<T>(value[c]);
-        }
-    }
 }
 
 template<class T, int Channels>
@@ -784,6 +895,132 @@ __device__ __forceinline__ void AccumulateBatchChannelsT(float (&row)[Channels],
     }
 }
 
+#define CVCUDA_TVRESIZE_CUBIC_ROWS(Sample, Accumulate)                                     \
+    for (int64_t y64 = blockIdx.y; y64 < dst.h; y64 += gridDim.y)                          \
+    {                                                                                      \
+        int   y     = static_cast<int>(y64);                                               \
+        Taps  tapsY = MakeTaps(y, src.h, dst.h, true, false);                              \
+        float value[Channels]{};                                                           \
+        for (int64_t iy = tapsY.first; iy < tapsY.end; ++iy)                               \
+        {                                                                                  \
+            float row[Channels]{};                                                         \
+            for (int64_t ix = tapsX.first; ix < tapsX.end; ++ix)                           \
+            {                                                                              \
+                float weight = Precompute ? weightsX[ix - tapsX.first] : tapsX.weight(ix); \
+                Accumulate                                                                 \
+            }                                                                              \
+            float weight = tapsY.weight(iy);                                               \
+            _Pragma("unroll") for (int c = 0; c < Channels; ++c)                           \
+            {                                                                              \
+                value[c] += weight * row[c];                                               \
+            }                                                                              \
+        }                                                                                  \
+        _Pragma("unroll") for (int c = 0; c < Channels; ++c)                               \
+        {                                                                                  \
+            *reinterpret_cast<T *>(dst.ptr(Sample, y, x, c)) = StoreValue<T>(value[c]);    \
+        }                                                                                  \
+    }
+
+template<class T, int Channels>
+__device__ __forceinline__ void CubicInterleavedRowPairValuesT(View src, View dst)
+{
+    uint64_t scalar = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (scalar >= static_cast<uint64_t>(dst.w))
+        return;
+    int      column     = static_cast<int>(scalar);
+    Taps     horizontal = MakeTaps(column, src.w, dst.w, true, false);
+    float    weights[4];
+    uint32_t offsets[4];
+#pragma unroll
+    for (int tap = 0; tap < 4; ++tap)
+    {
+        weights[tap] = horizontal.exactWeight(horizontal.first + tap);
+        offsets[tap] = static_cast<uint32_t>(ClampIndex(horizontal.first + tap, src.w)) * Channels * sizeof(T);
+    }
+    const uint8_t *source      = src.data;
+    uint8_t       *destination = dst.data + static_cast<uint32_t>(column) * Channels * sizeof(T);
+    for (int64_t row = int64_t{blockIdx.y} * 2; row < dst.h; row += int64_t{gridDim.y} * 2)
+    {
+        Taps  first  = MakeTaps(row, src.h, dst.h, true, false);
+        Taps  second = MakeTaps(min(row + 1, int64_t{dst.h - 1}), src.h, dst.h, true, false);
+        float value[2][Channels]{};
+        for (int64_t iy = first.first; iy < second.end; ++iy)
+        {
+            if (iy >= first.end && iy < second.first)
+                continue;
+            const uint8_t *line = source + ClampIndex(iy, src.h) * src.sy;
+            float          h[Channels]{};
+#pragma unroll
+            for (int tap = 0; tap < 4; ++tap)
+            {
+                float pixels[Channels];
+#pragma unroll
+                for (int c = 0; c < Channels; ++c)
+                    pixels[c] = ToFloat(reinterpret_cast<const T *>(line + offsets[tap])[c]);
+#pragma unroll
+                for (int c = 0; c < Channels; ++c) h[c] = __fmaf_rn(weights[tap], pixels[c], h[c]);
+            }
+            if (iy < first.end)
+            {
+                float weight = first.exactWeight(iy);
+#pragma unroll
+                for (int c = 0; c < Channels; ++c) value[0][c] = __fmaf_rn(weight, h[c], value[0][c]);
+            }
+            if (iy >= second.first)
+            {
+                float weight = second.exactWeight(iy);
+#pragma unroll
+                for (int c = 0; c < Channels; ++c) value[1][c] = __fmaf_rn(weight, h[c], value[1][c]);
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < Channels; ++c)
+        {
+            reinterpret_cast<T *>(destination + row * dst.sy)[c] = StoreValue<T>(value[0][c]);
+            if (row + 1 < dst.h)
+                reinterpret_cast<T *>(destination + (row + 1) * dst.sy)[c] = StoreValue<T>(value[1][c]);
+        }
+    }
+}
+
+template<class T, int Channels>
+__global__ void CubicInterleavedRowPairT(View src, View dst)
+{
+    src.data += blockIdx.z * src.sn;
+    dst.data += blockIdx.z * dst.sn;
+    CubicInterleavedRowPairValuesT<T, Channels>(src, dst);
+}
+
+template<class T, int Channels>
+__global__ void CubicInterleavedRowPairBatchT(const __grid_constant__ BatchPacket packet)
+{
+    const auto &image = packet.images[blockIdx.z];
+    CubicInterleavedRowPairValuesT<T, Channels>(image.src, image.dst);
+}
+
+template<class T, int Channels, bool Precompute = false>
+__global__ void CubicInterleavedT(View src, View dst)
+{
+    int x = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (x >= dst.w)
+    {
+        return;
+    }
+    Taps  tapsX = MakeTaps(x, src.w, dst.w, true, false);
+    float weightsX[4];
+    if constexpr (Precompute)
+    {
+#pragma unroll
+        for (int tap = 0; tap < 4; ++tap) weightsX[tap] = tapsX.weight(tapsX.first + tap);
+    }
+    CVCUDA_TVRESIZE_CUBIC_ROWS(
+        blockIdx.z, _Pragma("unroll") for (int c = 0; c < Channels; ++c) {
+            row[c] += weight
+                    * ToFloat(*reinterpret_cast<const T *>(
+                        src.ptr(blockIdx.z, ClampIndex(iy, src.h), ClampIndex(ix, src.w), c)));
+        })
+}
+
 template<class T, int Channels, bool Precompute>
 __device__ void CubicInterleavedBatchValuesT(View src, View dst)
 {
@@ -792,7 +1029,6 @@ __device__ void CubicInterleavedBatchValuesT(View src, View dst)
     {
         return;
     }
-
     Taps  tapsX = MakeTaps(x, src.w, dst.w, true, false);
     float weightsX[4];
     if constexpr (Precompute)
@@ -800,33 +1036,10 @@ __device__ void CubicInterleavedBatchValuesT(View src, View dst)
 #pragma unroll
         for (int tap = 0; tap < 4; ++tap) weightsX[tap] = tapsX.weight(tapsX.first + tap);
     }
-    for (int64_t y64 = blockIdx.y; y64 < dst.h; y64 += gridDim.y)
-    {
-        int   y     = static_cast<int>(y64);
-        Taps  tapsY = MakeTaps(y, src.h, dst.h, true, false);
-        float value[Channels]{};
-        for (int64_t iy = tapsY.first; iy < tapsY.end; ++iy)
-        {
-            float row[Channels]{};
-            for (int64_t ix = tapsX.first; ix < tapsX.end; ++ix)
-            {
-                float weight = Precompute ? weightsX[ix - tapsX.first] : tapsX.weight(ix);
-                AccumulateBatchChannelsT<T>(row, weight, src, iy, ix);
-            }
-            float weight = tapsY.weight(iy);
-#pragma unroll
-            for (int c = 0; c < Channels; ++c)
-            {
-                value[c] += weight * row[c];
-            }
-        }
-#pragma unroll
-        for (int c = 0; c < Channels; ++c)
-        {
-            *reinterpret_cast<T *>(dst.ptr(0, y, x, c)) = StoreValue<T>(value[c]);
-        }
-    }
+    CVCUDA_TVRESIZE_CUBIC_ROWS(0, AccumulateBatchChannelsT<T>(row, weight, src, iy, ix);)
 }
+
+#undef CVCUDA_TVRESIZE_CUBIC_ROWS
 
 template<class T, int Channels, bool Precompute>
 __global__ void CubicInterleavedBatchT(const __grid_constant__ BatchPacket packet)
@@ -1190,12 +1403,245 @@ __global__ void FusedAA(View src, View dst, AxisCoefficients horizontal, AxisCoe
     }
 }
 
+template<class T, int Channels, int RowsPerThread, bool Planar = false, bool PackedSource = false>
+__device__ void FusedPixelAABody(View src, View dst, AxisCoefficients horizontal, AxisCoefficients vertical,
+                                 int tileRows, int plane)
+{
+    extern __shared__ float rows[];
+    constexpr int           kWidth     = 32;
+    constexpr int           kRowGroups = 4;
+    constexpr int           kScalars   = kWidth * Channels;
+    int                     sample     = Planar ? plane / src.c : plane;
+    int                     channel    = Planar ? plane % src.c : 0;
+    int                     x          = blockIdx.x * kWidth + threadIdx.x;
+    int                     oy0        = blockIdx.y * tileRows;
+    int                     oy1        = min(oy0 + tileRows, dst.h);
+    int                     sy0        = vertical.first[oy0];
+    int                     span       = vertical.first[oy1 - 1] + vertical.count[oy1 - 1] - sy0;
+    if (x < dst.w)
+    {
+        int                  count   = horizontal.count[x];
+        const float         *weights = horizontal.weights + x;
+        const unsigned char *input   = src.ptr(sample, sy0, horizontal.first[x], channel);
+        uint64_t             pitch   = kRowGroups * src.sy;
+        for (int r = threadIdx.y; r < span; r += kRowGroups * RowsPerThread)
+        {
+            float                value[RowsPerThread][Channels]{};
+            const unsigned char *pixel = input + r * src.sy;
+            for (int tap = 0; tap < count; ++tap, pixel += src.sx)
+            {
+                float weight = weights[tap * dst.w];
+#pragma unroll
+                for (int item = 0; item < RowsPerThread; ++item)
+                {
+                    if (r + item * kRowGroups < span)
+                    {
+                        const T *source = reinterpret_cast<const T *>(pixel + item * pitch);
+                        if constexpr (PackedSource)
+                        {
+                            PixelVector<T> pixels = *reinterpret_cast<const PixelVector<T> *>(source);
+#pragma unroll
+                            for (int c = 0; c < Channels; ++c)
+                                value[item][c] = __fmaf_rn(weight, ToFloat(pixels.values[c]), value[item][c]);
+                        }
+                        else
+                        {
+#pragma unroll
+                            for (int c = 0; c < Channels; ++c)
+                                value[item][c] = __fmaf_rn(weight, ToFloat(source[c]), value[item][c]);
+                        }
+                    }
+                }
+            }
+#pragma unroll
+            for (int item = 0; item < RowsPerThread; ++item)
+                if (r + item * kRowGroups < span)
+                {
+#pragma unroll
+                    for (int c = 0; c < Channels; ++c)
+                        rows[(r + item * kRowGroups) * kScalars + threadIdx.x * Channels + c] = value[item][c];
+                }
+        }
+    }
+    __syncthreads();
+    constexpr int kVectors = kScalars / 4;
+    int           valid    = min(kWidth, dst.w - int(blockIdx.x) * kWidth) * Channels;
+    for (int output = threadIdx.y * kWidth + threadIdx.x; output < (oy1 - oy0) * kVectors;
+         output += kWidth * kRowGroups)
+    {
+        int y      = oy0 + output / kVectors;
+        int scalar = (output % kVectors) * 4;
+        if (scalar >= valid)
+            continue;
+        float        value[4]{};
+        const float *tile = rows + (vertical.first[y] - sy0) * kScalars + scalar;
+        for (int tap = 0; tap < vertical.count[y]; ++tap)
+        {
+            float weight = vertical.weights[tap * dst.h + y];
+            if (scalar + 3 < valid)
+            {
+                float4 pixels = *reinterpret_cast<const float4 *>(tile + tap * kScalars);
+                value[0]      = __fmaf_rn(weight, pixels.x, value[0]);
+                value[1]      = __fmaf_rn(weight, pixels.y, value[1]);
+                value[2]      = __fmaf_rn(weight, pixels.z, value[2]);
+                value[3]      = __fmaf_rn(weight, pixels.w, value[3]);
+            }
+            else
+            {
+#pragma unroll
+                for (int c = 0; c < 4; ++c)
+                    if (scalar + c < valid)
+                        value[c] = __fmaf_rn(weight, tile[tap * kScalars + c], value[c]);
+            }
+        }
+        T *destination = reinterpret_cast<T *>(dst.ptr(sample, y, blockIdx.x * kWidth, channel)) + scalar;
+        if (scalar + 3 < valid && reinterpret_cast<uintptr_t>(destination) % alignof(PixelVector<T>) == 0)
+        {
+            PixelVector<T> pixels;
+#pragma unroll
+            for (int c = 0; c < 4; ++c) pixels.values[c] = StoreValue<T>(value[c]);
+            *reinterpret_cast<PixelVector<T> *>(destination) = pixels;
+        }
+        else
+        {
+#pragma unroll
+            for (int c = 0; c < 4; ++c)
+                if (scalar + c < valid)
+                    destination[c] = StoreValue<T>(value[c]);
+        }
+    }
+}
+
+template<class T, int Channels, int RowsPerThread, bool Planar = false, bool PackedSource = false>
+__global__ void FusedPixelAA(View src, View dst, AxisCoefficients horizontal, AxisCoefficients vertical, int tileRows)
+{
+    FusedPixelAABody<T, Channels, RowsPerThread, Planar, PackedSource>(src, dst, horizontal, vertical, tileRows,
+                                                                       blockIdx.z);
+}
+
+template<class T, int Channels, int RowsPerThread, bool PackedSource = false>
+__global__ void FusedPixelAABatch(const __grid_constant__ BatchPacket packet, AxisCoefficients horizontal,
+                                  AxisCoefficients vertical, int tileRows)
+{
+    const auto &image = packet.images[blockIdx.z];
+    FusedPixelAABody<T, Channels, RowsPerThread, false, PackedSource>(image.src, image.dst, horizontal, vertical,
+                                                                      tileRows, 0);
+}
+
 // Conservative bound on the source rows spanned by `outputs` consecutive AA outputs (see MakeTaps).
 static int FusedSpan(int outputs, int sourceSize, int destinationSize, bool cubic)
 {
     double scale   = static_cast<double>(sourceSize) / destinationSize;
     double support = (cubic ? 2.0 : 1.0) * std::max(1.0, scale);
     return static_cast<int>(std::min<double>(sourceSize, std::ceil((outputs - 1) * scale + 2 * support) + 8));
+}
+
+template<class T, int Channels>
+static bool TryFusedPixelAAChannels(cudaStream_t stream, View src, View dst, AxisCoefficients horizontal,
+                                    AxisCoefficients vertical, bool cubic)
+{
+    bool mild = static_cast<int64_t>(src.w) <= 2 * static_cast<int64_t>(dst.w)
+             && static_cast<int64_t>(src.h) <= 2 * static_cast<int64_t>(dst.h);
+    // Smaller vector tiles preserve residency; scalar tiles amortize the horizontal halo.
+    int tileRows = 16;
+    if (cubic && Channels > 1 && !(Channels == 4 && std::is_same_v<T, float>))
+        tileRows = 8;
+    else if (cubic && Channels == 1 && mild)
+        tileRows = 32;
+    if (dst.h > 65535 * tileRows || src.n > 65535 || src.c != Channels || src.sx != Channels * sizeof(T)
+        || dst.sx != Channels * sizeof(T) || (Channels != 1 && (src.sc != sizeof(T) || dst.sc != sizeof(T)))
+        || dst.w > std::numeric_limits<int>::max() / Channels
+        || 2 * static_cast<int64_t>(src.w) > 7 * static_cast<int64_t>(dst.w))
+        return false;
+    size_t bytes = FusedSpan(tileRows, src.h, dst.h, cubic) * (32 * Channels * sizeof(float));
+    if (bytes > 48 * 1024)
+        return false;
+    dim3 grid((static_cast<uint64_t>(dst.w) + 31) / 32, (static_cast<uint64_t>(dst.h) + tileRows - 1) / tileRows,
+              src.n);
+    if constexpr (Channels == 4 && std::is_same_v<T, float>)
+    {
+        if (reinterpret_cast<uintptr_t>(src.data) % alignof(PixelVector<T>) == 0
+            && src.sy % alignof(PixelVector<T>) == 0 && src.sn % alignof(PixelVector<T>) == 0)
+        {
+            FusedPixelAA<T, Channels, 2, false, true>
+                <<<grid, dim3(32, 4), bytes, stream>>>(src, dst, horizontal, vertical, tileRows);
+            NVCV_CHECK_THROW(cudaGetLastError());
+            return true;
+        }
+    }
+    if constexpr (Channels == 1 && std::is_integral_v<T>)
+    {
+        if (mild && src.w > dst.w && src.h > dst.h)
+        {
+            FusedPixelAA<T, Channels, 4>
+                <<<grid, dim3(32, 4), bytes, stream>>>(src, dst, horizontal, vertical, tileRows);
+            NVCV_CHECK_THROW(cudaGetLastError());
+            return true;
+        }
+    }
+    FusedPixelAA<T, Channels, 2><<<grid, dim3(32, 4), bytes, stream>>>(src, dst, horizontal, vertical, tileRows);
+    NVCV_CHECK_THROW(cudaGetLastError());
+    return true;
+}
+
+template<class T>
+static bool TryFusedPixelAA(cudaStream_t stream, View src, View dst, AxisCoefficients horizontal,
+                            AxisCoefficients vertical, bool cubic)
+{
+    if (src.n < 2)
+        return false;
+    if (src.c == 1)
+        return TryFusedPixelAAChannels<T, 1>(stream, src, dst, horizontal, vertical, cubic);
+    if constexpr (
+        std::is_same_v<
+            T,
+            uint8_t> || std::is_same_v<T, uint16_t> || std::is_same_v<T, int16_t> || std::is_same_v<T, __half> || std::is_same_v<T, float>)
+    {
+        if (src.c == 3)
+            return TryFusedPixelAAChannels<T, 3>(stream, src, dst, horizontal, vertical, cubic);
+        if (src.c == 4)
+            return TryFusedPixelAAChannels<T, 4>(stream, src, dst, horizontal, vertical, cubic);
+    }
+    return false;
+}
+
+static int MultiprocessorCount();
+
+template<class T>
+static bool TryFusedPlanarPixelAA(cudaStream_t stream, View src, View dst, AxisCoefficients horizontal,
+                                  AxisCoefficients vertical, bool cubic)
+{
+    if ((src.c != 3 && src.c != 4) || src.w <= dst.w || src.h <= dst.h || dst.h < 2 || src.sx != sizeof(T)
+        || dst.sx != sizeof(T) || static_cast<int64_t>(src.n) * src.c > 65535
+        || 2 * static_cast<int64_t>(src.w) > 7 * static_cast<int64_t>(dst.w))
+        return false;
+    // Longer vertical tap windows need smaller tiles to preserve shared-memory residency.
+    bool floatingTile = !std::is_integral_v<T> && static_cast<int64_t>(src.h) <= 3 * static_cast<int64_t>(dst.h);
+    bool integralTile = std::is_integral_v<T> && static_cast<int64_t>(src.w) <= 2 * static_cast<int64_t>(dst.w)
+                     && static_cast<int64_t>(src.h) <= 2 * static_cast<int64_t>(dst.h);
+    int tileRows = cubic && (floatingTile || integralTile) ? 32 : 16;
+    if (dst.h > 65535 * tileRows)
+        return false;
+    size_t bytes = FusedSpan(tileRows, src.h, dst.h, cubic) * (32 * sizeof(float));
+    if (bytes > 48 * 1024)
+        return false;
+    dim3     grid((static_cast<uint64_t>(dst.w) + 31) / 32, (dst.h + tileRows - 1) / tileRows, src.n * src.c);
+    // Small grids cannot hide the producer-to-consumer latency of a fused tile.
+    uint64_t blocks = static_cast<uint64_t>(grid.x) * grid.y * grid.z;
+    if (blocks < 128 || (cubic && blocks < 4 * static_cast<uint64_t>(MultiprocessorCount())))
+        return false;
+    // Extra producer rows lose source-cache locality on stronger downscales.
+    bool mild = static_cast<int64_t>(src.w) <= 2 * static_cast<int64_t>(dst.w)
+             && static_cast<int64_t>(src.h) <= 2 * static_cast<int64_t>(dst.h);
+    if (mild && std::is_integral_v<T>)
+        FusedPixelAA<T, 1, 4, true><<<grid, dim3(32, 4), bytes, stream>>>(src, dst, horizontal, vertical, tileRows);
+    else if (cubic || !mild)
+        FusedPixelAA<T, 1, 2, true><<<grid, dim3(32, 4), bytes, stream>>>(src, dst, horizontal, vertical, tileRows);
+    else
+        FusedPixelAA<T, 1, std::is_integral_v<T> ? 2 : 4, true>
+            <<<grid, dim3(32, 4), bytes, stream>>>(src, dst, horizontal, vertical, tileRows);
+    NVCV_CHECK_THROW(cudaGetLastError());
+    return true;
 }
 
 static int MultiprocessorCount()
@@ -1351,21 +1797,79 @@ __global__ void VerticalAAPairedPacked(const float *scratch, int srcHeight, View
 }
 
 template<class T, bool Planar>
-static void LaunchAA(cudaStream_t stream, View src, View dst, float *scratch, bool cubic)
+static bool UseSeparateCubicAA(View src, View dst, bool cubic, bool packed)
+{
+    if constexpr (!Planar)
+        return false;
+    if constexpr (std::is_same_v<T, float>)
+    {
+        if (src.c != 3 && src.c != 4)
+            return false;
+    }
+    else if constexpr (std::is_same_v<T, __half>)
+    {
+        if (src.c != 1 && src.c != 3 && src.c != 4)
+            return false;
+    }
+    else if constexpr (!(std::is_same_v<T, uint16_t> || std::is_same_v<T, int16_t>))
+        return false;
+    if (!cubic || !packed || src.w <= dst.w || src.h <= dst.h)
+        return false;
+    bool mild = static_cast<int64_t>(src.w) <= 2 * static_cast<int64_t>(dst.w)
+             && static_cast<int64_t>(src.h) <= 2 * static_cast<int64_t>(dst.h);
+    if (!mild && !std::is_same_v<T, float>)
+        return false;
+    // Packed separable filtering amortizes horizontal loads across full rows;
+    // repeating that work in fused tiles loses on stronger FP32 reductions on SM80/SM103.
+    int sm = 0;
+    NVCV_CHECK_THROW(GetCurrentDeviceSM(sm));
+    if constexpr (std::is_same_v<T, float>)
+        return sm == 80 || (!mild && sm == 103);
+    if constexpr (std::is_same_v<T, __half>)
+        return sm == 90;
+    return sm == 80;
+}
+
+template<class T, bool Planar>
+static void LaunchAA(cudaStream_t stream, View src, View dst, float *scratch, bool cubic,
+                     bool prepareCoefficients = true)
 {
     auto horizontal = Coefficients(scratch + Elements(src.n, src.h, dst.w, src.c), dst.w);
     auto vertical   = Coefficients(reinterpret_cast<float *>(horizontal.count + dst.w), dst.h);
-    if (cubic)
+    if (prepareCoefficients)
     {
-        PrepareAACoefficients<true><<<(dst.w + dst.h + 255) / 256, 256, 0, stream>>>(src, dst, horizontal, vertical);
+        if (cubic)
+        {
+            PrepareAACoefficients<true>
+                <<<(dst.w + dst.h + 255) / 256, 256, 0, stream>>>(src, dst, horizontal, vertical);
+        }
+        else
+        {
+            PrepareAACoefficients<false>
+                <<<(dst.w + dst.h + 255) / 256, 256, 0, stream>>>(src, dst, horizontal, vertical);
+        }
+        NVCV_CHECK_THROW(cudaGetLastError());
     }
-    else
-    {
-        PrepareAACoefficients<false><<<(dst.w + dst.h + 255) / 256, 256, 0, stream>>>(src, dst, horizontal, vertical);
-    }
-    NVCV_CHECK_THROW(cudaGetLastError());
-    int rowSize = dst.w * (Planar ? 1 : src.c);
-    int planes  = src.n * (Planar ? src.c : 1);
+    int  rowSize    = dst.w * (Planar ? 1 : src.c);
+    int  planes     = src.n * (Planar ? src.c : 1);
+    bool contiguous = Planar ? dst.sx == sizeof(T) : dst.sc == sizeof(T) && dst.sx == dst.c * sizeof(T);
+    bool packed     = contiguous && reinterpret_cast<uintptr_t>(scratch) % alignof(float4) == 0 && rowSize % 4 == 0
+               && reinterpret_cast<uintptr_t>(dst.data) % alignof(PixelVector<T>) == 0
+               && dst.sy % alignof(PixelVector<T>) == 0 && dst.sn % alignof(PixelVector<T>) == 0
+               && (!Planar || dst.sc % alignof(PixelVector<T>) == 0);
+    bool separate = UseSeparateCubicAA<T, Planar>(src, dst, cubic, packed);
+    if constexpr (!Planar)
+        if (TryFusedPixelAA<T>(stream, src, dst, horizontal, vertical, cubic))
+            return;
+    if constexpr (Planar)
+        if (!separate && src.c == 1 && TryFusedPixelAA<T>(stream, src, dst, horizontal, vertical, cubic))
+            return;
+    if constexpr (
+        Planar
+        && (std::is_same_v<
+                T, uint16_t> || std::is_same_v<T, int16_t> || std::is_same_v<T, __half> || std::is_same_v<T, float>))
+        if (!separate && TryFusedPlanarPixelAA<T>(stream, src, dst, horizontal, vertical, cubic))
+            return;
     if (TryFusedAA<T, Planar>(stream, src, dst, horizontal, vertical, cubic, planes))
     {
         return;
@@ -1374,12 +1878,9 @@ static void LaunchAA(cudaStream_t stream, View src, View dst, float *scratch, bo
     HorizontalAA<T, Planar><<<horizontalGrid, dim3(32, 4), 0, stream>>>(src, dst.w, scratch, horizontal);
     NVCV_CHECK_THROW(cudaGetLastError());
     dim3 verticalGrid((static_cast<uint64_t>(rowSize) + 511) / 512, dst.h, planes);
-    bool contiguous = Planar ? dst.sx == sizeof(T) : dst.sc == sizeof(T) && dst.sx == dst.c * sizeof(T);
-    if (contiguous && reinterpret_cast<uintptr_t>(scratch) % alignof(float4) == 0 && rowSize % 4 == 0
-        && reinterpret_cast<uintptr_t>(dst.data) % alignof(PixelVector<T>) == 0 && dst.sy % alignof(PixelVector<T>) == 0
-        && dst.sn % alignof(PixelVector<T>) == 0 && (!Planar || dst.sc % alignof(PixelVector<T>) == 0))
+    if (packed)
     {
-        if (src.h > dst.h && dst.h > 1)
+        if (src.h > dst.h && dst.h > 1 && !UseUnpairedLinearAA<T, Planar>(src, cubic))
         {
             verticalGrid.y = (dst.h + 1) / 2;
             VerticalAAPairedPacked<T, Planar><<<verticalGrid, 128, 0, stream>>>(scratch, src.h, dst, vertical);
@@ -1424,6 +1925,18 @@ static void LaunchCubicInterleavedU8(cudaStream_t stream, View src, View dst)
     dim3 grid(xBlocks,
               std::min<int64_t>(dst.h, std::max<int64_t>(1, 2048 / std::max<int64_t>(1, int64_t{xBlocks} * dst.n))),
               src.n);
+    if (src.h <= int64_t{dst.h} * 4 && dst.h >= 2 && (src.c == 3 || src.c == 4))
+    {
+        grid.y = std::min<int64_t>((int64_t{dst.h} + 1) / 2, grid.y);
+        if (src.c == 3)
+            CubicInterleavedRowPairU8<3, false><<<grid, threads, 0, stream>>>(src, dst);
+        else if (VectorPixels(src) && VectorPixels(dst))
+            CubicInterleavedRowPairU8<4, true><<<grid, threads, 0, stream>>>(src, dst);
+        else
+            CubicInterleavedRowPairU8<4, false><<<grid, threads, 0, stream>>>(src, dst);
+        NVCV_CHECK_THROW(cudaGetLastError());
+        return;
+    }
     if (src.c == 1)
         CubicInterleavedU8<1, false><<<grid, threads, 0, stream>>>(src, dst);
     else if (src.c == 2)
@@ -1438,6 +1951,16 @@ static void LaunchCubicInterleavedU8(cudaStream_t stream, View src, View dst)
 }
 
 template<class T>
+static bool UseCubicInterleavedRowPairT(const View &src, const View &dst)
+{
+    if constexpr (sizeof(T) != 2 && !std::is_same_v<T, float>)
+        return false;
+    return (src.c == 3 || src.c == 4) && src.h != dst.h && src.w != dst.w && src.h <= int64_t{dst.h} * 4 && dst.h >= 2
+        && static_cast<uint64_t>(src.w) * src.c * sizeof(T) <= std::numeric_limits<uint32_t>::max()
+        && static_cast<uint64_t>(dst.w) * src.c * sizeof(T) <= std::numeric_limits<uint32_t>::max();
+}
+
+template<class T>
 static void LaunchCubicInterleavedT(cudaStream_t stream, View src, View dst)
 {
     int  threads = CubicThreads(dst.w);
@@ -1445,6 +1968,19 @@ static void LaunchCubicInterleavedT(cudaStream_t stream, View src, View dst)
     dim3 grid(xBlocks,
               std::min<int64_t>(dst.h, std::max<int64_t>(1, 2048 / std::max<int64_t>(1, int64_t{xBlocks} * dst.n))),
               src.n);
+    if constexpr (sizeof(T) == 2 || std::is_same_v<T, float>)
+    {
+        if (UseCubicInterleavedRowPairT<T>(src, dst))
+        {
+            grid.y = std::min<int64_t>((int64_t{dst.h} + 1) / 2, grid.y);
+            if (src.c == 3)
+                CubicInterleavedRowPairT<T, 3><<<grid, threads, 0, stream>>>(src, dst);
+            else
+                CubicInterleavedRowPairT<T, 4><<<grid, threads, 0, stream>>>(src, dst);
+            NVCV_CHECK_THROW(cudaGetLastError());
+            return;
+        }
+    }
     bool reuse = int64_t{dst.h} * dst.w >= 720 * 1280;
     if (src.c == 3)
     {
@@ -1453,7 +1989,7 @@ static void LaunchCubicInterleavedT(cudaStream_t stream, View src, View dst)
         else
             CubicInterleavedT<T, 3><<<grid, threads, 0, stream>>>(src, dst);
     }
-    else
+    else if constexpr (!std::is_same_v<T, float>)
     {
         if (reuse)
             CubicInterleavedT<T, 4, true><<<grid, threads, 0, stream>>>(src, dst);
@@ -1466,6 +2002,13 @@ static void LaunchCubicInterleavedT(cudaStream_t stream, View src, View dst)
 template<class T>
 static bool LaunchCubicBatchT(cudaStream_t stream, const std::vector<ViewPair> &images)
 {
+    // Preflight all packets before launching: a late scalar case must not replay
+    // earlier images.
+    if (std::any_of(images.begin(), images.end(),
+                    [](const ViewPair &image) { return UseScalarCubic<T>(image.src, image.dst); }))
+    {
+        return false;
+    }
     if (images[0].src.c < 3 || (std::is_same_v<T, float> && images[0].src.c == 4))
     {
         return false;
@@ -1490,6 +2033,23 @@ static bool LaunchCubicBatchT(cudaStream_t stream, const std::vector<ViewPair> &
                       count);
             int  channels = images[first].src.c;
             bool reuse    = int64_t{height} * width >= 720 * 1280;
+            if constexpr (sizeof(T) == 2 || std::is_same_v<T, float>)
+            {
+                bool rowPair = true;
+                for (int sample = 0; sample < count; ++sample)
+                    rowPair = rowPair
+                           && UseCubicInterleavedRowPairT<T>(packet.images[sample].src, packet.images[sample].dst);
+                if (rowPair)
+                {
+                    grid.y = std::min<int64_t>((int64_t{height} + 1) / 2, grid.y);
+                    if (channels == 3)
+                        CubicInterleavedRowPairBatchT<T, 3><<<grid, threads, 0, stream>>>(packet);
+                    else
+                        CubicInterleavedRowPairBatchT<T, 4><<<grid, threads, 0, stream>>>(packet);
+                    NVCV_CHECK_THROW(cudaGetLastError());
+                    continue;
+                }
+            }
             if (channels == 3)
             {
                 if (reuse)
@@ -1497,7 +2057,7 @@ static bool LaunchCubicBatchT(cudaStream_t stream, const std::vector<ViewPair> &
                 else
                     CubicInterleavedBatchT<T, 3, false><<<grid, threads, 0, stream>>>(packet);
             }
-            else
+            else if constexpr (!std::is_same_v<T, float>)
             {
                 if (reuse)
                     CubicInterleavedBatchT<T, 4, true><<<grid, threads, 0, stream>>>(packet);
@@ -1510,9 +2070,205 @@ static bool LaunchCubicBatchT(cudaStream_t stream, const std::vector<ViewPair> &
     return true;
 }
 
-static bool LaunchBatch(cudaStream_t stream, const std::vector<ViewPair> &images, nvcv::DataType dtype,
-                        NVCVInterpolationType interpolation, bool antialias)
+template<class T, bool Cubic>
+static bool LaunchScalarFilteredBatch(cudaStream_t stream, const std::vector<ViewPair> &images);
+static bool LaunchLinearBatchU8(cudaStream_t stream, const std::vector<ViewPair> &images);
+template<class T>
+static bool LaunchLinearBatchT(cudaStream_t stream, const std::vector<ViewPair> &images);
+
+template<class T, int Channels>
+static bool TryFusedPixelAABatch(cudaStream_t stream, const std::vector<ViewPair> &images, float *scratch, bool cubic)
 {
+    constexpr int kTileRows = 16;
+    const auto   &first     = images[0];
+    if (first.dst.h > 65535 * kTileRows || first.src.c != Channels
+        || 2 * static_cast<int64_t>(first.src.w) > 7 * static_cast<int64_t>(first.dst.w)
+        || first.dst.w > std::numeric_limits<int>::max() / Channels
+        || std::any_of(images.begin(), images.end(),
+                       [](const ViewPair &image)
+                       {
+                           return image.src.sx != Channels * sizeof(T) || image.dst.sx != Channels * sizeof(T)
+                               || (Channels != 1 && (image.src.sc != sizeof(T) || image.dst.sc != sizeof(T)));
+                       }))
+        return false;
+    size_t sharedBytes = FusedSpan(kTileRows, first.src.h, first.dst.h, cubic) * (32 * Channels * sizeof(float));
+    if (sharedBytes > 48 * 1024)
+        return false;
+    auto horizontal = Coefficients(scratch + Elements(1, first.src.h, first.dst.w, Channels), first.dst.w);
+    auto vertical   = Coefficients(reinterpret_cast<float *>(horizontal.count + first.dst.w), first.dst.h);
+    if (cubic)
+        PrepareAACoefficients<true>
+            <<<(first.dst.w + first.dst.h + 255) / 256, 256, 0, stream>>>(first.src, first.dst, horizontal, vertical);
+    else
+        PrepareAACoefficients<false>
+            <<<(first.dst.w + first.dst.h + 255) / 256, 256, 0, stream>>>(first.src, first.dst, horizontal, vertical);
+    NVCV_CHECK_THROW(cudaGetLastError());
+    for (size_t firstIndex = 0; firstIndex < images.size(); firstIndex += kBatchPacketCapacity)
+    {
+        int         count = static_cast<int>(std::min<size_t>(kBatchPacketCapacity, images.size() - firstIndex));
+        BatchPacket packet{};
+        for (int sample = 0; sample < count; ++sample) packet.images[sample] = images[firstIndex + sample];
+        dim3 grid((static_cast<uint64_t>(first.dst.w) + 31) / 32,
+                  (static_cast<uint64_t>(first.dst.h) + kTileRows - 1) / kTileRows, count);
+        bool launched = false;
+        if constexpr (Channels == 4 && std::is_same_v<T, float>)
+        {
+            bool packed
+                = std::all_of(images.begin() + firstIndex, images.begin() + firstIndex + count,
+                              [](const ViewPair &image)
+                              {
+                                  return reinterpret_cast<uintptr_t>(image.src.data) % alignof(PixelVector<T>) == 0
+                                      && image.src.sy % alignof(PixelVector<T>) == 0;
+                              });
+            if (packed)
+            {
+                FusedPixelAABatch<T, Channels, 2, true>
+                    <<<grid, dim3(32, 4), sharedBytes, stream>>>(packet, horizontal, vertical, kTileRows);
+                launched = true;
+            }
+        }
+        if (!launched)
+            FusedPixelAABatch<T, Channels, 2>
+                <<<grid, dim3(32, 4), sharedBytes, stream>>>(packet, horizontal, vertical, kTileRows);
+        NVCV_CHECK_THROW(cudaGetLastError());
+    }
+    return true;
+}
+
+template<class T>
+static void LaunchUniformAABatch(cudaStream_t stream, const std::vector<ViewPair> &images, float *scratch, bool cubic)
+{
+    if (images[0].src.c == 1 && TryFusedPixelAABatch<T, 1>(stream, images, scratch, cubic))
+        return;
+    if constexpr (
+        std::is_same_v<
+            T,
+            uint8_t> || std::is_same_v<T, uint16_t> || std::is_same_v<T, int16_t> || std::is_same_v<T, __half> || std::is_same_v<T, float>)
+        if ((images[0].src.c == 3 && TryFusedPixelAABatch<T, 3>(stream, images, scratch, cubic))
+            || (images[0].src.c == 4 && TryFusedPixelAABatch<T, 4>(stream, images, scratch, cubic)))
+            return;
+    bool prepareCoefficients = true;
+    for (const auto &image : images)
+    {
+        if (image.src.sx == sizeof(T) && image.dst.sx == sizeof(T))
+            LaunchAA<T, true>(stream, image.src, image.dst, scratch, cubic, prepareCoefficients);
+        else
+            LaunchAA<T, false>(stream, image.src, image.dst, scratch, cubic, prepareCoefficients);
+        prepareCoefficients = false;
+    }
+}
+
+static bool LaunchUniformAABatch(cudaStream_t stream, const std::vector<ViewPair> &images, nvcv::DataType dtype,
+                                 const Workspace &workspace, NVCVInterpolationType interpolation)
+{
+    bool        cubic = interpolation == NVCV_INTERP_CUBIC;
+    const auto &first = images[0];
+    if (images.size() < 2 || IsNearest(interpolation)
+        || !CanUseAACoefficients(first.src.h, first.src.w, first.dst.h, first.dst.w, cubic)
+        || std::any_of(images.begin(), images.end(),
+                       [&first](const ViewPair &image)
+                       {
+                           return image.src.h != first.src.h || image.src.w != first.src.w || image.dst.h != first.dst.h
+                               || image.dst.w != first.dst.w || image.src.c != first.src.c;
+                       }))
+    {
+        return false;
+    }
+    if (IntegratedDevice())
+    {
+        return false;
+    }
+    auto *scratch = static_cast<float *>(workspace.cudaMem.data);
+    if (dtype == nvcv::TYPE_U8)
+        LaunchUniformAABatch<uint8_t>(stream, images, scratch, cubic);
+    else if (dtype == nvcv::TYPE_U16)
+        LaunchUniformAABatch<uint16_t>(stream, images, scratch, cubic);
+    else if (dtype == nvcv::TYPE_S16)
+        LaunchUniformAABatch<int16_t>(stream, images, scratch, cubic);
+    else if (dtype == nvcv::TYPE_F16)
+        LaunchUniformAABatch<__half>(stream, images, scratch, cubic);
+    else
+        LaunchUniformAABatch<float>(stream, images, scratch, cubic);
+    return true;
+}
+
+static bool LaunchCubicRowPairBatchU8(cudaStream_t stream, const std::vector<ViewPair> &images)
+{
+    int channels = images[0].src.c;
+    if ((channels != 3 && channels != 4)
+        || std::any_of(images.begin(), images.end(),
+                       [](const ViewPair &image) { return image.src.h > int64_t{image.dst.h} * 4 || image.dst.h < 2; }))
+        return false;
+    for (size_t first = 0; first < images.size(); first += kBatchPacketCapacity)
+    {
+        int         count = static_cast<int>(std::min<size_t>(kBatchPacketCapacity, images.size() - first));
+        BatchPacket packet{};
+        int         width  = 0;
+        int         height = 0;
+        bool        vector = true;
+        for (int sample = 0; sample < count; ++sample)
+        {
+            packet.images[sample] = images[first + sample];
+            width                 = std::max(width, packet.images[sample].dst.w);
+            height                = std::max(height, packet.images[sample].dst.h);
+            vector = vector && VectorPixels(packet.images[sample].src) && VectorPixels(packet.images[sample].dst);
+        }
+        int      threads = CubicThreads(width);
+        uint64_t columns = (static_cast<uint64_t>(width) + threads - 1) / threads;
+        dim3 grid(columns, std::min<int64_t>((int64_t{height} + 1) / 2, std::max<int64_t>(1, 2048 / (columns * count))),
+                  count);
+        if (channels == 3)
+            CubicInterleavedRowPairBatchU8<3, false><<<grid, threads, 0, stream>>>(packet);
+        else if (vector)
+            CubicInterleavedRowPairBatchU8<4, true><<<grid, threads, 0, stream>>>(packet);
+        else
+            CubicInterleavedRowPairBatchU8<4, false><<<grid, threads, 0, stream>>>(packet);
+        NVCV_CHECK_THROW(cudaGetLastError());
+    }
+    return true;
+}
+
+static bool LaunchBatch(cudaStream_t stream, const std::vector<ViewPair> &images, nvcv::DataType dtype,
+                        const Workspace &workspace, NVCVInterpolationType interpolation, bool antialias)
+{
+    if (antialias && LaunchUniformAABatch(stream, images, dtype, workspace, interpolation))
+    {
+        return true;
+    }
+    if (images.size() >= 2 && interpolation == NVCV_INTERP_LINEAR && !antialias && dtype == nvcv::TYPE_U8
+        && LaunchLinearBatchU8(stream, images))
+    {
+        return true;
+    }
+    if (images.size() >= 2 && !antialias && images[0].src.c == 1
+        && (interpolation == NVCV_INTERP_LINEAR || interpolation == NVCV_INTERP_CUBIC))
+    {
+        bool cubic = interpolation == NVCV_INTERP_CUBIC;
+        if (dtype == nvcv::TYPE_U16)
+            return cubic ? LaunchScalarFilteredBatch<uint16_t, true>(stream, images)
+                         : LaunchScalarFilteredBatch<uint16_t, false>(stream, images);
+        if (dtype == nvcv::TYPE_S16)
+            return cubic ? LaunchScalarFilteredBatch<int16_t, true>(stream, images)
+                         : LaunchScalarFilteredBatch<int16_t, false>(stream, images);
+        if (dtype == nvcv::TYPE_F16 || dtype == nvcv::TYPE_F32)
+        {
+            // Floating identity preserves every payload bit through the gather path.
+            if (std::any_of(images.begin(), images.end(),
+                            [](const ViewPair &image)
+                            { return image.src.h == image.dst.h && image.src.w == image.dst.w; }))
+                return false;
+            if (dtype == nvcv::TYPE_F16)
+                return cubic ? LaunchScalarFilteredBatch<__half, true>(stream, images)
+                             : LaunchScalarFilteredBatch<__half, false>(stream, images);
+            return cubic ? LaunchScalarFilteredBatch<float, true>(stream, images)
+                         : LaunchScalarFilteredBatch<float, false>(stream, images);
+        }
+    }
+    if (images.size() >= 2 && interpolation == NVCV_INTERP_LINEAR && !antialias && images[0].src.c == 3)
+    {
+        if (dtype == nvcv::TYPE_F16 && LaunchLinearBatchT<__half>(stream, images))
+            return true;
+    }
     bool nearest = IsNearest(interpolation);
     if (images.size() < 2 || (!nearest && (interpolation != NVCV_INTERP_CUBIC || antialias)))
     {
@@ -1558,6 +2314,8 @@ static bool LaunchBatch(cudaStream_t stream, const std::vector<ViewPair> &images
         }
         return true;
     }
+    if (dtype == nvcv::TYPE_U8 && LaunchCubicRowPairBatchU8(stream, images))
+        return true;
     if (dtype == nvcv::TYPE_U16)
         return LaunchCubicBatchT<uint16_t>(stream, images);
     if (dtype == nvcv::TYPE_S16)
@@ -1619,18 +2377,9 @@ __device__ float FixedHorizontal(View src, int sample, int row, int column, int 
     return value;
 }
 
-template<class T, bool Cubic, bool Planar>
-__global__ void FilterNonAA(View src, View dst)
+template<class T, bool Cubic, bool Planar, class Output = T>
+__device__ __forceinline__ void FilterNonAAPixel(View src, View dst, int sample, int channel, int column)
 {
-    uint64_t scalar   = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    int      channels = Planar ? 1 : dst.c;
-    if (scalar >= static_cast<uint64_t>(dst.w) * channels)
-    {
-        return;
-    }
-    int   sample  = Planar ? blockIdx.z / dst.c : blockIdx.z;
-    int   channel = Planar ? blockIdx.z % dst.c : scalar % channels;
-    int   column  = scalar / channels;
     int   indices[Cubic ? 4 : 2];
     float weights[Cubic ? 4 : 2];
     bool  identityWidth = src.w == dst.w;
@@ -1662,8 +2411,23 @@ __global__ void FilterNonAA(View src, View dst)
                 value += vertical.weight(vertical.first + tap) * horizontal;
             }
         }
-        *reinterpret_cast<T *>(dst.ptr(sample, row, column, channel)) = StoreValue<T>(value);
+        *reinterpret_cast<Output *>(dst.ptr(sample, row, column, channel)) = StoreValue<Output>(value);
     }
+}
+
+template<class T, bool Cubic, bool Planar, class Output = T>
+__global__ void FilterNonAA(View src, View dst)
+{
+    uint64_t scalar   = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int      channels = Planar ? 1 : dst.c;
+    if (scalar >= static_cast<uint64_t>(dst.w) * channels)
+    {
+        return;
+    }
+    int sample  = Planar ? blockIdx.z / dst.c : blockIdx.z;
+    int channel = Planar ? blockIdx.z % dst.c : scalar % channels;
+    int column  = scalar / channels;
+    FilterNonAAPixel<T, Cubic, Planar, Output>(src, dst, sample, channel, column);
 }
 
 template<class T, int V>
@@ -1672,11 +2436,157 @@ struct alignas(sizeof(T) * V) Pack
     T values[V];
 };
 
-// Planar resize of both axes: V adjacent outputs per thread share one packed store and 32-bit row offsets; each
+template<class T, bool Cubic>
+__device__ __forceinline__ void ScalarFilteredBatchPackedValues(const BatchPacket &packet)
+{
+    constexpr int V   = 2;
+    const View   &src = packet.images[blockIdx.z].src;
+    const View   &dst = packet.images[blockIdx.z].dst;
+    bool packed = reinterpret_cast<uintptr_t>(dst.data) % sizeof(Pack<T, V>) == 0 && dst.sy % sizeof(Pack<T, V>) == 0;
+    constexpr int K      = Cubic ? 4 : 2;
+    uint64_t      scalar = (static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x) * V;
+    if (scalar >= static_cast<uint64_t>(dst.w))
+    {
+        return;
+    }
+    int   column = static_cast<int>(scalar);
+    int   offsets[V][K];
+    float weights[V][K];
+#pragma unroll
+    for (int v = 0; v < V; ++v)
+    {
+        Taps horizontal = MakeTaps(min(column + v, dst.w - 1), src.w, dst.w, Cubic, false);
+#pragma unroll
+        for (int tap = 0; tap < K; ++tap)
+        {
+            offsets[v][tap] = ClampIndex(horizontal.first + tap, src.w) * static_cast<int>(sizeof(T));
+            weights[v][tap] = horizontal.exactWeight(horizontal.first + tap);
+        }
+    }
+    const unsigned char *in    = src.data;
+    unsigned char       *out   = dst.data + scalar * sizeof(T);
+    bool                 whole = packed && scalar + V <= static_cast<uint64_t>(dst.w);
+    for (int64_t row = blockIdx.y; row < dst.h; row += gridDim.y)
+    {
+        Taps  vertical = MakeTaps(row, src.h, dst.h, Cubic, false);
+        float value[V];
+#pragma unroll
+        for (int v = 0; v < V; ++v)
+        {
+            value[v] = 0.0f;
+        }
+#pragma unroll
+        for (int tap = 0; tap < K; ++tap)
+        {
+            const unsigned char *line   = in + ClampIndex(vertical.first + tap, src.h) * src.sy;
+            float                weight = vertical.exactWeight(vertical.first + tap);
+#pragma unroll
+            for (int v = 0; v < V; ++v)
+            {
+                float horizontal = 0.0f;
+#pragma unroll
+                for (int k = 0; k < K; ++k)
+                {
+                    horizontal = __fmaf_rn(weights[v][k], ToFloat(*reinterpret_cast<const T *>(line + offsets[v][k])),
+                                           horizontal);
+                }
+                value[v] = __fmaf_rn(weight, horizontal, value[v]);
+            }
+        }
+        unsigned char *pixel = out + row * dst.sy;
+        if (whole)
+        {
+            Pack<T, V> pack;
+#pragma unroll
+            for (int v = 0; v < V; ++v)
+            {
+                pack.values[v] = StoreValue<T>(value[v]);
+            }
+            *reinterpret_cast<Pack<T, V> *>(pixel) = pack;
+        }
+        else
+        {
+#pragma unroll
+            for (int v = 0; v < V; ++v)
+            {
+                if (scalar + v < static_cast<uint64_t>(dst.w))
+                {
+                    reinterpret_cast<T *>(pixel)[v] = StoreValue<T>(value[v]);
+                }
+            }
+        }
+    }
+}
+
+template<class T, bool Cubic>
+__global__ void ScalarFilteredBatchPacked(const __grid_constant__ BatchPacket packet)
+{
+    ScalarFilteredBatchPackedValues<T, Cubic>(packet);
+}
+
+template<class T>
+__global__ __launch_bounds__(256, 4) void ScalarCubicBatchPackedRegcap(const __grid_constant__ BatchPacket packet)
+{
+    ScalarFilteredBatchPackedValues<T, true>(packet);
+}
+
+template<class T, bool Cubic>
+__global__ void ScalarFilteredBatch(const __grid_constant__ BatchPacket packet)
+{
+    const auto &image  = packet.images[blockIdx.z];
+    uint64_t    column = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (column < static_cast<uint64_t>(image.dst.w))
+    {
+        FilterNonAAPixel<T, Cubic, true>(image.src, image.dst, 0, 0, column);
+    }
+}
+
+template<class T, bool Cubic>
+static bool LaunchScalarFilteredBatch(cudaStream_t stream, const std::vector<ViewPair> &images)
+{
+    for (size_t first = 0; first < images.size(); first += kBatchPacketCapacity)
+    {
+        int         count = static_cast<int>(std::min<size_t>(kBatchPacketCapacity, images.size() - first));
+        BatchPacket packet{};
+        int         width  = 0;
+        int         height = 0;
+        bool        packed = true;
+        for (int sample = 0; sample < count; ++sample)
+        {
+            packet.images[sample] = images[first + sample];
+            const auto &image     = packet.images[sample];
+            width                 = std::max(width, image.dst.w);
+            height                = std::max(height, image.dst.h);
+            packed = packed && image.src.sx == sizeof(T) && image.dst.sx == sizeof(T) && image.src.h != image.dst.h
+                  && image.src.w != image.dst.w
+                  && static_cast<uint64_t>(image.src.w) * sizeof(T) <= std::numeric_limits<int>::max();
+        }
+        uint64_t rowSize = packed ? (static_cast<uint64_t>(width) + 1) / 2 : width;
+        int      threads = rowSize <= 32 ? 32 : (rowSize <= 64 ? 64 : (rowSize <= 128 ? 128 : 256));
+        uint64_t columns = (rowSize + threads - 1) / threads;
+        uint64_t blocks  = columns * count;
+        uint64_t target  = count >= 16 && static_cast<uint64_t>(height) >= (8192 + blocks - 1) / blocks ? 8192 : 2048;
+        dim3     grid(columns, std::min<uint64_t>(height, std::max<uint64_t>(1, target / blocks)), count);
+        if (packed)
+        {
+            if constexpr (Cubic)
+                ScalarCubicBatchPackedRegcap<T><<<grid, threads, 0, stream>>>(packet);
+            else
+                ScalarFilteredBatchPacked<T, Cubic><<<grid, threads, 0, stream>>>(packet);
+        }
+        else
+            ScalarFilteredBatch<T, Cubic><<<grid, threads, 0, stream>>>(packet);
+        NVCV_CHECK_THROW(cudaGetLastError());
+    }
+    return true;
+}
+
+// Planar resize of both axes: V adjacent outputs per thread share one packed store and 64-bit row offsets; each
 // output uses the exact FilterNonAA arithmetic (same taps, ascending horizontal-then-vertical fp32 sums).
-template<class T, bool Cubic, int V>
+template<class T, bool Cubic, int V, bool WideSpatial = false>
 __global__ void FilterPlanarNonAA(View src, View dst, bool packed)
 {
+    using RowType        = std::conditional_t<WideSpatial, tvresize_index::RowIndex, int>;
     constexpr int K      = Cubic ? 4 : 2;
     int           column = (blockIdx.x * blockDim.x + threadIdx.x) * V;
     if (column >= dst.w)
@@ -1698,10 +2608,10 @@ __global__ void FilterPlanarNonAA(View src, View dst, bool packed)
             weights[v][tap] = horizontal.weight(horizontal.first + tap);
         }
     }
-    const unsigned char *in    = src.data + sample * src.sn + channel * src.sc;
-    unsigned char       *out   = dst.data + sample * dst.sn + channel * dst.sc + column * sizeof(T);
-    bool                 whole = packed && column + V <= dst.w;
-    for (int row = blockIdx.y; row < dst.h; row += gridDim.y)
+    const unsigned char *in  = src.data + sample * src.sn + channel * src.sc;
+    unsigned char       *out = dst.data + sample * dst.sn + channel * dst.sc + column * sizeof(T);
+    bool whole = WideSpatial ? tvresize_index::WholeVector<V>(packed, dst.w, column) : packed && column + V <= dst.w;
+    for (RowType row = blockIdx.y; row < dst.h; row += gridDim.y)
     {
         Taps  vertical = MakeTaps(row, src.h, dst.h, Cubic, false);
         float value[V];
@@ -1727,7 +2637,7 @@ __global__ void FilterPlanarNonAA(View src, View dst, bool packed)
                 value[v] += weight * horizontal;
             }
         }
-        unsigned char *pixel = out + row * dst.sy;
+        unsigned char *pixel = out + static_cast<int32_t>(row) * dst.sy;
         if (whole)
         {
             Pack<T, V> pack;
@@ -1750,6 +2660,15 @@ __global__ void FilterPlanarNonAA(View src, View dst, bool packed)
             }
         }
     }
+}
+
+template<class T, bool Cubic, int V>
+static void LaunchFilterPlanarNonAA(cudaStream_t stream, View src, View dst, bool packed, dim3 grid, int threads)
+{
+    if (tvresize_index::SignedSpatialDomain<V>(dst.h, dst.w, grid.y))
+        FilterPlanarNonAA<T, Cubic, V><<<grid, threads, 0, stream>>>(src, dst, packed);
+    else
+        FilterPlanarNonAA<T, Cubic, V, true><<<grid, threads, 0, stream>>>(src, dst, packed);
 }
 
 template<int Channels, bool Vector>
@@ -1778,17 +2697,16 @@ __device__ __forceinline__ void LinearRow(const uint8_t *in, bool identity, cons
 
 // Callers guarantee w * Channels fits in int, so column byte offsets stay 32-bit.
 template<int Channels, bool Vector>
-__global__ __launch_bounds__(256) void LinearInterleavedU8(View src, View dst)
+__device__ __forceinline__ void LinearInterleavedValues(View src, View dst, const uint8_t *source, uint8_t *destination)
 {
-    int column = blockIdx.x * blockDim.x + threadIdx.x;
-    if (column >= dst.w)
+    uint64_t scalar = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (scalar >= static_cast<uint64_t>(dst.w))
         return;
-
-    const uint8_t *source      = src.data + blockIdx.z * src.sn;
-    uint8_t       *destination = dst.data + blockIdx.z * dst.sn + static_cast<uint32_t>(column) * Channels;
-    uint32_t       offsets[2]  = {static_cast<uint32_t>(column) * Channels, 0};
-    float          weights[2];
-    bool           identityWidth = src.w == dst.w;
+    int column = static_cast<int>(scalar);
+    destination += static_cast<uint32_t>(column) * Channels;
+    uint32_t offsets[2] = {static_cast<uint32_t>(column) * Channels, 0};
+    float    weights[2];
+    bool     identityWidth = src.w == dst.w;
     if (!identityWidth)
     {
         Taps horizontal = MakeTaps(column, src.w, dst.w, false, false);
@@ -1827,7 +2745,77 @@ __global__ __launch_bounds__(256) void LinearInterleavedU8(View src, View dst)
 }
 
 template<class T, int Channels>
-__global__ void LinearInterleavedT(View src, View dst)
+__device__ __forceinline__ void LinearInterleavedRowPairValuesT(View src, View dst)
+{
+    uint64_t scalar = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (scalar >= static_cast<uint64_t>(dst.w))
+        return;
+    int      column     = static_cast<int>(scalar);
+    Taps     horizontal = MakeTaps(column, src.w, dst.w, false, false);
+    float    weights[2];
+    uint32_t offsets[2];
+#pragma unroll
+    for (int tap = 0; tap < 2; ++tap)
+    {
+        weights[tap] = horizontal.exactWeight(horizontal.first + tap);
+        offsets[tap] = static_cast<uint32_t>(ClampIndex(horizontal.first + tap, src.w)) * Channels * sizeof(T);
+    }
+    const uint8_t *source      = src.data;
+    uint8_t       *destination = dst.data + static_cast<uint32_t>(column) * Channels * sizeof(T);
+    for (int64_t row = int64_t{blockIdx.y} * 2; row < dst.h; row += int64_t{gridDim.y} * 2)
+    {
+        Taps  first  = MakeTaps(row, src.h, dst.h, false, false);
+        Taps  second = MakeTaps(min(row + 1, int64_t{dst.h - 1}), src.h, dst.h, false, false);
+        float value[2][Channels]{};
+        for (int64_t iy = first.first; iy < second.end; ++iy)
+        {
+            if (iy >= first.end && iy < second.first)
+                continue;
+            const uint8_t *line = source + ClampIndex(iy, src.h) * src.sy;
+            float          h[Channels]{};
+#pragma unroll
+            for (int tap = 0; tap < 2; ++tap)
+            {
+                float pixels[Channels];
+#pragma unroll
+                for (int c = 0; c < Channels; ++c)
+                    pixels[c] = ToFloat(reinterpret_cast<const T *>(line + offsets[tap])[c]);
+#pragma unroll
+                for (int c = 0; c < Channels; ++c) h[c] = __fmaf_rn(weights[tap], pixels[c], h[c]);
+            }
+            if (iy < first.end)
+            {
+                float weight = first.exactWeight(iy);
+#pragma unroll
+                for (int c = 0; c < Channels; ++c) value[0][c] = __fmaf_rn(weight, h[c], value[0][c]);
+            }
+            if (iy >= second.first)
+            {
+                float weight = second.exactWeight(iy);
+#pragma unroll
+                for (int c = 0; c < Channels; ++c) value[1][c] = __fmaf_rn(weight, h[c], value[1][c]);
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < Channels; ++c)
+        {
+            reinterpret_cast<T *>(destination + row * dst.sy)[c] = StoreValue<T>(value[0][c]);
+            if (row + 1 < dst.h)
+                reinterpret_cast<T *>(destination + (row + 1) * dst.sy)[c] = StoreValue<T>(value[1][c]);
+        }
+    }
+}
+
+template<class T, int Channels>
+__global__ void LinearInterleavedRowPairT(View src, View dst)
+{
+    src.data += blockIdx.z * src.sn;
+    dst.data += blockIdx.z * dst.sn;
+    LinearInterleavedRowPairValuesT<T, Channels>(src, dst);
+}
+
+template<class T, int Channels>
+__device__ __forceinline__ void LinearInterleavedValuesT(View src, View dst, int sample)
 {
     int column = blockIdx.x * blockDim.x + threadIdx.x;
     if (column >= dst.w)
@@ -1866,22 +2854,138 @@ __global__ void LinearInterleavedT(View src, View dst)
             float value = 0.0f;
             if (src.h == dst.h)
             {
-                value
-                    = FixedHorizontal<T, false>(src, blockIdx.z, row, column, channel, identityWidth, indices, weights);
+                value = FixedHorizontal<T, false>(src, sample, row, column, channel, identityWidth, indices, weights);
             }
             else
             {
 #pragma unroll
                 for (int tap = 0; tap < 2; ++tap)
                 {
-                    float h = FixedHorizontal<T, false>(src, blockIdx.z, verticalIndices[tap], column, channel,
+                    float h = FixedHorizontal<T, false>(src, sample, verticalIndices[tap], column, channel,
                                                         identityWidth, indices, weights);
                     value += verticalWeights[tap] * h;
                 }
             }
-            *reinterpret_cast<T *>(dst.ptr(blockIdx.z, row, column, channel)) = StoreValue<T>(value);
+            *reinterpret_cast<T *>(dst.ptr(sample, row, column, channel)) = StoreValue<T>(value);
         }
     }
+}
+
+template<int Channels, bool Vector>
+__global__ __launch_bounds__(256) void LinearInterleavedU8(View src, View dst)
+{
+    LinearInterleavedValues<Channels, Vector>(src, dst, src.data + blockIdx.z * src.sn, dst.data + blockIdx.z * dst.sn);
+}
+
+template<int Channels, bool Vector>
+__global__ __launch_bounds__(256) void LinearInterleavedBatchU8(const __grid_constant__ BatchPacket packet)
+{
+    const auto &image = packet.images[blockIdx.z];
+    LinearInterleavedValues<Channels, Vector>(image.src, image.dst, image.src.data, image.dst.data);
+}
+
+static bool LaunchLinearBatchU8(cudaStream_t stream, const std::vector<ViewPair> &images)
+{
+    int channels = images[0].src.c;
+    if ((channels != 1 && channels != 3 && channels != 4)
+        || std::any_of(images.begin(), images.end(),
+                       [channels](const ViewPair &image)
+                       {
+                           return image.src.c != channels || image.dst.c != channels || image.src.sc != 1
+                               || image.dst.sc != 1 || image.src.sx != static_cast<uint64_t>(channels)
+                               || image.dst.sx != static_cast<uint64_t>(channels) || !NarrowRows(image.src)
+                               || !NarrowRows(image.dst);
+                       }))
+        return false;
+    for (size_t first = 0; first < images.size(); first += kBatchPacketCapacity)
+    {
+        int         count = static_cast<int>(std::min<size_t>(kBatchPacketCapacity, images.size() - first));
+        BatchPacket packet{};
+        int         width  = 0;
+        int         height = 0;
+        bool        vector = true;
+        for (int sample = 0; sample < count; ++sample)
+        {
+            packet.images[sample] = images[first + sample];
+            width                 = std::max(width, packet.images[sample].dst.w);
+            height                = std::max(height, packet.images[sample].dst.h);
+            vector = vector && VectorPixels(packet.images[sample].src) && VectorPixels(packet.images[sample].dst);
+        }
+        int      threads = CubicThreads(width);
+        uint64_t columns = (static_cast<uint64_t>(width) + threads - 1) / threads;
+        uint64_t blocks  = columns * count;
+        uint64_t target  = count >= 16 && static_cast<uint64_t>(height) >= (8192 + blocks - 1) / blocks ? 8192 : 2048;
+        dim3     grid(columns, std::min<uint64_t>(height, std::max<uint64_t>(1, target / blocks)), count);
+        if (channels == 1)
+            LinearInterleavedBatchU8<1, false><<<grid, threads, 0, stream>>>(packet);
+        else if (channels == 3)
+            LinearInterleavedBatchU8<3, false><<<grid, threads, 0, stream>>>(packet);
+        else if (vector)
+            LinearInterleavedBatchU8<4, true><<<grid, threads, 0, stream>>>(packet);
+        else
+            LinearInterleavedBatchU8<4, false><<<grid, threads, 0, stream>>>(packet);
+        NVCV_CHECK_THROW(cudaGetLastError());
+    }
+    return true;
+}
+
+template<class T, int Channels>
+__global__ void LinearInterleavedT(View src, View dst)
+{
+    LinearInterleavedValuesT<T, Channels>(src, dst, blockIdx.z);
+}
+
+template<class T>
+__global__ void LinearInterleavedBatchT(const __grid_constant__ BatchPacket packet)
+{
+    const auto &image = packet.images[blockIdx.z];
+    if constexpr (std::is_same_v<T, float>)
+    {
+        uint64_t scalar = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (scalar < static_cast<uint64_t>(image.dst.w) * 3)
+            FilterNonAAPixel<T, false, false>(image.src, image.dst, 0, scalar % 3, scalar / 3);
+    }
+    else
+    {
+        LinearInterleavedValuesT<T, 3>(image.src, image.dst, 0);
+    }
+}
+
+template<class T>
+static bool LaunchLinearBatchT(cudaStream_t stream, const std::vector<ViewPair> &images)
+{
+    // Preserve Gather's exact payloads for identity images, and finish eligibility before any packet launch.
+    if (std::any_of(images.begin(), images.end(),
+                    [](const ViewPair &image)
+                    {
+                        return image.src.c != 3 || image.dst.c != 3 || image.src.sc != sizeof(T)
+                            || image.dst.sc != sizeof(T) || image.src.sx != 3 * sizeof(T)
+                            || image.dst.sx != 3 * sizeof(T) || !NarrowRows(image.src) || !NarrowRows(image.dst)
+                            || (image.src.h == image.dst.h && image.src.w == image.dst.w);
+                    }))
+        return false;
+    for (size_t first = 0; first < images.size(); first += kBatchPacketCapacity)
+    {
+        int         count = static_cast<int>(std::min<size_t>(kBatchPacketCapacity, images.size() - first));
+        BatchPacket packet{};
+        int         width  = 0;
+        int         height = 0;
+        for (int sample = 0; sample < count; ++sample)
+        {
+            packet.images[sample] = images[first + sample];
+            width                 = std::max(width, packet.images[sample].dst.w);
+            height                = std::max(height, packet.images[sample].dst.h);
+        }
+        uint64_t rowSize = static_cast<uint64_t>(width) * (std::is_same_v<T, float> ? 3 : 1);
+        int      threads = rowSize <= 32 ? 32 : (rowSize <= 64 ? 64 : (rowSize <= 128 ? 128 : 256));
+        uint64_t columns = (rowSize + threads - 1) / threads;
+        uint64_t blocks  = columns * count;
+        uint64_t target  = count >= 16 && static_cast<uint64_t>(height) >= (8192 + blocks - 1) / blocks ? 8192 : 2048;
+        dim3     grid(columns, std::min<uint64_t>(height, std::max<uint64_t>(1, target / blocks)), count);
+        LinearInterleavedBatchT<T><<<grid, threads, 0, stream>>>(packet);
+        NVCV_CHECK_THROW(cudaGetLastError());
+    }
+    return true;
 }
 
 template<class T, bool Planar>
@@ -1894,13 +2998,15 @@ static bool LaunchNonAA(cudaStream_t stream, View src, View dst, bool cubic)
         return false;
     }
     // Scaling both planar axes packs V outputs per thread; one-axis identities keep the direct-read path.
-    constexpr int V = sizeof(T) >= 4 ? 2 : 4 / static_cast<int>(sizeof(T));
+    constexpr int V      = sizeof(T) >= 4 ? 2 : 4 / static_cast<int>(sizeof(T));
+    constexpr int CubicV = std::is_same_v<T, uint8_t> ? 2 : V;
     // Fewer than 4 planes cannot fill the GPU with V-fold fewer threads.
     bool          vectored = Planar && planes >= 4 && src.w != dst.w && src.h != dst.h
                  && static_cast<uint64_t>(src.w) * sizeof(T) <= static_cast<uint64_t>(std::numeric_limits<int>::max());
     if (vectored)
     {
-        rowSize = (rowSize + V - 1) / V;
+        int vectorWidth = cubic ? CubicV : V;
+        rowSize         = (rowSize + vectorWidth - 1) / vectorWidth;
     }
     int      threads      = rowSize <= 32 ? 32 : (rowSize <= 64 ? 64 : (rowSize <= 128 ? 128 : 256));
     int      columns      = (rowSize + threads - 1) / threads;
@@ -1910,18 +3016,19 @@ static bool LaunchNonAA(cudaStream_t stream, View src, View dst, bool cubic)
         if (cubic && src.h > dst.h && src.w > dst.w)
             targetBlocks = 4096; // Protects NCHW uchar3 cubic 1080p->720p and 4K->1080p downscales (3-15 planes).
     // Large batched/planar launches starve the SMs at 2048 blocks; per-image VarShape fallbacks (planes < 16) do not.
-    if (planes >= 16 && static_cast<uint64_t>(dst.h) >= (8192 + totalBlocks - 1) / totalBlocks)
+    if (planes >= 16 && static_cast<uint64_t>(dst.h) >= (8192 + totalBlocks - 1) / totalBlocks
+        && !(cubic && !Planar && UseScalarCubic<T>(src, dst)))
         targetBlocks = 8192;
     dim3 grid(columns, std::min<uint64_t>(dst.h, std::max<uint64_t>(1, targetBlocks / totalBlocks)), planes);
     if (vectored)
     {
-        uint64_t alignment = sizeof(Pack<T, V>);
+        uint64_t alignment = cubic ? sizeof(Pack<T, CubicV>) : sizeof(Pack<T, V>);
         bool     packed    = reinterpret_cast<uintptr_t>(dst.data) % alignment == 0 && dst.sy % alignment == 0
                    && dst.sn % alignment == 0 && dst.sc % alignment == 0;
         if (cubic)
-            FilterPlanarNonAA<T, true, V><<<grid, threads, 0, stream>>>(src, dst, packed);
+            LaunchFilterPlanarNonAA<T, true, CubicV>(stream, src, dst, packed, grid, threads);
         else
-            FilterPlanarNonAA<T, false, V><<<grid, threads, 0, stream>>>(src, dst, packed);
+            LaunchFilterPlanarNonAA<T, false, V>(stream, src, dst, packed, grid, threads);
     }
     else if (cubic)
     {
@@ -1938,6 +3045,29 @@ static bool LaunchNonAA(cudaStream_t stream, View src, View dst, bool cubic)
 template<class T>
 void Filter(cudaStream_t stream, View src, View dst, float *scratch, NVCVInterpolationType interpolation, bool aa)
 {
+    if constexpr (std::is_same_v<T, uint8_t>)
+    {
+        auto contiguous = [](const View &v)
+        {
+            return (v.c == 1 || v.c == 3 || v.c == 4 || v.c == 5) && v.sx == 1 && v.sy == uint64_t(v.w)
+                && v.sc == uint64_t(v.h) * v.w && (v.n == 1 || v.sn == uint64_t(v.c) * v.sc);
+        };
+        if (aa && src.h != dst.h && src.w != dst.w && contiguous(src) && contiguous(dst))
+        {
+            int sm = 0;
+            NVCV_CHECK_THROW(GetCurrentDeviceSM(sm));
+            // PDL is available on Hopper and later; packed FP32 pairs use a
+            // scalar FP32 equivalent when the compiler target lacks f32x2.
+            if (sm >= 90
+                && tvresize_kf::TryLaunch(stream, src.data, dst.data, scratch,
+                                          ScratchSize(src.n, src.h, src.w, dst.h, dst.w, src.c, interpolation, aa),
+                                          src.n * src.c, src.h, src.w, dst.h, dst.w, MultiprocessorCount(),
+                                          interpolation == NVCV_INTERP_CUBIC))
+            {
+                return;
+            }
+        }
+    }
     if (!aa)
     {
         bool planar   = src.sx == sizeof(T) && dst.sx == sizeof(T);
@@ -1995,26 +3125,54 @@ void Filter(cudaStream_t stream, View src, View dst, float *scratch, NVCVInterpo
 // Non-U8 per-pixel kernels share taps across channels; they only gain with 3+ channels, and F32 C4 cubic is already
 // bandwidth-bound per scalar.
 template<class T>
+static bool UseLinearInterleavedRowPairT(const View &src, const View &dst)
+{
+    if constexpr (sizeof(T) != 2 && !std::is_same_v<T, float>)
+        return false;
+    return (src.c == 3 || src.c == 4) && src.h != dst.h && src.w != dst.w && src.h <= int64_t{dst.h} * 2 && dst.h >= 2
+        && static_cast<uint64_t>(src.w) * src.c * sizeof(T) <= std::numeric_limits<uint32_t>::max()
+        && static_cast<uint64_t>(dst.w) * src.c * sizeof(T) <= std::numeric_limits<uint32_t>::max();
+}
+
+template<class T>
 void FilterInterleaved(cudaStream_t stream, View src, View dst, float *scratch, NVCVInterpolationType interpolation,
                        bool aa)
 {
     bool packed = !aa && src.sc == sizeof(T) && dst.sc == sizeof(T) && src.sx == src.c * sizeof(T)
                && dst.sx == dst.c * sizeof(T) && src.c <= 4 && src.n <= 65535 && src.c >= 3;
-    // F32 linear loads a full scalar per tap, so sharing taps across channels saves too little to beat the per-scalar
-    // kernel's parallelism on H100.
-    if (packed && interpolation == NVCV_INTERP_LINEAR
-        && !std::is_same_v<T, float> && static_cast<uint64_t>(dst.w) * dst.h >= 256 * 256)
+    // F32 linear loads a full scalar per tap, so sharing taps across channels
+    // saves too little to beat the per-scalar kernel's parallelism on H100.
+    if (packed && interpolation == NVCV_INTERP_LINEAR && static_cast<uint64_t>(dst.w) * dst.h >= 256 * 256
+        && (!std::is_same_v<T, float> || UseLinearInterleavedRowPairT<T>(src, dst)))
     {
-        uint64_t columns = (static_cast<uint64_t>(dst.w) + 255) / 256;
-        dim3     grid(columns, std::min<uint64_t>(dst.h, std::max<uint64_t>(1, 2048 / (columns * src.n))), src.n);
-        if (src.c == 3)
-            LinearInterleavedT<T, 3><<<grid, 256, 0, stream>>>(src, dst);
-        else
-            LinearInterleavedT<T, 4><<<grid, 256, 0, stream>>>(src, dst);
-        NVCV_CHECK_THROW(cudaGetLastError());
+        {
+            uint64_t columns = (static_cast<uint64_t>(dst.w) + 255) / 256;
+            dim3     grid(columns, std::min<uint64_t>(dst.h, std::max<uint64_t>(1, 2048 / (columns * src.n))), src.n);
+            if constexpr (sizeof(T) == 2 || std::is_same_v<T, float>)
+            {
+                if (UseLinearInterleavedRowPairT<T>(src, dst))
+                {
+                    grid.y = std::min<int64_t>((int64_t{dst.h} + 1) / 2, grid.y);
+                    if (src.c == 3)
+                        LinearInterleavedRowPairT<T, 3><<<grid, 256, 0, stream>>>(src, dst);
+                    else
+                        LinearInterleavedRowPairT<T, 4><<<grid, 256, 0, stream>>>(src, dst);
+                    NVCV_CHECK_THROW(cudaGetLastError());
+                    return;
+                }
+            }
+            if constexpr (!std::is_same_v<T, float>)
+            {
+                if (src.c == 3)
+                    LinearInterleavedT<T, 3><<<grid, 256, 0, stream>>>(src, dst);
+                else
+                    LinearInterleavedT<T, 4><<<grid, 256, 0, stream>>>(src, dst);
+                NVCV_CHECK_THROW(cudaGetLastError());
+            }
+        }
     }
     else if (packed && interpolation == NVCV_INTERP_CUBIC && src.h != dst.h && src.w != dst.w
-             && !(std::is_same_v<T, float> && src.c == 4))
+             && !(std::is_same_v<T, float> && src.c == 4) && !UseScalarCubic<T>(src, dst))
     {
         LaunchCubicInterleavedT<T>(stream, src, dst);
     }
@@ -2022,6 +3180,123 @@ void FilterInterleaved(cudaStream_t stream, View src, View dst, float *scratch, 
     {
         Filter<T>(stream, src, dst, scratch, interpolation, aa);
     }
+}
+
+template<class T>
+__global__ void GatherToFloat(View src, View dst, uint64_t count, bool exact, bool identity)
+{
+    for (uint64_t index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; index < count;
+         index += static_cast<uint64_t>(gridDim.x) * blockDim.x)
+    {
+        uint64_t rest    = index;
+        int      channel = rest % dst.c;
+        rest /= dst.c;
+        int x = rest % dst.w;
+        rest /= dst.w;
+        int y      = rest % dst.h;
+        int sample = rest / dst.h;
+        int sx     = identity ? x : NearestIndex(x, src.w, dst.w, exact);
+        int sy     = identity ? y : NearestIndex(y, src.h, dst.h, exact);
+        *reinterpret_cast<float *>(dst.ptr(sample, y, x, channel))
+            = ToFloat(*reinterpret_cast<const T *>(src.ptr(sample, sy, sx, channel)));
+    }
+}
+
+template<class T, bool Planar>
+static void LaunchFloatOutputAA(cudaStream_t stream, View src, View dst, float *scratch, bool cubic)
+{
+    auto horizontal = Coefficients(scratch + Elements(src.n, src.h, dst.w, src.c), dst.w);
+    auto vertical   = Coefficients(reinterpret_cast<float *>(horizontal.count + dst.w), dst.h);
+    if (cubic)
+        PrepareAACoefficients<true><<<(dst.w + dst.h + 255) / 256, 256, 0, stream>>>(src, dst, horizontal, vertical);
+    else
+        PrepareAACoefficients<false><<<(dst.w + dst.h + 255) / 256, 256, 0, stream>>>(src, dst, horizontal, vertical);
+    NVCV_CHECK_THROW(cudaGetLastError());
+
+    int  rowSize = dst.w * (Planar ? 1 : src.c);
+    int  planes  = src.n * (Planar ? src.c : 1);
+    dim3 horizontalGrid((static_cast<uint64_t>(rowSize) + 31) / 32, (src.h + 31) / 32, planes);
+    // Conversion happens at the load; the existing FP32 scratch and vertical filter retain overshoot.
+    HorizontalAA<T, Planar><<<horizontalGrid, dim3(32, 4), 0, stream>>>(src, dst.w, scratch, horizontal);
+    NVCV_CHECK_THROW(cudaGetLastError());
+
+    bool contiguous = Planar ? dst.sx == sizeof(float) : dst.sc == sizeof(float) && dst.sx == dst.c * sizeof(float);
+    bool packed     = contiguous && reinterpret_cast<uintptr_t>(scratch) % alignof(float4) == 0 && rowSize % 4 == 0
+               && reinterpret_cast<uintptr_t>(dst.data) % alignof(float4) == 0 && dst.sy % alignof(float4) == 0
+               && dst.sn % alignof(float4) == 0 && (!Planar || dst.sc % alignof(float4) == 0);
+    dim3 verticalGrid((static_cast<uint64_t>(rowSize) + 511) / 512, dst.h, planes);
+    if (packed && src.h > dst.h && dst.h > 1)
+    {
+        verticalGrid.y = (dst.h + 1) / 2;
+        VerticalAAPairedPacked<float, Planar><<<verticalGrid, 128, 0, stream>>>(scratch, src.h, dst, vertical);
+    }
+    else if (packed)
+        VerticalAA<float, Planar, true><<<verticalGrid, 128, 0, stream>>>(scratch, src.h, dst, vertical);
+    else
+        VerticalAA<float, Planar, false><<<verticalGrid, 128, 0, stream>>>(scratch, src.h, dst, vertical);
+    NVCV_CHECK_THROW(cudaGetLastError());
+}
+
+template<class T>
+static void FilterToFloat(cudaStream_t stream, View src, View dst, float *scratch, NVCVInterpolationType interpolation,
+                          bool aa)
+{
+    uint64_t count    = Elements(dst.n, dst.h, dst.w, dst.c);
+    bool     identity = src.h == dst.h && src.w == dst.w;
+    if (identity || IsNearest(interpolation))
+    {
+        GatherToFloat<T>
+            <<<Blocks(count), 256, 0, stream>>>(src, dst, count, interpolation == NVCV_INTERP_NEAREST, identity);
+        NVCV_CHECK_THROW(cudaGetLastError());
+        return;
+    }
+    bool cubic  = interpolation == NVCV_INTERP_CUBIC;
+    bool planar = src.sx == sizeof(T) && dst.sx == sizeof(float);
+    if (!aa)
+    {
+        uint64_t rowSize = static_cast<uint64_t>(dst.w) * (planar ? 1 : dst.c);
+        int      planes  = dst.n * (planar ? dst.c : 1);
+        dim3     grid((rowSize + 255) / 256, std::min(dst.h, 64), planes);
+        if (planar && cubic)
+            FilterNonAA<T, true, true, float><<<grid, 256, 0, stream>>>(src, dst);
+        else if (planar)
+            FilterNonAA<T, false, true, float><<<grid, 256, 0, stream>>>(src, dst);
+        else if (cubic)
+            FilterNonAA<T, true, false, float><<<grid, 256, 0, stream>>>(src, dst);
+        else
+            FilterNonAA<T, false, false, float><<<grid, 256, 0, stream>>>(src, dst);
+        NVCV_CHECK_THROW(cudaGetLastError());
+        return;
+    }
+    if (CanUseAACoefficients(src.h, src.w, dst.h, dst.w, cubic))
+    {
+        if (planar)
+            LaunchFloatOutputAA<T, true>(stream, src, dst, scratch, cubic);
+        else
+            LaunchFloatOutputAA<T, false>(stream, src, dst, scratch, cubic);
+        return;
+    }
+    uint64_t intermediate = Elements(src.n, src.h, dst.w, src.c);
+    HorizontalScalar<T><<<Blocks(intermediate), 256, 0, stream>>>(src, dst.w, scratch, intermediate, cubic, true);
+    NVCV_CHECK_THROW(cudaGetLastError());
+    Vertical<float, 1><<<Blocks(count), 256, 0, stream>>>(scratch, src.h, dst, count, cubic, true);
+    NVCV_CHECK_THROW(cudaGetLastError());
+}
+
+static void RunToFloat(cudaStream_t stream, View src, View dst, nvcv::DataType dtype, const Workspace &workspace,
+                       NVCVInterpolationType interpolation, bool aa)
+{
+    if (src.n == 0)
+        return;
+    auto *scratch = static_cast<float *>(workspace.cudaMem.data);
+    if (dtype == nvcv::TYPE_U8)
+        FilterToFloat<uint8_t>(stream, src, dst, scratch, interpolation, aa);
+    else if (dtype == nvcv::TYPE_U16)
+        FilterToFloat<uint16_t>(stream, src, dst, scratch, interpolation, aa);
+    else if (dtype == nvcv::TYPE_S16)
+        FilterToFloat<int16_t>(stream, src, dst, scratch, interpolation, aa);
+    else
+        FilterToFloat<__half>(stream, src, dst, scratch, interpolation, aa);
 }
 
 static void Run(cudaStream_t stream, View src, View dst, nvcv::DataType dtype, const Workspace &workspace,
@@ -2138,7 +3413,8 @@ void TvResize::operator()(cudaStream_t stream, const Workspace &workspace, const
     auto inData  = in.exportData<nvcv::TensorDataStridedCuda>();
     auto outData = out.exportData<nvcv::TensorDataStridedCuda>();
     Require(inData && outData, "Tensors must be CUDA-accessible and pitch-linear");
-    Require(inData->dtype() == outData->dtype(), "Input and output scalar types must match");
+    Require(inData->dtype() == outData->dtype() || outData->dtype() == nvcv::TYPE_F32,
+            "Output scalar type must match the input or be F32");
     Require(inData->layout() == outData->layout(), "Input and output layouts must match");
     View src = TensorView(*inData);
     View dst = TensorView(*outData);
@@ -2146,7 +3422,10 @@ void TvResize::operator()(cudaStream_t stream, const Workspace &workspace, const
     size_t bytes = ScratchSize(src.n, src.h, src.w, dst.h, dst.w, src.c, interpolation, antialias);
     ValidateWorkspace(workspace, bytes);
     BeginWorkspace(stream, workspace, bytes);
-    Run(stream, src, dst, inData->dtype(), workspace, interpolation, antialias);
+    if (inData->dtype() == outData->dtype())
+        Run(stream, src, dst, inData->dtype(), workspace, interpolation, antialias);
+    else
+        RunToFloat(stream, src, dst, inData->dtype(), workspace, interpolation, antialias);
     EndWorkspace(stream, workspace, bytes);
 }
 
@@ -2182,7 +3461,7 @@ void TvResize::operator()(cudaStream_t stream, const Workspace &workspace, const
     }
     ValidateWorkspace(workspace, bytes);
     BeginWorkspace(stream, workspace, bytes);
-    if (!LaunchBatch(stream, images, dtype, interpolation, antialias))
+    if (!LaunchBatch(stream, images, dtype, workspace, interpolation, antialias))
     {
         for (const auto &image : images)
         {

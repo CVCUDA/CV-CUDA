@@ -43,7 +43,14 @@ NVCV_DEFINE_API(0, 0, NVCVStatus, nvcvMakeDataType,
                 throw priv::Exception(NVCV_ERROR_INVALID_ARGUMENT, "Pointer to output data type cannot be NULL");
             }
 
-            *outDataType = priv::DataType{dataKind, packing}.value();
+            priv::DataType type{dataKind, packing};
+            if (dataKind == NVCV_DATA_KIND_BFLOAT)
+            {
+                for (int bits : type.bpc())
+                    if (bits != 0 && bits != 16)
+                        throw priv::Exception(NVCV_ERROR_INVALID_ARGUMENT, "BFLOAT channels must contain 16 bits");
+            }
+            *outDataType = type.value();
         });
 }
 

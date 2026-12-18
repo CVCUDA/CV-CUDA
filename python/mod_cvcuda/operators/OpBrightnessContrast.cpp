@@ -273,7 +273,7 @@ void ExportOpBrightnessContrast(py::module_ &m)
         Args:
             src (cvcuda.ImageBatchVarShape): Input image batch containing one or more images.
             dst (cvcuda.ImageBatchVarShape): Output image batch containing the result of the operation.
-            brightness (cvcuda.ImageBatchVarShape, optional): Optional tensor describing brightness multiplier.
+            brightness (cvcuda.Tensor, optional): Optional tensor describing brightness multiplier.
                 If specified, it must contain 1 or N elements where N is the number of input
                 images. If it contains a single element, the same value is used for all input
                 images. If not specified, the neutral ``1.`` is used.

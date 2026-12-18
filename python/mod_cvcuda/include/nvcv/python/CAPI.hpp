@@ -29,6 +29,7 @@
 
 namespace nanobind::detail {
 // to force inclusion of "DataType.hpp" if needed
+template<>
 struct type_caster<nvcv::DataType>;
 } // namespace nanobind::detail
 

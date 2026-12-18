@@ -24,74 +24,9 @@
 
 namespace cvcuda::priv::hq_resize {
 
-using kernel::HQResizeRun;
-
-class HQResizeImpl3D final : public IHQResizeImpl
-{
-public:
-    cvcuda::WorkspaceRequirements getWorkspaceRequirements(int numSamples, const HQResizeTensorShapeI inputShape,
-                                                           const HQResizeTensorShapeI  outputShape,
-                                                           const NVCVInterpolationType minInterpolation,
-                                                           const NVCVInterpolationType magInterpolation, bool antialias,
-                                                           const HQResizeRoiF *roi) const override
-    {
-        HQResizeRun<3> resize(m_filtersFactory);
-        return resize.getWorkspaceRequirements(numSamples, inputShape, outputShape, minInterpolation, magInterpolation,
-                                               antialias, roi);
-    }
-
-    cvcuda::WorkspaceRequirements getWorkspaceRequirements(int numSamples, const HQResizeTensorShapesI inputShapes,
-                                                           const HQResizeTensorShapesI outputShapes,
-                                                           const NVCVInterpolationType minInterpolation,
-                                                           const NVCVInterpolationType magInterpolation, bool antialias,
-                                                           const HQResizeRoisF rois) const override
-    {
-        HQResizeRun<3> resize(m_filtersFactory);
-        return resize.getWorkspaceRequirements(numSamples, inputShapes, outputShapes, minInterpolation,
-                                               magInterpolation, antialias, rois);
-    }
-
-    cvcuda::WorkspaceRequirements getWorkspaceRequirements(int                        maxBatchSize,
-                                                           const HQResizeTensorShapeI maxShape) const override
-    {
-        HQResizeRun<3> resize(m_filtersFactory);
-        return resize.getWorkspaceRequirements(maxBatchSize, maxShape);
-    }
-
-    void operator()(cudaStream_t stream, const cvcuda::Workspace &ws, const nvcv::Tensor &src, const nvcv::Tensor &dst,
-                    const NVCVInterpolationType minInterpolation, const NVCVInterpolationType magInterpolation,
-                    bool antialias, const HQResizeRoiF *roi) override
-    {
-        CVCUDA_NVTX_RANGE("cvcuda::hq_resize::HQResizeImpl3D::operator()[Tensor]");
-        HQResizeRun<3> resize(m_filtersFactory);
-        resize(stream, ws, src, dst, minInterpolation, magInterpolation, antialias, roi);
-    }
-
-    void operator()(cudaStream_t, const cvcuda::Workspace &, const nvcv::ImageBatchVarShape &,
-                    const nvcv::ImageBatchVarShape &, const NVCVInterpolationType, const NVCVInterpolationType, bool,
-                    const HQResizeRoisF) override
-    {
-        CVCUDA_NVTX_RANGE("cvcuda::hq_resize::HQResizeImpl3D::operator()[ImageBatchVarShape]");
-        throw nvcv::Exception(nvcv::Status::ERROR_INVALID_ARGUMENT,
-                              "ImageBatchVarShape is only supported for 2D resize.");
-    }
-
-    void operator()(cudaStream_t stream, const cvcuda::Workspace &ws, const nvcv::TensorBatch &src,
-                    const nvcv::TensorBatch &dst, const NVCVInterpolationType minInterpolation,
-                    const NVCVInterpolationType magInterpolation, bool antialias, const HQResizeRoisF rois) override
-    {
-        CVCUDA_NVTX_RANGE("cvcuda::hq_resize::HQResizeImpl3D::operator()[TensorBatch]");
-        HQResizeRun<3> resize(m_filtersFactory);
-        resize(stream, ws, src, dst, minInterpolation, magInterpolation, antialias, rois);
-    }
-
-private:
-    filter::ResamplingFiltersFactory m_filtersFactory;
-};
-
 std::unique_ptr<IHQResizeImpl> makeImpl3D()
 {
-    return std::make_unique<HQResizeImpl3D>();
+    return std::make_unique<kernel::HQResizeImpl<3>>();
 }
 
 } // namespace cvcuda::priv::hq_resize
