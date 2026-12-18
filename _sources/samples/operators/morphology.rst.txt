@@ -77,7 +77,7 @@ Morphological Close (Dilate then Erode)
 .. literalinclude:: ../../../../samples/operators/morphology.py
    :language: python
    :start-after: docs_tag: begin_morphology
-   :end-before: docs_tag: end_morphology
+   :end-before: End of the morphology sample.
    :dedent:
 
 Key points:

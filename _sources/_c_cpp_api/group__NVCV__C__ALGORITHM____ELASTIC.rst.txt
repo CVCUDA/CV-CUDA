@@ -1,0 +1,7 @@
+:orphan:
+
+Elastic
+=======
+
+.. doxygengroup:: NVCV_C_ALGORITHM__ELASTIC
+   :project: cvcuda

@@ -1,0 +1,7 @@
+:orphan:
+
+LUT
+===
+
+.. doxygengroup:: NVCV_CPP_ALGORITHM__L_U_T
+   :project: cvcuda

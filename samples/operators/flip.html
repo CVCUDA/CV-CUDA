@@ -6,16 +6,16 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Flip &mdash; CV-CUDA 0.19.0 documentation</title>
+  <title>Flip &mdash; CV-CUDA 0.20.0 documentation</title>
       <link rel="stylesheet" type="text/css" href="../../_static/pygments.css?v=03e43079" />
-      <link rel="stylesheet" type="text/css" href="../../_static/css/theme.css?v=e59714d7" />
+      <link rel="stylesheet" type="text/css" href="../../_static/css/theme.css?v=9edc463e" />
       <link rel="stylesheet" type="text/css" href="../../_static/custom.css?v=b1baae54" />
 
   
     <link rel="shortcut icon" href="../../_static/nv_icon.png"/>
       <script src="../../_static/jquery.js?v=5d32c60e"></script>
       <script src="../../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="../../_static/documentation_options.js?v=ba2e7b09"></script>
+      <script src="../../_static/documentation_options.js?v=b52c616d"></script>
       <script src="../../_static/doctools.js?v=9bcbadda"></script>
       <script src="../../_static/sphinx_highlight.js?v=dc90522c"></script>
       <script src="../../_static/pk_scripts.js"></script>
@@ -99,7 +99,12 @@
 </li>
 <li class="toctree-l1"><a class="reference internal" href="../../docker_images.html">Docker</a><ul>
 <li class="toctree-l2"><a class="reference internal" href="../../docker_images.html#overview">Overview</a></li>
-<li class="toctree-l2"><a class="reference internal" href="../../docker_images.html#builder-images">Builder Images</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../docker_images.html#builder-images">Builder Images</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="../../docker_images.html#host-compiler-policy">Host Compiler Policy</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../docker_images.html#jetson-edge-builds">Jetson (edge) builds</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../docker_images.html#rebuilding-the-clang-enabled-images">Rebuilding the Clang-enabled images</a></li>
+</ul>
+</li>
 <li class="toctree-l2"><a class="reference internal" href="../../docker_images.html#development-images">Development Images</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../docker_images.html#version-management">Version Management</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../docker_images.html#building-the-images">Building the Images</a></li>
@@ -131,6 +136,8 @@
 <li class="toctree-l3"><a class="reference internal" href="../../datatypes.html#id1">Tensor</a><ul>
 <li class="toctree-l4"><a class="reference internal" href="../../datatypes.html#overview">Overview</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../datatypes.html#common-tensor-layouts">Common <code class="xref py py-class docutils literal notranslate"><span class="pre">Tensor</span></code> Layouts</a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../datatypes.html#wrapping-external-buffers">Wrapping External Buffers</a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../datatypes.html#bfloat16-tensors">BFloat16 Tensors</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../datatypes.html#creating-tensors">Creating Tensors</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../datatypes.html#tensor-documentation">Tensor Documentation</a></li>
 </ul>
@@ -379,6 +386,8 @@
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/data_types.html#cvcuda.Format.F32"><code class="docutils literal notranslate"><span class="pre">Format.F32</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/data_types.html#cvcuda.Format.F64"><code class="docutils literal notranslate"><span class="pre">Format.F64</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/data_types.html#cvcuda.Format.HSV8"><code class="docutils literal notranslate"><span class="pre">Format.HSV8</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../modules/python/data_types.html#cvcuda.Format.LA8"><code class="docutils literal notranslate"><span class="pre">Format.LA8</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../modules/python/data_types.html#cvcuda.Format.LA8p"><code class="docutils literal notranslate"><span class="pre">Format.LA8p</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/data_types.html#cvcuda.Format.LAB8"><code class="docutils literal notranslate"><span class="pre">Format.LAB8</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/data_types.html#cvcuda.Format.LAB8p"><code class="docutils literal notranslate"><span class="pre">Format.LAB8p</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/data_types.html#cvcuda.Format.LABf16"><code class="docutils literal notranslate"><span class="pre">Format.LABf16</span></code></a></li>
@@ -439,16 +448,19 @@
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/data_types.html#cvcuda.Format.Y8_ER"><code class="docutils literal notranslate"><span class="pre">Format.Y8_ER</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/data_types.html#cvcuda.Format.Y8_ER_BL"><code class="docutils literal notranslate"><span class="pre">Format.Y8_ER_BL</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/data_types.html#cvcuda.Format.YCCK8"><code class="docutils literal notranslate"><span class="pre">Format.YCCK8</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../modules/python/data_types.html#cvcuda.Format.YUV8"><code class="docutils literal notranslate"><span class="pre">Format.YUV8</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/data_types.html#cvcuda.Format.YUV8p"><code class="docutils literal notranslate"><span class="pre">Format.YUV8p</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/data_types.html#cvcuda.Format.YUV8p_ER"><code class="docutils literal notranslate"><span class="pre">Format.YUV8p_ER</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/data_types.html#cvcuda.Format.YUYV"><code class="docutils literal notranslate"><span class="pre">Format.YUYV</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/data_types.html#cvcuda.Format.YUYV_BL"><code class="docutils literal notranslate"><span class="pre">Format.YUYV_BL</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/data_types.html#cvcuda.Format.YUYV_ER"><code class="docutils literal notranslate"><span class="pre">Format.YUYV_ER</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/data_types.html#cvcuda.Format.YUYV_ER_BL"><code class="docutils literal notranslate"><span class="pre">Format.YUYV_ER_BL</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../modules/python/data_types.html#cvcuda.Format.alpha_type"><code class="docutils literal notranslate"><span class="pre">Format.alpha_type</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/data_types.html#cvcuda.Format.channels"><code class="docutils literal notranslate"><span class="pre">Format.channels</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/data_types.html#cvcuda.Format.name"><code class="docutils literal notranslate"><span class="pre">Format.name</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/data_types.html#cvcuda.Format.planes"><code class="docutils literal notranslate"><span class="pre">Format.planes</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/data_types.html#cvcuda.Format.value"><code class="docutils literal notranslate"><span class="pre">Format.value</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../modules/python/data_types.html#cvcuda.Format.with_alpha_type"><code class="docutils literal notranslate"><span class="pre">Format.with_alpha_type</span></code></a></li>
 </ul>
 </li>
 <li class="toctree-l3"><a class="reference internal" href="../../modules/python/data_types.html#cvcuda.ColorSpec"><code class="docutils literal notranslate"><span class="pre">ColorSpec</span></code></a><ul>
@@ -460,6 +472,13 @@
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/data_types.html#cvcuda.ColorSpec.BT709_ER"><code class="docutils literal notranslate"><span class="pre">ColorSpec.BT709_ER</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/data_types.html#cvcuda.ColorSpec.name"><code class="docutils literal notranslate"><span class="pre">ColorSpec.name</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/data_types.html#cvcuda.ColorSpec.value"><code class="docutils literal notranslate"><span class="pre">ColorSpec.value</span></code></a></li>
+</ul>
+</li>
+<li class="toctree-l3"><a class="reference internal" href="../../modules/python/data_types.html#cvcuda.AlphaType"><code class="docutils literal notranslate"><span class="pre">AlphaType</span></code></a><ul>
+<li class="toctree-l4"><a class="reference internal" href="../../modules/python/data_types.html#cvcuda.AlphaType.ASSOCIATED"><code class="docutils literal notranslate"><span class="pre">AlphaType.ASSOCIATED</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../modules/python/data_types.html#cvcuda.AlphaType.UNASSOCIATED"><code class="docutils literal notranslate"><span class="pre">AlphaType.UNASSOCIATED</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../modules/python/data_types.html#cvcuda.AlphaType.name"><code class="docutils literal notranslate"><span class="pre">AlphaType.name</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../modules/python/data_types.html#cvcuda.AlphaType.value"><code class="docutils literal notranslate"><span class="pre">AlphaType.value</span></code></a></li>
 </ul>
 </li>
 <li class="toctree-l3"><a class="reference internal" href="../../modules/python/data_types.html#cvcuda.TensorLayout"><code class="docutils literal notranslate"><span class="pre">TensorLayout</span></code></a><ul>
@@ -554,6 +573,8 @@
 <li class="toctree-l3"><a class="reference internal" href="../../modules/python/operators.html#cvcuda.adjust_contrast_into"><code class="docutils literal notranslate"><span class="pre">adjust_contrast_into()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="../../modules/python/operators.html#cvcuda.advcvtcolor"><code class="docutils literal notranslate"><span class="pre">advcvtcolor()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="../../modules/python/operators.html#cvcuda.advcvtcolor_into"><code class="docutils literal notranslate"><span class="pre">advcvtcolor_into()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../modules/python/operators.html#cvcuda.alpha_composite"><code class="docutils literal notranslate"><span class="pre">alpha_composite()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../modules/python/operators.html#cvcuda.alpha_composite_into"><code class="docutils literal notranslate"><span class="pre">alpha_composite_into()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="../../modules/python/operators.html#cvcuda.autocontrast"><code class="docutils literal notranslate"><span class="pre">autocontrast()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="../../modules/python/operators.html#cvcuda.autocontrast_into"><code class="docutils literal notranslate"><span class="pre">autocontrast_into()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="../../modules/python/operators.html#cvcuda.averageblur"><code class="docutils literal notranslate"><span class="pre">averageblur()</span></code></a></li>
@@ -590,6 +611,10 @@
 <li class="toctree-l3"><a class="reference internal" href="../../modules/python/operators.html#cvcuda.customcrop_into"><code class="docutils literal notranslate"><span class="pre">customcrop_into()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="../../modules/python/operators.html#cvcuda.cvtcolor"><code class="docutils literal notranslate"><span class="pre">cvtcolor()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="../../modules/python/operators.html#cvcuda.cvtcolor_into"><code class="docutils literal notranslate"><span class="pre">cvtcolor_into()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../modules/python/operators.html#cvcuda.debayer"><code class="docutils literal notranslate"><span class="pre">debayer()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../modules/python/operators.html#cvcuda.debayer_into"><code class="docutils literal notranslate"><span class="pre">debayer_into()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../modules/python/operators.html#cvcuda.elastic"><code class="docutils literal notranslate"><span class="pre">elastic()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../modules/python/operators.html#cvcuda.elastic_into"><code class="docutils literal notranslate"><span class="pre">elastic_into()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="../../modules/python/operators.html#cvcuda.erase"><code class="docutils literal notranslate"><span class="pre">erase()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="../../modules/python/operators.html#cvcuda.erase_into"><code class="docutils literal notranslate"><span class="pre">erase_into()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="../../modules/python/operators.html#cvcuda.findhomography"><code class="docutils literal notranslate"><span class="pre">findhomography()</span></code></a></li>
@@ -622,6 +647,8 @@
 <li class="toctree-l3"><a class="reference internal" href="../../modules/python/operators.html#cvcuda.label_into"><code class="docutils literal notranslate"><span class="pre">label_into()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="../../modules/python/operators.html#cvcuda.laplacian"><code class="docutils literal notranslate"><span class="pre">laplacian()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="../../modules/python/operators.html#cvcuda.laplacian_into"><code class="docutils literal notranslate"><span class="pre">laplacian_into()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../modules/python/operators.html#cvcuda.lut"><code class="docutils literal notranslate"><span class="pre">lut()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../modules/python/operators.html#cvcuda.lut_into"><code class="docutils literal notranslate"><span class="pre">lut_into()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="../../modules/python/operators.html#cvcuda.match"><code class="docutils literal notranslate"><span class="pre">match()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="../../modules/python/operators.html#cvcuda.match_into"><code class="docutils literal notranslate"><span class="pre">match_into()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="../../modules/python/operators.html#cvcuda.max_loc"><code class="docutils literal notranslate"><span class="pre">max_loc()</span></code></a></li>
@@ -646,6 +673,8 @@
 <li class="toctree-l3"><a class="reference internal" href="../../modules/python/operators.html#cvcuda.osd_into"><code class="docutils literal notranslate"><span class="pre">osd_into()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="../../modules/python/operators.html#cvcuda.padandstack"><code class="docutils literal notranslate"><span class="pre">padandstack()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="../../modules/python/operators.html#cvcuda.padandstack_into"><code class="docutils literal notranslate"><span class="pre">padandstack_into()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../modules/python/operators.html#cvcuda.paste"><code class="docutils literal notranslate"><span class="pre">paste()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../modules/python/operators.html#cvcuda.paste_into"><code class="docutils literal notranslate"><span class="pre">paste_into()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="../../modules/python/operators.html#cvcuda.pillowresize"><code class="docutils literal notranslate"><span class="pre">pillowresize()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="../../modules/python/operators.html#cvcuda.pillowresize_into"><code class="docutils literal notranslate"><span class="pre">pillowresize_into()</span></code></a></li>
 <li class="toctree-l3"><a class="reference internal" href="../../modules/python/operators.html#cvcuda.posterize"><code class="docutils literal notranslate"><span class="pre">posterize()</span></code></a></li>
@@ -798,6 +827,7 @@
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.BGR2RGB"><code class="docutils literal notranslate"><span class="pre">ColorConversion.BGR2RGB</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.BGR2RGBA"><code class="docutils literal notranslate"><span class="pre">ColorConversion.BGR2RGBA</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.BGR2XYZ"><code class="docutils literal notranslate"><span class="pre">ColorConversion.BGR2XYZ</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.BGR2YCbCr_BT601_LIMITED"><code class="docutils literal notranslate"><span class="pre">ColorConversion.BGR2YCbCr_BT601_LIMITED</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.BGR2YCrCb"><code class="docutils literal notranslate"><span class="pre">ColorConversion.BGR2YCrCb</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.BGR2YUV"><code class="docutils literal notranslate"><span class="pre">ColorConversion.BGR2YUV</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.BGR2YUV420sp"><code class="docutils literal notranslate"><span class="pre">ColorConversion.BGR2YUV420sp</span></code></a></li>
@@ -829,6 +859,7 @@
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.BGRA2YUV_NV12"><code class="docutils literal notranslate"><span class="pre">ColorConversion.BGRA2YUV_NV12</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.BGRA2YUV_NV21"><code class="docutils literal notranslate"><span class="pre">ColorConversion.BGRA2YUV_NV21</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.BGRA2YUV_YV12"><code class="docutils literal notranslate"><span class="pre">ColorConversion.BGRA2YUV_YV12</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.BGRA2mBGRA"><code class="docutils literal notranslate"><span class="pre">ColorConversion.BGRA2mBGRA</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.BayerBG2BGR"><code class="docutils literal notranslate"><span class="pre">ColorConversion.BayerBG2BGR</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.BayerBG2BGR_EA"><code class="docutils literal notranslate"><span class="pre">ColorConversion.BayerBG2BGR_EA</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.BayerBG2BGR_VNG"><code class="docutils literal notranslate"><span class="pre">ColorConversion.BayerBG2BGR_VNG</span></code></a></li>
@@ -863,6 +894,7 @@
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.GRAY2BGRA"><code class="docutils literal notranslate"><span class="pre">ColorConversion.GRAY2BGRA</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.GRAY2RGB"><code class="docutils literal notranslate"><span class="pre">ColorConversion.GRAY2RGB</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.GRAY2RGBA"><code class="docutils literal notranslate"><span class="pre">ColorConversion.GRAY2RGBA</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.GRAY2YCbCr_BT601_LIMITED"><code class="docutils literal notranslate"><span class="pre">ColorConversion.GRAY2YCbCr_BT601_LIMITED</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.HLS2BGR"><code class="docutils literal notranslate"><span class="pre">ColorConversion.HLS2BGR</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.HLS2BGR_FULL"><code class="docutils literal notranslate"><span class="pre">ColorConversion.HLS2BGR_FULL</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.HLS2RGB"><code class="docutils literal notranslate"><span class="pre">ColorConversion.HLS2RGB</span></code></a></li>
@@ -871,6 +903,7 @@
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.HSV2BGR_FULL"><code class="docutils literal notranslate"><span class="pre">ColorConversion.HSV2BGR_FULL</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.HSV2RGB"><code class="docutils literal notranslate"><span class="pre">ColorConversion.HSV2RGB</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.HSV2RGB_FULL"><code class="docutils literal notranslate"><span class="pre">ColorConversion.HSV2RGB_FULL</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.LA2mLA"><code class="docutils literal notranslate"><span class="pre">ColorConversion.LA2mLA</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.LBGR2Lab"><code class="docutils literal notranslate"><span class="pre">ColorConversion.LBGR2Lab</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.LBGR2Luv"><code class="docutils literal notranslate"><span class="pre">ColorConversion.LBGR2Luv</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.LRGB2Lab"><code class="docutils literal notranslate"><span class="pre">ColorConversion.LRGB2Lab</span></code></a></li>
@@ -897,6 +930,7 @@
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.RGB2Luv"><code class="docutils literal notranslate"><span class="pre">ColorConversion.RGB2Luv</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.RGB2RGBA"><code class="docutils literal notranslate"><span class="pre">ColorConversion.RGB2RGBA</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.RGB2XYZ"><code class="docutils literal notranslate"><span class="pre">ColorConversion.RGB2XYZ</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.RGB2YCbCr_BT601_LIMITED"><code class="docutils literal notranslate"><span class="pre">ColorConversion.RGB2YCbCr_BT601_LIMITED</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.RGB2YCrCb"><code class="docutils literal notranslate"><span class="pre">ColorConversion.RGB2YCrCb</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.RGB2YUV"><code class="docutils literal notranslate"><span class="pre">ColorConversion.RGB2YUV</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.RGB2YUV420sp"><code class="docutils literal notranslate"><span class="pre">ColorConversion.RGB2YUV420sp</span></code></a></li>
@@ -921,6 +955,9 @@
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.RGBA2mRGBA"><code class="docutils literal notranslate"><span class="pre">ColorConversion.RGBA2mRGBA</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.XYZ2BGR"><code class="docutils literal notranslate"><span class="pre">ColorConversion.XYZ2BGR</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.XYZ2RGB"><code class="docutils literal notranslate"><span class="pre">ColorConversion.XYZ2RGB</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.YCbCr2BGR_BT601_LIMITED"><code class="docutils literal notranslate"><span class="pre">ColorConversion.YCbCr2BGR_BT601_LIMITED</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.YCbCr2GRAY_BT601_LIMITED"><code class="docutils literal notranslate"><span class="pre">ColorConversion.YCbCr2GRAY_BT601_LIMITED</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.YCbCr2RGB_BT601_LIMITED"><code class="docutils literal notranslate"><span class="pre">ColorConversion.YCbCr2RGB_BT601_LIMITED</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.YCrCb2BGR"><code class="docutils literal notranslate"><span class="pre">ColorConversion.YCrCb2BGR</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.YCrCb2RGB"><code class="docutils literal notranslate"><span class="pre">ColorConversion.YCrCb2RGB</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.YUV2BGR"><code class="docutils literal notranslate"><span class="pre">ColorConversion.YUV2BGR</span></code></a></li>
@@ -996,6 +1033,8 @@
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.YUV420sp2GRAY"><code class="docutils literal notranslate"><span class="pre">ColorConversion.YUV420sp2GRAY</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.YUV420sp2RGB"><code class="docutils literal notranslate"><span class="pre">ColorConversion.YUV420sp2RGB</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.YUV420sp2RGBA"><code class="docutils literal notranslate"><span class="pre">ColorConversion.YUV420sp2RGBA</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.mBGRA2BGRA"><code class="docutils literal notranslate"><span class="pre">ColorConversion.mBGRA2BGRA</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.mLA2LA"><code class="docutils literal notranslate"><span class="pre">ColorConversion.mLA2LA</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.mRGBA2RGBA"><code class="docutils literal notranslate"><span class="pre">ColorConversion.mRGBA2RGBA</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.name"><code class="docutils literal notranslate"><span class="pre">ColorConversion.name</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../modules/python/auxiliary_types.html#cvcuda.ColorConversion.value"><code class="docutils literal notranslate"><span class="pre">ColorConversion.value</span></code></a></li>
@@ -1194,6 +1233,10 @@
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__CORE__DATATYPE.html#c.NVCV_DATA_TYPE_2S32"><code class="docutils literal notranslate"><span class="pre">NVCV_DATA_TYPE_2S32</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__CORE__DATATYPE.html#c.NVCV_DATA_TYPE_3S32"><code class="docutils literal notranslate"><span class="pre">NVCV_DATA_TYPE_3S32</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__CORE__DATATYPE.html#c.NVCV_DATA_TYPE_4S32"><code class="docutils literal notranslate"><span class="pre">NVCV_DATA_TYPE_4S32</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__CORE__DATATYPE.html#c.NVCV_DATA_TYPE_BF16"><code class="docutils literal notranslate"><span class="pre">NVCV_DATA_TYPE_BF16</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__CORE__DATATYPE.html#c.NVCV_DATA_TYPE_2BF16"><code class="docutils literal notranslate"><span class="pre">NVCV_DATA_TYPE_2BF16</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__CORE__DATATYPE.html#c.NVCV_DATA_TYPE_3BF16"><code class="docutils literal notranslate"><span class="pre">NVCV_DATA_TYPE_3BF16</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__CORE__DATATYPE.html#c.NVCV_DATA_TYPE_4BF16"><code class="docutils literal notranslate"><span class="pre">NVCV_DATA_TYPE_4BF16</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__CORE__DATATYPE.html#c.NVCV_DATA_TYPE_F16"><code class="docutils literal notranslate"><span class="pre">NVCV_DATA_TYPE_F16</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__CORE__DATATYPE.html#c.NVCV_DATA_TYPE_2F16"><code class="docutils literal notranslate"><span class="pre">NVCV_DATA_TYPE_2F16</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__CORE__DATATYPE.html#c.NVCV_DATA_TYPE_3F16"><code class="docutils literal notranslate"><span class="pre">NVCV_DATA_TYPE_3F16</span></code></a></li>
@@ -1227,6 +1270,8 @@
 <li class="toctree-l3"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__CORE__IMAGETYPE.html">Image Formats</a><ul>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__CORE__IMAGETYPE.html#c.NVCV_IMAGE_FORMAT_NONE"><code class="docutils literal notranslate"><span class="pre">NVCV_IMAGE_FORMAT_NONE</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__CORE__IMAGETYPE.html#c.NVCV_IMAGE_FORMAT_U8"><code class="docutils literal notranslate"><span class="pre">NVCV_IMAGE_FORMAT_U8</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__CORE__IMAGETYPE.html#c.NVCV_IMAGE_FORMAT_2U8"><code class="docutils literal notranslate"><span class="pre">NVCV_IMAGE_FORMAT_2U8</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__CORE__IMAGETYPE.html#c.NVCV_IMAGE_FORMAT_2U8p"><code class="docutils literal notranslate"><span class="pre">NVCV_IMAGE_FORMAT_2U8p</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__CORE__IMAGETYPE.html#c.NVCV_IMAGE_FORMAT_U8_BL"><code class="docutils literal notranslate"><span class="pre">NVCV_IMAGE_FORMAT_U8_BL</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__CORE__IMAGETYPE.html#c.NVCV_IMAGE_FORMAT_S8"><code class="docutils literal notranslate"><span class="pre">NVCV_IMAGE_FORMAT_S8</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__CORE__IMAGETYPE.html#c.NVCV_IMAGE_FORMAT_U16"><code class="docutils literal notranslate"><span class="pre">NVCV_IMAGE_FORMAT_U16</span></code></a></li>
@@ -1278,6 +1323,8 @@
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__CORE__IMAGETYPE.html#c.NVCV_IMAGE_FORMAT_YUV8"><code class="docutils literal notranslate"><span class="pre">NVCV_IMAGE_FORMAT_YUV8</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__CORE__IMAGETYPE.html#c.NVCV_IMAGE_FORMAT_YUV8p"><code class="docutils literal notranslate"><span class="pre">NVCV_IMAGE_FORMAT_YUV8p</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__CORE__IMAGETYPE.html#c.NVCV_IMAGE_FORMAT_YUV8p_ER"><code class="docutils literal notranslate"><span class="pre">NVCV_IMAGE_FORMAT_YUV8p_ER</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__CORE__IMAGETYPE.html#c.NVCV_IMAGE_FORMAT_LA8"><code class="docutils literal notranslate"><span class="pre">NVCV_IMAGE_FORMAT_LA8</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__CORE__IMAGETYPE.html#c.NVCV_IMAGE_FORMAT_LA8p"><code class="docutils literal notranslate"><span class="pre">NVCV_IMAGE_FORMAT_LA8p</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__CORE__IMAGETYPE.html#c.NVCV_IMAGE_FORMAT_RGB8"><code class="docutils literal notranslate"><span class="pre">NVCV_IMAGE_FORMAT_RGB8</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__CORE__IMAGETYPE.html#c.NVCV_IMAGE_FORMAT_BGR8"><code class="docutils literal notranslate"><span class="pre">NVCV_IMAGE_FORMAT_BGR8</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__CORE__IMAGETYPE.html#c.NVCV_IMAGE_FORMAT_RGBA8"><code class="docutils literal notranslate"><span class="pre">NVCV_IMAGE_FORMAT_RGBA8</span></code></a></li>
@@ -1532,15 +1579,14 @@
 </li>
 <li class="toctree-l3"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__BORDERVARSHAPEWRAP.html">BorderVarShapeWrap classes</a><ul>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__BORDERVARSHAPEWRAP.html#_CPPv4I0_14NVCVBorderTypeEN4nvcv4cuda18BorderVarShapeWrapE"><code class="docutils literal notranslate"><span class="pre">nvcv::cuda::BorderVarShapeWrap</span></code></a></li>
-<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__BORDERVARSHAPEWRAP.html#_CPPv4I0EN4nvcv4cuda18BorderVarShapeWrapI1T20NVCV_BORDER_CONSTANTEE"><code class="docutils literal notranslate"><span class="pre">nvcv::cuda::BorderVarShapeWrap&lt;</span> <span class="pre">T,</span> <span class="pre">NVCV_BORDER_CONSTANT</span> <span class="pre">&gt;</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__BORDERVARSHAPEWRAP.html#_CPPv4I0EN4nvcv4cuda18BorderVarShapeWrapE"><code class="docutils literal notranslate"><span class="pre">nvcv::cuda::BorderVarShapeWrap&lt;</span> <span class="pre">T,</span> <span class="pre">NVCV_BORDER_CONSTANT</span> <span class="pre">&gt;</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__BORDERVARSHAPEWRAP.html#_CPPv4I0_14NVCVBorderTypeEN4nvcv4cuda22BorderVarShapeWrapNHWCE"><code class="docutils literal notranslate"><span class="pre">nvcv::cuda::BorderVarShapeWrapNHWC</span></code></a></li>
-<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__BORDERVARSHAPEWRAP.html#_CPPv4I0EN4nvcv4cuda22BorderVarShapeWrapNHWCI1T20NVCV_BORDER_CONSTANTEE"><code class="docutils literal notranslate"><span class="pre">nvcv::cuda::BorderVarShapeWrapNHWC&lt;</span> <span class="pre">T,</span> <span class="pre">NVCV_BORDER_CONSTANT</span> <span class="pre">&gt;</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__BORDERVARSHAPEWRAP.html#_CPPv4I0EN4nvcv4cuda22BorderVarShapeWrapNHWCE"><code class="docutils literal notranslate"><span class="pre">nvcv::cuda::BorderVarShapeWrapNHWC&lt;</span> <span class="pre">T,</span> <span class="pre">NVCV_BORDER_CONSTANT</span> <span class="pre">&gt;</span></code></a></li>
 </ul>
 </li>
 <li class="toctree-l3"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__BORDERWRAP.html">BorderWrap classes</a><ul>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__BORDERWRAP.html#_CPPv4I0_14NVCVBorderType_DpbEN4nvcv4cuda10BorderWrapE"><code class="docutils literal notranslate"><span class="pre">nvcv::cuda::BorderWrap</span></code></a></li>
-<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__BORDERWRAP.html#_CPPv4I0_DpbEN4nvcv4cuda10BorderWrapI2TW20NVCV_BORDER_CONSTANTDp16ActiveDimensionsEE"><code class="docutils literal notranslate"><span class="pre">nvcv::cuda::BorderWrap&lt;</span> <span class="pre">TW,</span> <span class="pre">NVCV_BORDER_CONSTANT,</span> <span class="pre">ActiveDimensions...</span> <span class="pre">&gt;</span></code></a></li>
-<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__BORDERWRAP.html#_CPPv4I0_DpbEN4nvcv4cuda10BorderWrapI2TW29NVCV_BORDER_CONSTANT_COVERAGEDp16ActiveDimensionsEE"><code class="docutils literal notranslate"><span class="pre">nvcv::cuda::BorderWrap&lt;</span> <span class="pre">TW,</span> <span class="pre">NVCV_BORDER_CONSTANT_COVERAGE,</span> <span class="pre">ActiveDimensions...</span> <span class="pre">&gt;</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__BORDERWRAP.html#_CPPv4I0_DpbEN4nvcv4cuda10BorderWrapE"><code class="docutils literal notranslate"><span class="pre">nvcv::cuda::BorderWrap&lt;</span> <span class="pre">TW,</span> <span class="pre">NVCV_BORDER_CONSTANT,</span> <span class="pre">ActiveDimensions...</span> <span class="pre">&gt;</span></code></a></li>
 </ul>
 </li>
 <li class="toctree-l3"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__DROPCAST.html">Drop Cast</a><ul>
@@ -1549,12 +1595,10 @@
 </li>
 <li class="toctree-l3"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__FULLTENSORWRAP.html">FullTensorWrap classes</a><ul>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__FULLTENSORWRAP.html#_CPPv4I0_iEN4nvcv4cuda14FullTensorWrapE"><code class="docutils literal notranslate"><span class="pre">nvcv::cuda::FullTensorWrap</span></code></a></li>
-<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__FULLTENSORWRAP.html#_CPPv4I0_iEN4nvcv4cuda14FullTensorWrapIK1T1NEE"><code class="docutils literal notranslate"><span class="pre">nvcv::cuda::FullTensorWrap&lt;</span> <span class="pre">const</span> <span class="pre">T,</span> <span class="pre">N</span> <span class="pre">&gt;</span></code></a></li>
 </ul>
 </li>
 <li class="toctree-l3"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__IMAGEWRAP.html">Image Wrapper classes</a><ul>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__IMAGEWRAP.html#_CPPv4I0EN4nvcv4cuda22ImageBatchVarShapeWrapE"><code class="docutils literal notranslate"><span class="pre">nvcv::cuda::ImageBatchVarShapeWrap</span></code></a></li>
-<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__IMAGEWRAP.html#_CPPv4I0EN4nvcv4cuda22ImageBatchVarShapeWrapIK1TEE"><code class="docutils literal notranslate"><span class="pre">nvcv::cuda::ImageBatchVarShapeWrap&lt;</span> <span class="pre">const</span> <span class="pre">T</span> <span class="pre">&gt;</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__IMAGEWRAP.html#_CPPv4I0EN4nvcv4cuda26ImageBatchVarShapeWrapNHWCE"><code class="docutils literal notranslate"><span class="pre">nvcv::cuda::ImageBatchVarShapeWrapNHWC</span></code></a></li>
 </ul>
 </li>
@@ -1565,18 +1609,12 @@
 </li>
 <li class="toctree-l3"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__INTERPOLATIONVARSHAPEWRAP.html">InterpolationVarShapeWrap classes</a><ul>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__INTERPOLATIONVARSHAPEWRAP.html#_CPPv4I0_14NVCVBorderType_21NVCVInterpolationType_bEN4nvcv4cuda25InterpolationVarShapeWrapE"><code class="docutils literal notranslate"><span class="pre">nvcv::cuda::InterpolationVarShapeWrap</span></code></a></li>
-<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__INTERPOLATIONVARSHAPEWRAP.html#_CPPv4I0_14NVCVBorderType_bEN4nvcv4cuda25InterpolationVarShapeWrapI1T1B19NVCV_INTERP_NEAREST14ReadTapByValueEE"><code class="docutils literal notranslate"><span class="pre">nvcv::cuda::InterpolationVarShapeWrap&lt;</span> <span class="pre">T,</span> <span class="pre">B,</span> <span class="pre">NVCV_INTERP_NEAREST,</span> <span class="pre">ReadTapByValue</span> <span class="pre">&gt;</span></code></a></li>
-<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__INTERPOLATIONVARSHAPEWRAP.html#_CPPv4I0_14NVCVBorderType_bEN4nvcv4cuda25InterpolationVarShapeWrapI1T1B18NVCV_INTERP_LINEAR14ReadTapByValueEE"><code class="docutils literal notranslate"><span class="pre">nvcv::cuda::InterpolationVarShapeWrap&lt;</span> <span class="pre">T,</span> <span class="pre">B,</span> <span class="pre">NVCV_INTERP_LINEAR,</span> <span class="pre">ReadTapByValue</span> <span class="pre">&gt;</span></code></a></li>
-<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__INTERPOLATIONVARSHAPEWRAP.html#_CPPv4I0_14NVCVBorderType_bEN4nvcv4cuda25InterpolationVarShapeWrapI1T1B17NVCV_INTERP_CUBIC14ReadTapByValueEE"><code class="docutils literal notranslate"><span class="pre">nvcv::cuda::InterpolationVarShapeWrap&lt;</span> <span class="pre">T,</span> <span class="pre">B,</span> <span class="pre">NVCV_INTERP_CUBIC,</span> <span class="pre">ReadTapByValue</span> <span class="pre">&gt;</span></code></a></li>
-<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__INTERPOLATIONVARSHAPEWRAP.html#_CPPv4I0_14NVCVBorderType_bEN4nvcv4cuda25InterpolationVarShapeWrapI1T1B16NVCV_INTERP_AREA14ReadTapByValueEE"><code class="docutils literal notranslate"><span class="pre">nvcv::cuda::InterpolationVarShapeWrap&lt;</span> <span class="pre">T,</span> <span class="pre">B,</span> <span class="pre">NVCV_INTERP_AREA,</span> <span class="pre">ReadTapByValue</span> <span class="pre">&gt;</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__INTERPOLATIONVARSHAPEWRAP.html#_CPPv4I0_14NVCVBorderType_bEN4nvcv4cuda25InterpolationVarShapeWrapE"><code class="docutils literal notranslate"><span class="pre">nvcv::cuda::InterpolationVarShapeWrap&lt;</span> <span class="pre">T,</span> <span class="pre">B,</span> <span class="pre">NVCV_INTERP_NEAREST,</span> <span class="pre">ReadTapByValue</span> <span class="pre">&gt;</span></code></a></li>
 </ul>
 </li>
 <li class="toctree-l3"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__INTERPOLATIONWRAP.html">InterpolationWrap classes</a><ul>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__INTERPOLATIONWRAP.html#_CPPv4I0_21NVCVInterpolationType_bEN4nvcv4cuda17InterpolationWrapE"><code class="docutils literal notranslate"><span class="pre">nvcv::cuda::InterpolationWrap</span></code></a></li>
-<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__INTERPOLATIONWRAP.html#_CPPv4I0_bEN4nvcv4cuda17InterpolationWrapI2BW19NVCV_INTERP_NEAREST14ReadTapByValueEE"><code class="docutils literal notranslate"><span class="pre">nvcv::cuda::InterpolationWrap&lt;</span> <span class="pre">BW,</span> <span class="pre">NVCV_INTERP_NEAREST,</span> <span class="pre">ReadTapByValue</span> <span class="pre">&gt;</span></code></a></li>
-<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__INTERPOLATIONWRAP.html#_CPPv4I0_bEN4nvcv4cuda17InterpolationWrapI2BW18NVCV_INTERP_LINEAR14ReadTapByValueEE"><code class="docutils literal notranslate"><span class="pre">nvcv::cuda::InterpolationWrap&lt;</span> <span class="pre">BW,</span> <span class="pre">NVCV_INTERP_LINEAR,</span> <span class="pre">ReadTapByValue</span> <span class="pre">&gt;</span></code></a></li>
-<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__INTERPOLATIONWRAP.html#_CPPv4I0_bEN4nvcv4cuda17InterpolationWrapI2BW17NVCV_INTERP_CUBIC14ReadTapByValueEE"><code class="docutils literal notranslate"><span class="pre">nvcv::cuda::InterpolationWrap&lt;</span> <span class="pre">BW,</span> <span class="pre">NVCV_INTERP_CUBIC,</span> <span class="pre">ReadTapByValue</span> <span class="pre">&gt;</span></code></a></li>
-<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__INTERPOLATIONWRAP.html#_CPPv4I0_bEN4nvcv4cuda17InterpolationWrapI2BW16NVCV_INTERP_AREA14ReadTapByValueEE"><code class="docutils literal notranslate"><span class="pre">nvcv::cuda::InterpolationWrap&lt;</span> <span class="pre">BW,</span> <span class="pre">NVCV_INTERP_AREA,</span> <span class="pre">ReadTapByValue</span> <span class="pre">&gt;</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__INTERPOLATIONWRAP.html#_CPPv4I0_bEN4nvcv4cuda17InterpolationWrapE"><code class="docutils literal notranslate"><span class="pre">nvcv::cuda::InterpolationWrap&lt;</span> <span class="pre">BW,</span> <span class="pre">NVCV_INTERP_NEAREST,</span> <span class="pre">ReadTapByValue</span> <span class="pre">&gt;</span></code></a></li>
 </ul>
 </li>
 <li class="toctree-l3"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__LINALG.html">Linear algebra</a><ul>
@@ -1737,7 +1775,6 @@
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__TENSORBATCHWRAP.html#_CPPv4I0_Dp7int64_tE15TensorBatchWrap"><code class="docutils literal notranslate"><span class="pre">TensorBatchWrap</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__TENSORBATCHWRAP.html#_CPPv4I0_Dp7int32_tE17TensorBatchWrap32"><code class="docutils literal notranslate"><span class="pre">TensorBatchWrap32</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__TENSORBATCHWRAP.html#_CPPv4I00_Dp7StrideTEN4nvcv4cuda16TensorBatchWrapTE"><code class="docutils literal notranslate"><span class="pre">nvcv::cuda::TensorBatchWrapT</span></code></a></li>
-<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__TENSORBATCHWRAP.html#_CPPv4I00_Dp7StrideTEN4nvcv4cuda16TensorBatchWrapTIK1T7StrideTDp7StridesEE"><code class="docutils literal notranslate"><span class="pre">nvcv::cuda::TensorBatchWrapT&lt;</span> <span class="pre">const</span> <span class="pre">T,</span> <span class="pre">StrideT,</span> <span class="pre">Strides...</span> <span class="pre">&gt;</span></code></a></li>
 </ul>
 </li>
 <li class="toctree-l3"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__TENSORBATCHWRAPS.html">TensorBatchWrap shortcuts</a><ul>
@@ -1753,7 +1790,6 @@
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__TENSORWRAP.html#_CPPv4I0_Dp7int64_tE10TensorWrap"><code class="docutils literal notranslate"><span class="pre">TensorWrap</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__TENSORWRAP.html#_CPPv4I0_Dp7int32_tE12TensorWrap32"><code class="docutils literal notranslate"><span class="pre">TensorWrap32</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__TENSORWRAP.html#_CPPv4I00_Dp7StrideTEN4nvcv4cuda11TensorWrapTE"><code class="docutils literal notranslate"><span class="pre">nvcv::cuda::TensorWrapT</span></code></a></li>
-<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__TENSORWRAP.html#_CPPv4I00_Dp7StrideTEN4nvcv4cuda11TensorWrapTIK1T7StrideTDp7StridesEE"><code class="docutils literal notranslate"><span class="pre">nvcv::cuda::TensorWrapT&lt;</span> <span class="pre">const</span> <span class="pre">T,</span> <span class="pre">StrideT,</span> <span class="pre">Strides...</span> <span class="pre">&gt;</span></code></a></li>
 </ul>
 </li>
 <li class="toctree-l3"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__TENSORWRAPS.html">TensorWrap shortcuts</a><ul>
@@ -1786,7 +1822,7 @@
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__TYPETRAITS.html#_CPPv4I0E11NumElements"><code class="docutils literal notranslate"><span class="pre">NumElements</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__TYPETRAITS.html#_CPPv4I0E6Lowest"><code class="docutils literal notranslate"><span class="pre">Lowest</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__TYPETRAITS.html#_CPPv4I_b0EN4nvcv4cuda11RequirementE"><code class="docutils literal notranslate"><span class="pre">nvcv::cuda::Requirement</span></code></a></li>
-<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__TYPETRAITS.html#_CPPv4I0EN4nvcv4cuda11RequirementIXL1EE1TEE"><code class="docutils literal notranslate"><span class="pre">nvcv::cuda::Requirement&lt;</span> <span class="pre">true,</span> <span class="pre">T</span> <span class="pre">&gt;</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__CUDATOOLS__TYPETRAITS.html#_CPPv4I0EN4nvcv4cuda11RequirementE"><code class="docutils literal notranslate"><span class="pre">nvcv::cuda::Requirement&lt;</span> <span class="pre">true,</span> <span class="pre">T</span> <span class="pre">&gt;</span></code></a></li>
 </ul>
 </li>
 </ul>
@@ -1882,6 +1918,12 @@
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM__CVTCOLOR.html#_CPPv420cvcudaCvtColorCreateP18NVCVOperatorHandle"><code class="docutils literal notranslate"><span class="pre">cvcudaCvtColorCreate()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM__CVTCOLOR.html#_CPPv420cvcudaCvtColorSubmit18NVCVOperatorHandle12cudaStream_t16NVCVTensorHandle16NVCVTensorHandle23NVCVColorConversionCode"><code class="docutils literal notranslate"><span class="pre">cvcudaCvtColorSubmit()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM__CVTCOLOR.html#_CPPv428cvcudaCvtColorVarShapeSubmit18NVCVOperatorHandle12cudaStream_t20NVCVImageBatchHandle20NVCVImageBatchHandle23NVCVColorConversionCode"><code class="docutils literal notranslate"><span class="pre">cvcudaCvtColorVarShapeSubmit()</span></code></a></li>
+</ul>
+</li>
+<li class="toctree-l3"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM__DEBAYER.html">Debayer</a><ul>
+<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM__DEBAYER.html#_CPPv419cvcudaDebayerCreateP18NVCVOperatorHandle"><code class="docutils literal notranslate"><span class="pre">cvcudaDebayerCreate()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM__DEBAYER.html#_CPPv419cvcudaDebayerSubmit18NVCVOperatorHandle12cudaStream_t16NVCVTensorHandle16NVCVTensorHandlePK7int32_t7int32_t"><code class="docutils literal notranslate"><span class="pre">cvcudaDebayerSubmit()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM__DEBAYER.html#_CPPv427cvcudaDebayerVarShapeSubmit18NVCVOperatorHandle12cudaStream_t20NVCVImageBatchHandle20NVCVImageBatchHandlePK7int32_t7int32_t"><code class="docutils literal notranslate"><span class="pre">cvcudaDebayerVarShapeSubmit()</span></code></a></li>
 </ul>
 </li>
 <li class="toctree-l3"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM__ERASE.html">Erase</a><ul>
@@ -2011,9 +2053,15 @@
 <li class="toctree-l3"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM__PILLOW__RESIZE.html">Pillow Resize</a><ul>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM__PILLOW__RESIZE.html#_CPPv424cvcudaPillowResizeSubmit18NVCVOperatorHandle12cudaStream_tPK13NVCVWorkspace16NVCVTensorHandle16NVCVTensorHandle21NVCVInterpolationType"><code class="docutils literal notranslate"><span class="pre">cvcudaPillowResizeSubmit()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM__PILLOW__RESIZE.html#_CPPv432cvcudaPillowResizeVarShapeSubmit18NVCVOperatorHandle12cudaStream_tPK13NVCVWorkspace20NVCVImageBatchHandle20NVCVImageBatchHandle21NVCVInterpolationType"><code class="docutils literal notranslate"><span class="pre">cvcudaPillowResizeVarShapeSubmit()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM__PILLOW__RESIZE.html#_CPPv422NVCVPillowResizeParams"><code class="docutils literal notranslate"><span class="pre">NVCVPillowResizeParams</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM__PILLOW__RESIZE.html#_CPPv419NVCVPillowImageMode"><code class="docutils literal notranslate"><span class="pre">NVCVPillowImageMode</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM__PILLOW__RESIZE.html#_CPPv424cvcudaPillowResizeCreateP18NVCVOperatorHandle"><code class="docutils literal notranslate"><span class="pre">cvcudaPillowResizeCreate()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM__PILLOW__RESIZE.html#_CPPv444cvcudaPillowResizeGetWorkspaceRequirementsEx18NVCVOperatorHandle7int32_tPK10NVCVSize2DPK10NVCVSize2DPK22NVCVPillowResizeParams7int32_tP25NVCVWorkspaceRequirements"><code class="docutils literal notranslate"><span class="pre">cvcudaPillowResizeGetWorkspaceRequirementsEx()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM__PILLOW__RESIZE.html#_CPPv426cvcudaPillowResizeSubmitEx18NVCVOperatorHandle12cudaStream_tPK13NVCVWorkspace16NVCVTensorHandle16NVCVTensorHandlePK22NVCVPillowResizeParams7int32_t"><code class="docutils literal notranslate"><span class="pre">cvcudaPillowResizeSubmitEx()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM__PILLOW__RESIZE.html#_CPPv434cvcudaPillowResizeVarShapeSubmitEx18NVCVOperatorHandle12cudaStream_tPK13NVCVWorkspace20NVCVImageBatchHandle20NVCVImageBatchHandlePK22NVCVPillowResizeParams7int32_t"><code class="docutils literal notranslate"><span class="pre">cvcudaPillowResizeVarShapeSubmitEx()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM__PILLOW__RESIZE.html#_CPPv442cvcudaPillowResizeGetWorkspaceRequirements18NVCVOperatorHandlei7int32_t7int32_t7int32_t7int32_t15NVCVImageFormatP25NVCVWorkspaceRequirements"><code class="docutils literal notranslate"><span class="pre">cvcudaPillowResizeGetWorkspaceRequirements()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM__PILLOW__RESIZE.html#_CPPv450cvcudaPillowResizeVarShapeGetWorkspaceRequirements18NVCVOperatorHandleiPK10NVCVSize2DPK10NVCVSize2D15NVCVImageFormatP25NVCVWorkspaceRequirements"><code class="docutils literal notranslate"><span class="pre">cvcudaPillowResizeVarShapeGetWorkspaceRequirements()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM__PILLOW__RESIZE.html#_CPPv425NVCVPillowResizeParamsRec"><code class="docutils literal notranslate"><span class="pre">NVCVPillowResizeParamsRec</span></code></a></li>
 </ul>
 </li>
 <li class="toctree-l3"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM__RANDOMRESIZEDCROP.html">Random Resized Crop</a><ul>
@@ -2107,6 +2155,12 @@
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM____ADV__CVT__COLOR.html#_CPPv423cvcudaAdvCvtColorSubmit18NVCVOperatorHandle12cudaStream_t16NVCVTensorHandle16NVCVTensorHandle23NVCVColorConversionCode13NVCVColorSpec"><code class="docutils literal notranslate"><span class="pre">cvcudaAdvCvtColorSubmit()</span></code></a></li>
 </ul>
 </li>
+<li class="toctree-l3"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM____ALPHA__COMPOSITE.html">AlphaComposite</a><ul>
+<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM____ALPHA__COMPOSITE.html#_CPPv426cvcudaAlphaCompositeCreateP18NVCVOperatorHandle"><code class="docutils literal notranslate"><span class="pre">cvcudaAlphaCompositeCreate()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM____ALPHA__COMPOSITE.html#_CPPv426cvcudaAlphaCompositeSubmit18NVCVOperatorHandle12cudaStream_t16NVCVTensorHandle16NVCVTensorHandle16NVCVTensorHandle"><code class="docutils literal notranslate"><span class="pre">cvcudaAlphaCompositeSubmit()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM____ALPHA__COMPOSITE.html#_CPPv434cvcudaAlphaCompositeVarShapeSubmit18NVCVOperatorHandle12cudaStream_t20NVCVImageBatchHandle20NVCVImageBatchHandle20NVCVImageBatchHandle"><code class="docutils literal notranslate"><span class="pre">cvcudaAlphaCompositeVarShapeSubmit()</span></code></a></li>
+</ul>
+</li>
 <li class="toctree-l3"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM____AUTO__CONTRAST.html">Auto Contrast</a><ul>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM____AUTO__CONTRAST.html#_CPPv424cvcudaAutoContrastCreateP18NVCVOperatorHandle"><code class="docutils literal notranslate"><span class="pre">cvcudaAutoContrastCreate()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM____AUTO__CONTRAST.html#_CPPv424cvcudaAutoContrastSubmit18NVCVOperatorHandle12cudaStream_t16NVCVTensorHandle16NVCVTensorHandle"><code class="docutils literal notranslate"><span class="pre">cvcudaAutoContrastSubmit()</span></code></a></li>
@@ -2127,6 +2181,14 @@
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM____CLAHE.html#_CPPv417cvcudaCLAHECreateP18NVCVOperatorHandle7int32_t7int32_t7int32_t"><code class="docutils literal notranslate"><span class="pre">cvcudaCLAHECreate()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM____CLAHE.html#_CPPv417cvcudaCLAHESubmit18NVCVOperatorHandle12cudaStream_t16NVCVTensorHandle16NVCVTensorHandlef"><code class="docutils literal notranslate"><span class="pre">cvcudaCLAHESubmit()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM____CLAHE.html#_CPPv425cvcudaCLAHEVarShapeSubmit18NVCVOperatorHandle12cudaStream_t20NVCVImageBatchHandle20NVCVImageBatchHandlef"><code class="docutils literal notranslate"><span class="pre">cvcudaCLAHEVarShapeSubmit()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM____CLAHE.html#_CPPv419cvcudaCLAHESubmitEx18NVCVOperatorHandle12cudaStream_t16NVCVTensorHandle16NVCVTensorHandlef7int32_t"><code class="docutils literal notranslate"><span class="pre">cvcudaCLAHESubmitEx()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM____CLAHE.html#_CPPv427cvcudaCLAHEVarShapeSubmitEx18NVCVOperatorHandle12cudaStream_t20NVCVImageBatchHandle20NVCVImageBatchHandlef7int32_t"><code class="docutils literal notranslate"><span class="pre">cvcudaCLAHEVarShapeSubmitEx()</span></code></a></li>
+</ul>
+</li>
+<li class="toctree-l3"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM____ELASTIC.html">Elastic</a><ul>
+<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM____ELASTIC.html#_CPPv419cvcudaElasticCreateP18NVCVOperatorHandle"><code class="docutils literal notranslate"><span class="pre">cvcudaElasticCreate()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM____ELASTIC.html#_CPPv419cvcudaElasticSubmit18NVCVOperatorHandle12cudaStream_t16NVCVTensorHandle16NVCVTensorHandle16NVCVTensorHandle21NVCVInterpolationType6int8_t6float4"><code class="docutils literal notranslate"><span class="pre">cvcudaElasticSubmit()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM____ELASTIC.html#_CPPv427cvcudaElasticVarShapeSubmit18NVCVOperatorHandle12cudaStream_t20NVCVImageBatchHandle20NVCVImageBatchHandle16NVCVTensorHandle21NVCVInterpolationType6int8_t6float4"><code class="docutils literal notranslate"><span class="pre">cvcudaElasticVarShapeSubmit()</span></code></a></li>
 </ul>
 </li>
 <li class="toctree-l3"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM____HISTOGRAM.html">Histogram</a><ul>
@@ -2156,6 +2218,12 @@
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM____JPEG__COMPRESSION__DISTORTION.html#_CPPv451cvcudaJpegCompressionDistortionVarShapeScalarSubmit18NVCVOperatorHandle12cudaStream_t20NVCVImageBatchHandle20NVCVImageBatchHandle7int32_t"><code class="docutils literal notranslate"><span class="pre">cvcudaJpegCompressionDistortionVarShapeScalarSubmit()</span></code></a></li>
 </ul>
 </li>
+<li class="toctree-l3"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM____L__U__T.html">LUT</a><ul>
+<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM____L__U__T.html#_CPPv415cvcudaLUTCreateP18NVCVOperatorHandle"><code class="docutils literal notranslate"><span class="pre">cvcudaLUTCreate()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM____L__U__T.html#_CPPv415cvcudaLUTSubmit18NVCVOperatorHandle12cudaStream_t16NVCVTensorHandle16NVCVTensorHandle16NVCVTensorHandle"><code class="docutils literal notranslate"><span class="pre">cvcudaLUTSubmit()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM____L__U__T.html#_CPPv423cvcudaLUTVarShapeSubmit18NVCVOperatorHandle12cudaStream_t20NVCVImageBatchHandle20NVCVImageBatchHandle16NVCVTensorHandle"><code class="docutils literal notranslate"><span class="pre">cvcudaLUTVarShapeSubmit()</span></code></a></li>
+</ul>
+</li>
 <li class="toctree-l3"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM____MIN__AREA__RECT.html">Min Area Rect</a><ul>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM____MIN__AREA__RECT.html#_CPPv423cvcudaMinAreaRectCreateP18NVCVOperatorHandlei"><code class="docutils literal notranslate"><span class="pre">cvcudaMinAreaRectCreate()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM____MIN__AREA__RECT.html#_CPPv423cvcudaMinAreaRectSubmit18NVCVOperatorHandle12cudaStream_t16NVCVTensorHandle16NVCVTensorHandle16NVCVTensorHandleKi"><code class="docutils literal notranslate"><span class="pre">cvcudaMinAreaRectSubmit()</span></code></a></li>
@@ -2164,6 +2232,12 @@
 <li class="toctree-l3"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM____O__S__D.html">OSD</a><ul>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM____O__S__D.html#_CPPv415cvcudaOSDCreateP18NVCVOperatorHandle"><code class="docutils literal notranslate"><span class="pre">cvcudaOSDCreate()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM____O__S__D.html#_CPPv415cvcudaOSDSubmit18NVCVOperatorHandle12cudaStream_t16NVCVTensorHandle16NVCVTensorHandleK12NVCVElements"><code class="docutils literal notranslate"><span class="pre">cvcudaOSDSubmit()</span></code></a></li>
+</ul>
+</li>
+<li class="toctree-l3"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM____PASTE.html">Paste</a><ul>
+<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM____PASTE.html#_CPPv417cvcudaPasteCreateP18NVCVOperatorHandle"><code class="docutils literal notranslate"><span class="pre">cvcudaPasteCreate()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM____PASTE.html#_CPPv417cvcudaPasteSubmit18NVCVOperatorHandle12cudaStream_t16NVCVTensorHandle16NVCVTensorHandle16NVCVTensorHandle16NVCVTensorHandlePK9NVCVRectI7int32_t6uchar4"><code class="docutils literal notranslate"><span class="pre">cvcudaPasteSubmit()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM____PASTE.html#_CPPv425cvcudaPasteVarShapeSubmit18NVCVOperatorHandle12cudaStream_t20NVCVImageBatchHandle20NVCVImageBatchHandle20NVCVImageBatchHandle20NVCVImageBatchHandlePK9NVCVRectI7int32_t6uchar4"><code class="docutils literal notranslate"><span class="pre">cvcudaPasteVarShapeSubmit()</span></code></a></li>
 </ul>
 </li>
 <li class="toctree-l3"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__C__ALGORITHM____POSTERIZE.html">Posterize</a><ul>
@@ -2247,7 +2321,12 @@
 </ul>
 </li>
 <li class="toctree-l3"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__ALGORITHM__CVTCOLOR.html">CvtColor</a><ul>
+<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__ALGORITHM__CVTCOLOR.html#_CPPv4N6cvcuda8CvtColorE"><code class="docutils literal notranslate"><span class="pre">cvcuda::CvtColor</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__ALGORITHM__CVTCOLOR.html#_CPPv46cvcuda"><code class="docutils literal notranslate"><span class="pre">cvcuda</span></code></a></li>
+</ul>
+</li>
+<li class="toctree-l3"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__ALGORITHM__DEBAYER.html">Debayer</a><ul>
+<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__ALGORITHM__DEBAYER.html#_CPPv46cvcuda"><code class="docutils literal notranslate"><span class="pre">cvcuda</span></code></a></li>
 </ul>
 </li>
 <li class="toctree-l3"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__ALGORITHM__ERASE.html">Erase</a><ul>
@@ -2396,6 +2475,11 @@
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__ALGORITHM____ADV__CVT__COLOR.html#_CPPv46cvcuda"><code class="docutils literal notranslate"><span class="pre">cvcuda</span></code></a></li>
 </ul>
 </li>
+<li class="toctree-l3"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__ALGORITHM____ALPHA__COMPOSITE.html">AlphaComposite</a><ul>
+<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__ALGORITHM____ALPHA__COMPOSITE.html#_CPPv4N6cvcuda14AlphaCompositeE"><code class="docutils literal notranslate"><span class="pre">cvcuda::AlphaComposite</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__ALGORITHM____ALPHA__COMPOSITE.html#_CPPv46cvcuda"><code class="docutils literal notranslate"><span class="pre">cvcuda</span></code></a></li>
+</ul>
+</li>
 <li class="toctree-l3"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__ALGORITHM____AUTO__CONTRAST.html">AutoContrast</a><ul>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__ALGORITHM____AUTO__CONTRAST.html#_CPPv412AutoContrastv"><code class="docutils literal notranslate"><span class="pre">AutoContrast()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__ALGORITHM____AUTO__CONTRAST.html#_CPPv4NKclE12cudaStream_tRKN4nvcv6TensorERKN4nvcv6TensorE"><code class="docutils literal notranslate"><span class="pre">operator()()</span></code></a></li>
@@ -2416,6 +2500,10 @@
 </li>
 <li class="toctree-l3"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__ALGORITHM____CLAHE.html">CLAHE</a><ul>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__ALGORITHM____CLAHE.html#_CPPv46cvcuda"><code class="docutils literal notranslate"><span class="pre">cvcuda</span></code></a></li>
+</ul>
+</li>
+<li class="toctree-l3"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__ALGORITHM____ELASTIC.html">Elastic</a><ul>
+<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__ALGORITHM____ELASTIC.html#_CPPv46cvcuda"><code class="docutils literal notranslate"><span class="pre">cvcuda</span></code></a></li>
 </ul>
 </li>
 <li class="toctree-l3"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__ALGORITHM____HISTOGRAM.html">Histogram</a><ul>
@@ -2448,12 +2536,25 @@
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__ALGORITHM____JPEG__COMPRESSION__DISTORTION.html#_CPPv46cvcuda"><code class="docutils literal notranslate"><span class="pre">cvcuda</span></code></a></li>
 </ul>
 </li>
+<li class="toctree-l3"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__ALGORITHM____L__U__T.html">LUT</a><ul>
+<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__ALGORITHM____L__U__T.html#_CPPv46cvcuda"><code class="docutils literal notranslate"><span class="pre">cvcuda</span></code></a></li>
+</ul>
+</li>
 <li class="toctree-l3"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__ALGORITHM____MIN__AREA__RECT.html">MinAreaRect</a><ul>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__ALGORITHM____MIN__AREA__RECT.html#_CPPv46cvcuda"><code class="docutils literal notranslate"><span class="pre">cvcuda</span></code></a></li>
 </ul>
 </li>
 <li class="toctree-l3"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__ALGORITHM____O__S__D.html">OSD</a><ul>
 <li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__ALGORITHM____O__S__D.html#_CPPv46cvcuda"><code class="docutils literal notranslate"><span class="pre">cvcuda</span></code></a></li>
+</ul>
+</li>
+<li class="toctree-l3"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__ALGORITHM____PASTE.html">Paste</a><ul>
+<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__ALGORITHM____PASTE.html#_CPPv45Pastev"><code class="docutils literal notranslate"><span class="pre">Paste()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__ALGORITHM____PASTE.html#_CPPv4NKclE12cudaStream_tRKN4nvcv6TensorERKN4nvcv6TensorERKN4nvcv6TensorERKN4nvcv6TensorEPK9NVCVRectI7int32_t6uchar4"><code class="docutils literal notranslate"><span class="pre">operator()()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__ALGORITHM____PASTE.html#_CPPv4NKclE12cudaStream_tRKN4nvcv18ImageBatchVarShapeERKN4nvcv18ImageBatchVarShapeERKN4nvcv18ImageBatchVarShapeERKN4nvcv18ImageBatchVarShapeEPK9NVCVRectI7int32_t6uchar4"><code class="docutils literal notranslate"><span class="pre">operator()()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__ALGORITHM____PASTE.html#_CPPv4NK6handleEv"><code class="docutils literal notranslate"><span class="pre">handle()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__ALGORITHM____PASTE.html#_CPPv48m_handle"><code class="docutils literal notranslate"><span class="pre">m_handle</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__ALGORITHM____PASTE.html#_CPPv4N6cvcuda5PasteE"><code class="docutils literal notranslate"><span class="pre">cvcuda::Paste</span></code></a></li>
 </ul>
 </li>
 <li class="toctree-l3"><a class="reference internal" href="../../_c_cpp_api/group__NVCV__CPP__ALGORITHM____POSTERIZE.html">Posterize</a><ul>
@@ -2495,6 +2596,10 @@
 </ul>
 <p class="caption" role="heading"><span class="caption-text">Release Notes</span></p>
 <ul>
+<li class="toctree-l1"><a class="reference internal" href="../../relnotes/v0.20.0-beta.html">v0.20.0-beta</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="../../relnotes/v0.20.0-beta.html#release-highlights">Release Highlights</a></li>
+</ul>
+</li>
 <li class="toctree-l1"><a class="reference internal" href="../../relnotes/v0.19.0-beta.html">v0.19.0-beta</a><ul>
 <li class="toctree-l2"><a class="reference internal" href="../../relnotes/v0.19.0-beta.html#release-highlights">Release Highlights</a></li>
 </ul>
@@ -2839,7 +2944,7 @@ The operator mirrors an image along one or both axes: horizontal (left-right), v
 
   <div role="contentinfo">
     <p>&#169; Copyright 2022-2026, NVIDIA..
-      <span class="lastupdated">Last updated on Oct 15, 2026.
+      <span class="lastupdated">Last updated on Nov 26, 2026.
       </span></p>
   </div>
 

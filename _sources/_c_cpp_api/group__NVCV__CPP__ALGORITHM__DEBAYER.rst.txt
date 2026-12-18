@@ -1,0 +1,7 @@
+:orphan:
+
+Debayer
+=======
+
+.. doxygengroup:: NVCV_CPP_ALGORITHM_DEBAYER
+   :project: cvcuda

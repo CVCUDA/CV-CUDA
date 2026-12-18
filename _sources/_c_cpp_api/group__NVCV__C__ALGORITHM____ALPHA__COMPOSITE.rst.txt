@@ -1,0 +1,7 @@
+:orphan:
+
+AlphaComposite
+==============
+
+.. doxygengroup:: NVCV_C_ALGORITHM__ALPHA_COMPOSITE
+   :project: cvcuda

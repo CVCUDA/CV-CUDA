@@ -87,7 +87,7 @@ Random Resized Crop
 .. literalinclude:: ../../../../samples/operators/random_resized_crop.py
    :language: python
    :start-after: docs_tag: begin_random_resized_crop
-   :end-before: docs_tag: end_random_resized_crop
+   :end-before: End of the random resized crop setup sample.
    :dedent:
 
 Key points:

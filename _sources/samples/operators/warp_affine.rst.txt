@@ -77,7 +77,7 @@ Affine Matrix Setup
 .. literalinclude:: ../../../../samples/operators/warp_affine.py
    :language: python
    :start-after: docs_tag: begin_warp_affine_setup
-   :end-before: docs_tag: end_warp_affine_setup
+   :end-before: End of the warp affine setup sample.
    :dedent:
 
 Warp Affine Call
@@ -85,8 +85,8 @@ Warp Affine Call
 
 .. literalinclude:: ../../../../samples/operators/warp_affine.py
    :language: python
-   :start-after: docs_tag: begin_warp_affine
-   :end-before: docs_tag: end_warp_affine
+   :start-after: Begin the warp affine operator call sample.
+   :end-before: End of the warp affine sample.
    :dedent:
 
 Key points:

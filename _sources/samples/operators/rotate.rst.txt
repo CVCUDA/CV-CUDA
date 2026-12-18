@@ -76,7 +76,7 @@ Centred Rotation
 .. literalinclude:: ../../../../samples/operators/rotate.py
    :language: python
    :start-after: docs_tag: begin_rotate
-   :end-before: docs_tag: end_rotate
+   :end-before: End of the rotate setup sample.
    :dedent:
 
 Key points:

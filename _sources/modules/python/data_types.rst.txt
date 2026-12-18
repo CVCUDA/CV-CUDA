@@ -41,6 +41,10 @@ Data Types
   :members:
   :undoc-members:
 
+.. autoclass:: cvcuda.AlphaType
+  :members:
+  :undoc-members:
+
 .. autoclass:: cvcuda.TensorLayout
   :members:
   :undoc-members:

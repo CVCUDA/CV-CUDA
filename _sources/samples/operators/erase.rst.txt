@@ -78,7 +78,7 @@ Parameter Tensor Setup
 .. literalinclude:: ../../../../samples/operators/erase.py
    :language: python
    :start-after: docs_tag: begin_erase_setup
-   :end-before: docs_tag: end_erase_setup
+   :end-before: End of the erase setup sample.
    :dedent:
 
 Erase Call
@@ -86,8 +86,8 @@ Erase Call
 
 .. literalinclude:: ../../../../samples/operators/erase.py
    :language: python
-   :start-after: docs_tag: begin_erase
-   :end-before: docs_tag: end_erase
+   :start-after: Begin the erase operator call sample.
+   :end-before: End of the erase sample.
    :dedent:
 
 Key points:

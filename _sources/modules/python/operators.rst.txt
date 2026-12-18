@@ -41,6 +41,10 @@ Operators
 
 .. cvcuda-autofunction:: cvcuda.advcvtcolor_into
 
+.. cvcuda-autofunction:: cvcuda.alpha_composite
+
+.. cvcuda-autofunction:: cvcuda.alpha_composite_into
+
 .. cvcuda-autofunction:: cvcuda.autocontrast
 
 .. cvcuda-autofunction:: cvcuda.autocontrast_into
@@ -113,6 +117,14 @@ Operators
 
 .. cvcuda-autofunction:: cvcuda.cvtcolor_into
 
+.. cvcuda-autofunction:: cvcuda.debayer
+
+.. cvcuda-autofunction:: cvcuda.debayer_into
+
+.. cvcuda-autofunction:: cvcuda.elastic
+
+.. cvcuda-autofunction:: cvcuda.elastic_into
+
 .. cvcuda-autofunction:: cvcuda.erase
 
 .. cvcuda-autofunction:: cvcuda.erase_into
@@ -177,6 +189,10 @@ Operators
 
 .. cvcuda-autofunction:: cvcuda.laplacian_into
 
+.. cvcuda-autofunction:: cvcuda.lut
+
+.. cvcuda-autofunction:: cvcuda.lut_into
+
 .. cvcuda-autofunction:: cvcuda.match
 
 .. cvcuda-autofunction:: cvcuda.match_into
@@ -232,6 +248,10 @@ interleaved or full-resolution planar storage, not a color conversion.
 .. cvcuda-autofunction:: cvcuda.padandstack
 
 .. cvcuda-autofunction:: cvcuda.padandstack_into
+
+.. cvcuda-autofunction:: cvcuda.paste
+
+.. cvcuda-autofunction:: cvcuda.paste_into
 
 .. cvcuda-autofunction:: cvcuda.pillowresize
 

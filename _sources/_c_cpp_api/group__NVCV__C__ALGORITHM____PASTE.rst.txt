@@ -1,0 +1,7 @@
+:orphan:
+
+Paste
+=====
+
+.. doxygengroup:: NVCV_C_ALGORITHM__PASTE
+   :project: cvcuda
